@@ -42,6 +42,8 @@ bool Storage::run(std::function<void()> errorHandler)
     return false;
   }
 
+  const unsigned hardwareThreads = std::thread::hardware_concurrency();
+  WriteRunner_.start(hardwareThreads > 4 ? hardwareThreads / 4 : 1);
   NewTaskEvent_ = newUserEvent(Base_, 0, newTaskCb, this);
   TimerEvent_ = newUserEvent(Base_, 0, timerCb, this);
 
@@ -56,12 +58,15 @@ bool Storage::run(std::function<void()> errorHandler)
   return true;
 }
 
-void Storage::connect(CBlockBatch batch, BlockInMemoryIndex &blockIndex, bool wakeUp)
+void Storage::connect(CBlockBatch batch, BlockInMemoryIndex &blockIndex, CUtxoSegmentLayer *utxoLayer, CParallelRunner *runner)
 {
   if (batch.empty())
     return;
 
-  UTXODb_.connect(batch, blockIndex, *BlockDb_);
+  if (utxoLayer)
+    UTXODb_.connectSegmentLayer(batch, *utxoLayer, *runner);
+  else
+    UTXODb_.connect(batch, blockIndex, *BlockDb_);
   if (UtxoEvent_)
     userEventActivate(UtxoEvent_);
 
@@ -69,26 +74,19 @@ void Storage::connect(CBlockBatch batch, BlockInMemoryIndex &blockIndex, bool wa
   // storage thread where it ends
   for (size_t i = 0; i < batch.size(); i++)
     Queue_.emplace(Connect, batch[i].Index, i + 1 == batch.size());
-
-  if (wakeUp)
-    userEventActivate(NewTaskEvent_);
 }
 
 void Storage::disconnect(BC::Common::BlockIndex *index,
                          const BC::Proto::CBlock &block,
                          const BC::Proto::CBlockLinkedOutputs &linkedOutputs,
                          const BC::Proto::CBlockValidationData &validationData,
-                         BlockInMemoryIndex &blockIndex,
-                         bool wakeUp)
+                         BlockInMemoryIndex &blockIndex)
 {
   UTXODb_.disconnect(index, block, linkedOutputs, validationData, blockIndex, *BlockDb_);
   if (UtxoEvent_)
     userEventActivate(UtxoEvent_);
 
   Queue_.emplace(Disconnect, index);
-
-  if (wakeUp)
-    userEventActivate(NewTaskEvent_);
 }
 
 void Storage::wakeUp()
@@ -117,19 +115,91 @@ void Storage::applyBatch()
 
   Archive_->connect(Batch_, *BlockIndex_, *BlockDb_);
 
+  // A thread strings the blocks it serializes into one stream of its own, emptied when it meets
+  // a new batch; the bytes stay put until the loop below has written them
+  const uint64_t batchNo = ++BatchNo_;
+  BatchLinked_.resize(Batch_.size());
+  WriteRunner_.run(Batch_.size(), [this, batchNo](size_t begin, size_t end) {
+    static thread_local xmstream stream;
+    static thread_local uint64_t streamBatchNo = 0;
+    if (streamBatchNo != batchNo) {
+      stream.reset();
+      streamBatchNo = batchNo;
+    }
+    for (size_t i = begin; i < end; i++) {
+      CLinkedBytes &linked = BatchLinked_[i];
+      linked.Stream = &stream;
+      linked.Offset = stream.sizeOf();
+      linked.Size = 0;
+      if (!Batch_[i].Index->indexStored()) {
+        // The record as the file holds it: the size ahead of the bytes
+        uint32_t size = 0;
+        stream.write(&size, sizeof(size));
+        BlockDatabase::serializeLinkedOutputs(Batch_[i].Index, stream);
+        linked.Size = static_cast<uint32_t>(stream.sizeOf() - linked.Offset);
+        size = linked.Size - sizeof(size);
+        memcpy(stream.data<uint8_t>() + linked.Offset, &size, sizeof(size));
+      }
+    }
+  }, false, 1);
+
+  // A block that came from the network owes its own bytes to the block files too: such a batch
+  // goes block by block
+  bool stored = true;
+  for (const CBlockRef &ref: Batch_)
+    stored &= ref.Index->blockStored();
+
   bool needFlush = false;
-  for (const CBlockRef &ref: Batch_) {
-    if (!BlockDb_->writeBlock(ref.Index, &needFlush))
+  if (stored) {
+    // The records a thread serialized in a row are one piece of its stream: written as they
+    // lie, by the pool. A run is cut short enough for a file to end without much unused
+    constexpr uint32_t MaxRunSize = 4u << 20;
+    BatchRuns_.clear();
+    const uint8_t *runEnd = nullptr;
+    for (CLinkedBytes &linked: BatchLinked_) {
+      if (!linked.Size)
+        continue;
+      const uint8_t *record = linked.Stream->data<uint8_t>() + linked.Offset;
+      if (BatchRuns_.empty() || record != runEnd || BatchRuns_.back().Size + linked.Size > MaxRunSize)
+        BatchRuns_.push_back(LinearDataStorage::CRun{record, 0, {}});
+      linked.Run = static_cast<uint32_t>(BatchRuns_.size() - 1);
+      linked.RunOffset = BatchRuns_.back().Size;
+      BatchRuns_.back().Size += linked.Size;
+      runEnd = record + linked.Size;
+    }
+
+    if (!BatchRuns_.empty() && !BlockDb_->writeLinkedRuns(BatchRuns_.data(), BatchRuns_.size(), &WriteRunner_))
       ErrorHandler_();
-    CachedBlocks_.push_back(ref.Index);
+    for (size_t i = 0; i < Batch_.size(); i++) {
+      const CLinkedBytes &linked = BatchLinked_[i];
+      if (linked.Size) {
+        const LinearDataStorage::CRun &run = BatchRuns_[linked.Run];
+        if (!BlockDb_->writeBlockIndex(Batch_[i].Index, {run.Position.first, run.Position.second + linked.RunOffset},
+                                      linked.Size - static_cast<uint32_t>(sizeof(uint32_t))))
+          ErrorHandler_();
+      }
+      CachedBlocks_.push_back(Batch_[i].Index);
+    }
+    needFlush = !BatchRuns_.empty();
+  } else {
+    for (size_t i = 0; i < Batch_.size(); i++) {
+      const CBlockRef &ref = Batch_[i];
+      const CLinkedBytes &linked = BatchLinked_[i];
+      const uint32_t size = linked.Size ? linked.Size - static_cast<uint32_t>(sizeof(uint32_t)) : 0;
+      if (!BlockDb_->writeBlock(ref.Index, &needFlush, linked.Stream->data<uint8_t>() + linked.Offset + sizeof(uint32_t), size))
+        ErrorHandler_();
+      CachedBlocks_.push_back(ref.Index);
+    }
   }
+
+  // The refs point into the objects, so both go together; the cache still holds every block
+  // written above, and flush() lets them go on the pool
+  Batch_.clear();
+  BatchObjects_.clear();
+  BatchMemory_ = 0;
 
   if (needFlush)
     flush();
-
-  Batch_.clear();
-  // Only now: the refs above point into these
-  BatchObjects_.clear();
 }
 
 void Storage::onQueuePush()
@@ -160,8 +230,11 @@ void Storage::onQueuePush()
     assert(object.get());
     Batch_.push_back(CBlockRef{task.Index, object.get()->block(), &object.get()->linkedOutputs(), &object.get()->validationDataConst()});
     BatchObjects_.push_back(object);
+    BatchMemory_ += object.get()->blockData().memorySize();
 
-    if (task.BatchEnd)
+    // Behind, the thread takes the next batch into this one: a batch pays for its syncs whatever
+    // its size, and small batches kept it behind. The limit is what one batch may hold of the cache
+    if (task.BatchEnd && (Queue_.empty() || BatchMemory_ >= MaxBatchMemory))
       applyBatch();
   }
 
@@ -179,9 +252,12 @@ void Storage::flush()
   if (!BlockDb_->flush())
     ErrorHandler_();
 
-  std::for_each(CachedBlocks_.begin(), CachedBlocks_.end(), [](BC::Common::BlockIndex *index) {
-    index->Serialized.reset();
-  });
+  // A block object is a dozen allocations made by the decoding threads: freed here one by one
+  // they were a third of this thread's time
+  WriteRunner_.run(CachedBlocks_.size(), [this](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; i++)
+      CachedBlocks_[i]->Serialized.reset();
+  }, false, 16);
 
   CachedBlocks_.clear();
   LastFlushTime_ = std::chrono::steady_clock::now();

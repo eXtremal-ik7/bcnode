@@ -747,9 +747,12 @@ void checkSpend(const CBuilt &b, const CVerdicts &verdicts, std::source_location
     }
     EXPECT_EQ(deferredVerdict, expected) << "Defer";
 
-    // Trust: Defer with every signature valid
-    EXPECT_EQ(verdictOf(BTC::verifyInput(checker, input, flags, ESigMode::Trust, nullptr)),
-              deferred.Result == EVerdict::Pending ? CVerdict(EScriptError::Ok) : deferredVerdict) << "Trust";
+    // Trust: Defer with every signature valid. The interpreter takes its signatures as valid too, so
+    // an interpreted spend fails as it does with the real ones or not at all
+    const BTC::CInputVerdict trusted = BTC::verifyInput(checker, input, flags, ESigMode::Trust, nullptr);
+    if (deferred.Result == EVerdict::Pending || !trusted.Interpreted || trusted.Result != EVerdict::Valid) {
+      EXPECT_EQ(verdictOf(trusted), deferred.Result == EVerdict::Pending ? CVerdict(EScriptError::Ok) : deferredVerdict) << "Trust";
+    }
   }
 }
 

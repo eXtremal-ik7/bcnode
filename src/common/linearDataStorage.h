@@ -6,6 +6,7 @@
 #pragma once
 
 #include "common/file.h"
+#include "common/parallelRunner.h"
 #include <p2putils/xmstream.h>
 #include <chrono>
 #include <filesystem>
@@ -41,6 +42,16 @@ public:
   bool allocate(uint32_t size, std::pair<uint32_t, uint32_t> &position);
   bool copy(uint32_t srcFileNo, uint32_t srcOffset, uint32_t dstFileNo, uint32_t dstOffset, uint32_t size);
   bool append2(void *prefix, uint32_t prefixSize, void *data, uint32_t size, std::pair<uint32_t, uint32_t> &position);
+
+  // Records the caller laid out back to back, a run of them at a time. Every run gets its place -
+  // whole in one file - then they are written, on the runner when there is one, and a file is
+  // synced once for all of them: appending them one by one was two copies on a single thread
+  struct CRun {
+    const void *Data;
+    uint32_t Size;
+    std::pair<uint32_t, uint32_t> Position;
+  };
+  bool appendRuns(CRun *runs, size_t count, CParallelRunner *runner);
 
   bool flush();
   bool empty() const { return FileNo_ == 0 && FileOffset_ == 0; }

@@ -283,7 +283,7 @@ private:
   std::chrono::time_point<std::chrono::steady_clock> HeaderDownloadingStartTime_ = TimeUnknown;
 
   std::unique_ptr<uint64_t[]> ReceivedBytes_;
-  // Sent-side slots are shared: the pipeline relay callback sends from the serial thread, which aliases worker0
+  // Sent-side slots are shared: the pipeline relay callback sends from the connect thread, which aliases worker0
   std::unique_ptr<std::atomic<uint64_t>[]> SentBytes_;
   std::unique_ptr<uint64_t[]> ReceivedCommands_;
   std::unique_ptr<std::atomic<uint64_t>[]> SentCommands_;
@@ -499,7 +499,7 @@ public:
             bool scheduledBlock,
             bool downloadFinished);
   void Sync(std::vector<BC::Proto::BlockHashTy> &hashes);
-  void setBulkFeed(bool bulk) { Pipeline_->setBulkFeed(bulk); }
+  void setMode(EBlockPipelineMode mode) { Pipeline_->setMode(mode); }
 
   // API
   void enumeratePeers(std::function<void(Peer*)> callback) {

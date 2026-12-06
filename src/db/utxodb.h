@@ -12,6 +12,7 @@
 #include "db/outpointKey.h"
 #include "dbengine/swmrcache.h"
 #include "BC/script.h"
+#include "common/parallelRunner.h"
 
 // The key is the outpoint shared with spentdb; the name says what it means here
 using CUnspentOutputKey = COutpointKey;
@@ -71,6 +72,12 @@ struct CUtxoValueCodec {
   static bool unpack(const void *data, size_t size, xvector<uint8_t> &out);
 };
 
+// The utxo writes of one prepared segment, built by its preparation: the outputs that outlive the
+// segment and the spends of older coins, one layer per shard
+struct CUtxoSegmentLayer {
+  std::unique_ptr<dbengine::CKvSegmentLayers<CUnspentOutputKey>> Layers;
+};
+
 class UTXODb : public CChainDb<dbengine::CKvBase<CUnspentOutputKey, CUtxoValueCodec>> {
 public:
   UTXODb() : CChainDb<dbengine::CKvBase<CUnspentOutputKey, CUtxoValueCodec>>("utxo") {}
@@ -84,6 +91,15 @@ public:
   // meta receives the coin word
   bool query(const BC::Proto::BlockHashTy &txid, unsigned txoutIdx, xvector<uint8_t> &result, uint32_t &meta, bool cacheOnly = false) const;
   bool cacheEnabled() const { return Cache_.enabled(); }
+  // Hints ahead of a query(): the cache's tag words of the outpoint, then its slot (CSwmrCache)
+  void prefetchTags(const uint8_t *txid, unsigned txoutIdx) const {
+    if (Cache_.enabled())
+      Cache_.prefetchTags(txid, txoutIdx);
+  }
+  void prefetchSlot(const uint8_t *txid, unsigned txoutIdx) const {
+    if (Cache_.enabled())
+      Cache_.prefetchSlot(txid, txoutIdx, false);
+  }
 
   // Cache dump location and the block index resolving the stamp height;
   // must be called before initialize()
@@ -100,6 +116,26 @@ public:
   void connect(CBlockBatch batch,
                BlockInMemoryIndex &blockIndex,
                BlockDatabase &blockDb) final;
+
+  // A segment's layer, built by its preparation as sorted layers, one per shard (see
+  // segmentShardsNum): what connect() would have written for the same batch. A record is the
+  // output info followed by its meta, segmentRecord() writes it
+  std::shared_ptr<CUtxoSegmentLayer> newSortedSegmentLayer() const {
+    auto layer = std::make_shared<CUtxoSegmentLayer>();
+    layer->Layers.reset(new dbengine::CKvSegmentLayers<CUnspentOutputKey>(segmentShardsNum(), segmentShardByPrefix()));
+    return layer;
+  }
+  size_t segmentShardsNum() const { return this->engineShardsNum(); }
+  bool segmentShardByPrefix() const { return this->engineShardByPrefix(); }
+  static size_t segmentRecordSize(size_t infoSize) { return infoSize + sizeof(uint32_t); }
+  static void segmentRecord(void *dst, const void *info, size_t infoSize, uint32_t meta) {
+    memcpy(dst, info, infoSize);
+    memcpy(static_cast<uint8_t*>(dst) + infoSize, &meta, sizeof(meta));
+  }
+
+  // connect() of a batch whose layer is built already: the cache follows the layer, the layer
+  // enters the revision whole
+  void connectSegmentLayer(CBlockBatch batch, CUtxoSegmentLayer &layer, CParallelRunner &runner);
 
   void disconnect(const BC::Common::BlockIndex *index,
                   const BC::Proto::CBlock &block,
@@ -139,6 +175,12 @@ private:
   }
 
   uint32_t version() final { return 1; }
+  // Shards are ranges of the txid, the way the preparation lays a segment out, and each one has a
+  // flusher of its own: the plain fold is per shard and shares nothing
+  void engineOptions(dbengine::CKvEngine<CUnspentOutputKey>::CConfig &cfg) final {
+    cfg.ShardByPrefix = true;
+    cfg.FlushPerShard = true;
+  }
   bool initializeImpl(config4cpp::Configuration *cfg) override;
 
   // No-dump warmup: one streaming pass over the shards, inserting every

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "db/utxodb.h"
+#include "common/parallelRunner.h"
 #include <tbb/concurrent_queue.h>
 #include <atomic>
 #include <functional>
@@ -52,15 +53,17 @@ public:
   // Both take utxodb here, on the caller's thread, and reach the archive databases
   // through the queue. A connect is a run - a block connected on its own is a batch
   // of one; a disconnect walks a fork down and comes a block at a time
-  void connect(CBlockBatch batch, BlockInMemoryIndex &blockIndex, bool wakeUp = false);
+  // utxoLayer: the batch's utxo writes built by its preparation, nullptr to have utxodb walk it
+  void connect(CBlockBatch batch, BlockInMemoryIndex &blockIndex,
+               CUtxoSegmentLayer *utxoLayer = nullptr, CParallelRunner *runner = nullptr);
 
   void disconnect(BC::Common::BlockIndex *index,
                   const BC::Proto::CBlock &block,
                   const BC::Proto::CBlockLinkedOutputs &linkedOutputs,
                   const BC::Proto::CBlockValidationData &validationData,
-                  BlockInMemoryIndex &blockIndex,
-                  bool wakeUp = false);
+                  BlockInMemoryIndex &blockIndex);
 
+  // The storage thread takes what connect and disconnect have queued for the archive databases
   void wakeUp();
 
   // Activated on the caller's thread after every utxo connect and disconnect, once the new
@@ -102,6 +105,25 @@ private:
   // parsed block data the refs point into, so both live exactly as long as the batch does
   std::vector<CBlockRef> Batch_;
   std::vector<intrusive_ptr<BC::Common::CIndexCacheObject>> BatchObjects_;
+  static constexpr size_t MaxBatchMemory = 1024u << 20;
+  size_t BatchMemory_ = 0;
+
+  // Linked outputs take their stored form on this pool, a batch at a time: one thread doing it
+  // fell thousands of blocks behind the connects, and the blocks it had not written yet filled
+  // the block cache the readers are throttled by
+  // A block's record in the stream of the thread that serialized it - its size, then its bytes -
+  // and the run of such records it is written to the file with
+  struct CLinkedBytes {
+    xmstream *Stream;
+    size_t Offset;
+    uint32_t Size;
+    uint32_t Run;
+    uint32_t RunOffset;
+  };
+  CParallelRunner WriteRunner_;
+  std::vector<CLinkedBytes> BatchLinked_;
+  std::vector<LinearDataStorage::CRun> BatchRuns_;
+  uint64_t BatchNo_ = 0;
 
   std::vector<BC::Common::BlockIndex*> CachedBlocks_;
   std::chrono::time_point<std::chrono::steady_clock> LastFlushTime_ = std::chrono::steady_clock::now();

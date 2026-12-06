@@ -73,6 +73,10 @@ bool UTXODb::query(const BC::Proto::BlockHashTy &txid, unsigned txoutIdx, xvecto
 
 bool UTXODb::initializeImpl(config4cpp::Configuration *cfg)
 {
+  // A prepared segment's layer is a flush of its own, hundreds of thousands of records: a file
+  // beats the memtable there, a live block's few records stay in it
+  DirectSstMinRecords_ = static_cast<size_t>(cfg->lookupInt("utxo", "directSstMinRecords", 65536));
+
   int cacheSizeMb = cfg->lookupInt("utxo", "cacheSizeMb", 0);
   if (cacheSizeMb <= 0)
     return true;
@@ -260,6 +264,46 @@ void UTXODb::connect(CBlockBatch batch, BlockInMemoryIndex&, BlockDatabase&)
     assert((outOrdinal + 63) / 64 == validationData.OutputSpentLocally.size());
   }
   commit(writer, batch.back().Index->Header.GetHash(), seq);
+}
+
+// How many records ahead of a cache update its tag words are asked for; the slot at half of it
+static constexpr size_t CacheAhead = 16;
+
+void UTXODb::connectSegmentLayer(CBlockBatch batch, CUtxoSegmentLayer &layer, CParallelRunner &runner)
+{
+  const uint64_t seq = beginChange(batch.size());
+  if (Cache_.enabled()) {
+    // The layer holds a key once, so the pool may write the cache with disjoint keys. The floor
+    // moves only around the wave: the table keeps a quarter of its limit in slack, and a segment
+    // adds far less
+    Cache_.maintain();
+    Cache_.ensureHeightCapacity(batch.back().Index->Height);
+    Cache_.setConcurrentMutators(true);
+    for (size_t i = 0; i < layer.Layers->shardsNum(); i++) {
+      const dbengine::CLayer<CUnspentOutputKey> *shard = layer.Layers->layer(i);
+      runner.run(shard->slotsCount(), [this, shard](size_t begin, size_t end) {
+        // A record is two or three memory misses in the cache; asked for ahead, they overlap
+        shard->forEachSealedAhead(begin, end, CacheAhead, [this](const CUnspentOutputKey &key, const dbengine::CGenRecord &rec, bool halfway) {
+          if (!halfway)
+            Cache_.prefetchTags(key.Tx.begin(), key.Index);
+          else
+            Cache_.prefetchSlot(key.Tx.begin(), key.Index, !rec.tombstone());
+        }, [this](const CUnspentOutputKey &key, const dbengine::CGenRecord &rec) {
+          if (rec.tombstone()) {
+            cacheRemove(key);
+            return;
+          }
+          const size_t size = rec.size() - sizeof(uint32_t);
+          uint32_t meta;
+          memcpy(&meta, static_cast<const uint8_t*>(rec.payload()) + size, sizeof(meta));
+          cacheAdd(key, rec.payload(), size, meta);
+        });
+      }, true);
+    }
+    Cache_.setConcurrentMutators(false);
+    Cache_.maintain();
+  }
+  commitSegment(*layer.Layers, batch.back().Index->Header.GetHash(), seq);
 }
 
 // The disconnect walk. It does not honour the run pair marks: a same-block

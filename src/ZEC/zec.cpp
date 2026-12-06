@@ -216,7 +216,7 @@ UInt<256> ZEC::Common::GetBlockProof(const Proto::CBlockHeader &header)
 }
 
 bool ZEC::Common::checkBlockStandalone(const Proto::CBlock &block,
-                                      Proto::CBlockValidationData&,
+                                      Proto::CBlockValidationData &validation,
                                       const ChainParams &chainParams,
                                       std::string &error)
 {
@@ -224,15 +224,13 @@ bool ZEC::Common::checkBlockStandalone(const Proto::CBlock &block,
 
   // Block validation
   isValid &= BTC::validateBlockSize(block, ZEC::Configuration::MaxBlockSize, error);
-  isValid &= BTC::validateMerkleRoot(block, error);
-
-  // ZEC has no witness data, HasWitnessData stays false as initialized
+  isValid &= BTC::validateMerkleRoot(block, validation.TxIds, error);
+  isValid &= BTC::validateBlockCoinbase(block, error);
+  isValid &= BTC::validateBlockSigOps(block, ZEC::Configuration::MaxBlockSigOps, error);
 
   // Transaction validation
-  isValid &= BTC::validateBlockCoinbase(block, error);
   for (const auto &tx: block.Vtx)
     isValid &= checkTransactionStandalone(tx, chainParams, error);
-  isValid &= BTC::validateBlockSigOps(block, ZEC::Configuration::MaxBlockSigOps, error);
   return isValid;
 }
 

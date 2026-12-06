@@ -8,7 +8,7 @@
 
 // The script interpreter: the spends off the fast path's templates. Core's VerifyScript with its
 // rules and errors - legacy scripts, P2SH, witness v0, taproot and tapscript. Signatures are checked
-// at once, whatever the mode of the fast path
+// at once, or taken as valid on trust
 
 namespace BTC {
 
@@ -37,11 +37,12 @@ EScriptError verifyScript(Script::CSpan scriptSig,
                           uint32_t flags,
                           CScriptInput &input);
 
-// The input of a CTxChecker: digests from the transaction's shared ones, signatures by libsecp256k1
+// The input of a CTxChecker: digests from the transaction's shared ones, signatures by libsecp256k1.
+// trust: a signature that some digest could make valid is valid, nothing is hashed or verified
 template<typename TxTy>
 class CTxScriptInput final : public CScriptInput {
 public:
-  CTxScriptInput(CTxChecker<TxTy> &checker, size_t input) : Checker_(checker), Input_(input) {
+  CTxScriptInput(CTxChecker<TxTy> &checker, size_t input, bool trust) : Checker_(checker), Input_(input), Trust_(trust) {
     const TxTy &tx = checker.tx();
     TxVersion = static_cast<uint32_t>(tx.Version);
     LockTime = tx.LockTime;
@@ -53,6 +54,8 @@ public:
     uint8_t hashType;
     if (!ecdsaJob(signature, key, job, hashType))
       return false;
+    if (Trust_)
+      return true;
     const TxTy &tx = Checker_.tx();
     job.Digest = version == ESigVersion::Base
       ? sighashLegacy(tx, Input_, scriptCode.Data, scriptCode.Size, hashType)
@@ -65,6 +68,8 @@ public:
     uint8_t hashType;
     if (EScriptError error = checkSchnorrSignature(signature, tx.TxOut.size() > Input_, hashType); error != EScriptError::Ok)
       return error;
+    if (Trust_)
+      return EScriptError::Ok;
     CSigJob job;
     job.Kind = ESigKind::Schnorr;
     job.PubKeySize = 32;
@@ -77,11 +82,12 @@ public:
 private:
   CTxChecker<TxTy> &Checker_;
   size_t Input_;
+  bool Trust_;
 };
 
-// One input under the flags, Ok when the spend is valid
+// One input under the flags, Ok when the spend is valid. trust: with its signatures taken as valid
 template<typename TxTy>
-EScriptError interpretInput(CTxChecker<TxTy> &checker, size_t input, uint32_t flags)
+EScriptError interpretInput(CTxChecker<TxTy> &checker, size_t input, uint32_t flags, bool trust = false)
 {
   const auto &in = checker.tx().TxIn[input];
   // A record of OP_RETURN keeps no script, and no utxo is one: its first opcode is all that runs
@@ -90,7 +96,7 @@ EScriptError interpretInput(CTxChecker<TxTy> &checker, size_t input, uint32_t fl
   const Script::CSpan scriptPubKey = Script::restoreScript(checker.spent(input), restored) ? Script::CSpan{restored.data(), restored.size()}
                                                                                           : Script::CSpan{opReturn, 1};
 
-  CTxScriptInput<TxTy> scriptInput(checker, input);
+  CTxScriptInput<TxTy> scriptInput(checker, input, trust);
   return verifyScript({in.ScriptSig.data(), in.ScriptSig.size()},
                       scriptPubKey,
                       {in.WitnessStack.data(), in.WitnessStack.size()},

@@ -117,9 +117,9 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
   const uint32_t count = best->Height - firstNeeded->Height + 1;
   LOG_F(INFO, "Update %s: connecting %u blocks", name, count);
 
-  // As deep as the pipeline admits work: inside this window a fast database is free to run
-  // ahead of a slow one
-  const size_t ringDepth = params.ReadyQueueDepth + params.PrepLanes;
+  // How many batches the databases hold at once: inside this window a fast database is free to
+  // run ahead of a slow one
+  const size_t ringDepth = 3;
   std::deque<std::unique_ptr<CInFlightBatch>> ring;
 
   uint32_t fed = 0;
@@ -129,11 +129,11 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
   unsigned portionNum = 0;
   unsigned portionSize = count / 20 + 1;
 
-  // Called by the serial stage, in chain order, one batch at a time
-  pipeline.setCatchUpSink([&](std::unique_ptr<CSegment> segment) {
+  // Called on the connect thread, in chain order, one batch at a time
+  pipeline.setReplaySink([&](std::unique_ptr<CSegment> segment) {
     auto entry = std::make_unique<CInFlightBatch>();
-    entry->Refs.reserve(segment->Objects.size());
-    for (CSegment::CObject &object: segment->Objects) {
+    entry->Refs.reserve(segment->Blocks.size());
+    for (CSegment::CObject &object: segment->Blocks) {
       BC::Common::CIndexCacheObject *cached = object.Object.get();
       entry->Refs.push_back(BC::DB::CBlockRef{object.Index, cached->block(), &cached->linkedOutputs(), &cached->validationData()});
     }
@@ -146,7 +146,7 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
     data->shareAdd(1);
 
     // Archive first and without waiting: its workers chew while this thread takes the utxo and
-    // the lanes prepare the next batch
+    // the reader prepares the next batch
     if (archive) {
       entry->Task.Batch = entry->Refs;
       entry->Task.BlockIndex = &blockIndex;
@@ -171,7 +171,7 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
     // This thread is done with the blocks; whichever database finishes last frees them
     CSegment::shareRelease(data);
 
-    // The ring is how far the feed may run ahead of the slowest worker. It holds the refs the
+    // The ring is how far the replay may run ahead of the slowest worker. It holds the refs the
     // workers still read, not the blocks - those are gone by then
     if (archive) {
       ring.push_back(std::move(entry));
@@ -185,7 +185,7 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
   auto startTime = std::chrono::steady_clock::now();
   uint64_t totalBytesRead = 0;
 
-  CCatchUpReader reader(storage.blockDb(),
+  CReplayReader reader(storage.blockDb(),
                         chainParams,
                         storage.cache(),
                         firstNeeded,
@@ -203,18 +203,19 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
       break;
 
     totalBytesRead += segment->Size;
-    // Returns once the pipeline has room for it
-    pipeline.feed(std::move(segment));
+    // One segment at a time: this one was read while the databases took the previous one
+    pipeline.waitAll();
+    pipeline.submitReplaySegment(std::move(segment));
   }
 
-  pipeline.waitDrained();
+  pipeline.waitAll();
 
   // The pipeline is empty, the databases may still be reading the last batches of it
   while (!ring.empty()) {
     archive->wait(ring.front()->Task);
     ring.pop_front();
   }
-  pipeline.setCatchUpSink(nullptr);
+  pipeline.setReplaySink(nullptr);
 
   if (reader.failed())
     return false;
@@ -223,7 +224,7 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
 
   // Before the compaction wait, so the rows it writes are part of the same
   // debt - and inside the measure, because the archive is not caught up until
-  // what the catch-up put off has been built
+  // what the replay put off has been built
   if (archive && !archive->finishInitialBuild())
     return false;
 

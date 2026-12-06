@@ -263,22 +263,19 @@ bool checkBlockStandalone(const LTC::Proto::CBlock &block,
                           std::string &error)
 {
   bool isValid = true;
-  bool hasWitnessData = false;
 
   // Block validation
   // The extension block is outside the size limit, as it is outside Core's
   isValid &= BTC::validateBlockSize(block, LTC::Configuration::MaxBlockSize, error,
                                     LTC::Proto::CSerializeCtx(false, false));
   isValid &= BTC::validateMerkleRoot(block, validation.TxIds, error);
-  isValid &= BTC::validateWitnessCommitment(block, hasWitnessData, error);
-
-  validation.HasWitnessData = hasWitnessData;
+  isValid &= BTC::validateWitnessCommitment(block, validation.TxIds, validation.HasWitnessData, error);
+  isValid &= BTC::validateBlockCoinbase(block, error);
+  isValid &= BTC::validateBlockSigOps(block, LTC::Configuration::MaxBlockSigOps, error);
 
   // Transaction validation
-  isValid &= BTC::validateBlockCoinbase(block, error);
   for (const auto &tx: block.Vtx)
     isValid &= checkTransactionStandalone(tx, chainParams, error);
-  isValid &= BTC::validateBlockSigOps(block, LTC::Configuration::MaxBlockSigOps, error);
   return isValid;
 }
 

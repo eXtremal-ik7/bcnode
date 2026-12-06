@@ -52,11 +52,11 @@ public:
   }
 
   // Owner only: gives the role back. Returns true when work appeared and the role was taken
-  // again, so the caller keeps sequencing. 'pending' is evaluated after the release: a
-  // request published by a thread that lost the role race must not be missed
-  template<typename F> bool release(F pending) {
+  // again, so the caller keeps sequencing. The list is checked after the release: a node pushed
+  // by a thread that lost the role race must not be missed
+  bool release() {
     Owner_.store(0);
-    if (Head_.load() == nullptr && !pending())
+    if (Head_.load() == nullptr)
       return false;
 
     return tryAcquire();

@@ -56,7 +56,6 @@ public:
     }
   };
 
-  using CTxValidationData = BTC::Proto::CTxValidationData;
   using CBlockValidationData = BTC::Proto::CBlockValidationData;
   using CBlockLinkedOutputs = BTC::Proto::CBlockLinkedOutputs;
   using CTxLinkedOutputs = BTC::Proto::CTxLinkedOutputs;

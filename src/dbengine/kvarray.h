@@ -177,7 +177,7 @@ public:
         // Exact on first touch - the unit's count is known up front - then
         // doubled, so the copies stay amortized O(1) per element
         header->Capacity = std::max<uint64_t>(header->Count, 2 * (prev ? prev->Capacity : 0));
-        header->Items = static_cast<CItem*>(writer.allocRaw(hash, header->Capacity * sizeof(CItem)));
+        header->Items = static_cast<CItem*>(writer.allocRaw(key, hash, header->Capacity * sizeof(CItem)));
         if (prevCount)
           memcpy(static_cast<void*>(header->Items), prev->Items, prevCount * sizeof(CItem));
       }

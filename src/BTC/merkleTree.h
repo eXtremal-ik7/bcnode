@@ -26,8 +26,9 @@ BaseBlob<256> calculateBlockMerkleRoot(const BlockTy &block)
   return calculateMerkleRoot(hashes.get(), txNum);
 }
 
-template<typename BlockTy>
-BaseBlob<256> calculateBlockWitnessMerkleRoot(const BlockTy &block)
+// A transaction without a witness has its txid for the wtxid, so that one comes from txIds
+template<typename BlockTy, typename TxIdsTy>
+BaseBlob<256> calculateBlockWitnessMerkleRoot(const BlockTy &block, const TxIdsTy &txIds)
 {
   size_t txNum = block.Vtx.size();
   std::unique_ptr<BaseBlob<256>[]> hashes(new BaseBlob<256>[txNum]);
@@ -36,7 +37,7 @@ BaseBlob<256> calculateBlockWitnessMerkleRoot(const BlockTy &block)
   if (txNum >= 1)
     hashes[0].setNull();
   for (size_t i = 1; i < txNum; i++)
-    hashes[i] = block.Vtx[i].getWTxid();
+    hashes[i] = block.Vtx[i].hasWitness() ? block.Vtx[i].getWTxid() : txIds[i];
 
   return calculateMerkleRoot(hashes.get(), txNum);
 }

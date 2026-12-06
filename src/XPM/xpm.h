@@ -145,7 +145,7 @@ namespace Common {
       results[i] = checkConsensus(*headers[i], ctx, chainParams);
   }
 
-  static inline void initializeValidationContext(const Proto::CBlock &block, Proto::CBlockValidationData &ctx) { BTC::validationDataInitialize(block, ctx); }
+  static inline void initializeValidationContext(const Proto::CBlock &block, Proto::CBlockValidationData &ctx, bool isBatchPrepare = false) { BTC::validationDataInitialize(block, ctx, isBatchPrepare); }
 
   bool checkBlockStandalone(const Proto::CBlock &block,
                             Proto::CBlockValidationData &validation,

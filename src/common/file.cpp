@@ -9,6 +9,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 static_assert(sizeof(off_t) == 8, "off_t is 32 bit");
@@ -55,7 +56,7 @@ ssize_t FileDescriptor::read(void *data, size_t offset, size_t size)
   return pread64ReturnValue == 0 ? ptr - static_cast<uint8_t*>(data) : -1;
 }
 
-ssize_t FileDescriptor::write(const void *data, size_t offset, size_t size)
+ssize_t FileDescriptor::write(const void *data, size_t offset, size_t size, bool sync)
 {
   const uint8_t *ptr = static_cast<const uint8_t*>(data);
   size_t remaining = size;
@@ -65,13 +66,20 @@ ssize_t FileDescriptor::write(const void *data, size_t offset, size_t size)
     ptr += pread64ReturnValue;
     offset += pread64ReturnValue;
     if (remaining == 0) {
-      fsync(Fd_);
+      if (sync)
+        fsync(Fd_);
       return ptr - static_cast<const uint8_t*>(data);
     }
   }
 
-  fsync(Fd_);
+  if (sync)
+    fsync(Fd_);
   return pread64ReturnValue == 0 ? ptr - static_cast<const uint8_t*>(data) : -1;
+}
+
+bool FileDescriptor::sync()
+{
+  return fsync(Fd_) == 0;
 }
 
 bool FileDescriptor::truncate(size_t size)
@@ -82,6 +90,27 @@ bool FileDescriptor::truncate(size_t size)
 bool FileDescriptor::isOpened()
 {
   return Fd_ > 0;
+}
+
+CFileMap::CFileMap(const std::filesystem::path &path, size_t size)
+{
+  if (!size)
+    return;
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0)
+    return;
+  void *data = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+  ::close(fd);
+  if (data == MAP_FAILED)
+    return;
+  Data_ = static_cast<const uint8_t*>(data);
+  Size_ = size;
+}
+
+CFileMap::~CFileMap()
+{
+  if (Data_)
+    munmap(const_cast<uint8_t*>(Data_), Size_);
 }
 
 #else // Win32 implementation
@@ -150,7 +179,13 @@ ssize_t FileDescriptor::read(void *data, size_t offset, size_t size)
   return size - remaining;
 }
 
-ssize_t FileDescriptor::write(const void *data, size_t offset, size_t size)
+// write() does not sync here, so there is nothing a later sync() owes
+bool FileDescriptor::sync()
+{
+  return true;
+}
+
+ssize_t FileDescriptor::write(const void *data, size_t offset, size_t size, bool)
 {
   size_t remaining = size;
   while (remaining) {
@@ -190,5 +225,32 @@ bool FileDescriptor::truncate(size_t size)
 bool FileDescriptor::isOpened()
 {
   return Fd_ != INVALID_HANDLE_VALUE;
+}
+
+CFileMap::CFileMap(const std::filesystem::path &path, size_t size)
+{
+  if (!size)
+    return;
+  // Shared for writing too: the block storage may hold the same file open
+  HANDLE file = CreateFileW(path.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (file == INVALID_HANDLE_VALUE)
+    return;
+  // The view keeps the mapping alive and the mapping keeps the file: both handles end here
+  HANDLE mapping = CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL);
+  CloseHandle(file);
+  if (!mapping)
+    return;
+  void *data = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size);
+  CloseHandle(mapping);
+  if (!data)
+    return;
+  Data_ = static_cast<const uint8_t*>(data);
+  Size_ = size;
+}
+
+CFileMap::~CFileMap()
+{
+  if (Data_)
+    UnmapViewOfFile(Data_);
 }
 #endif

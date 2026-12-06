@@ -46,6 +46,9 @@ inline std::shared_ptr<rocksdb::Cache> kvBlockCache(config4cpp::Configuration *c
   return cache;
 }
 
+// The pool compaction runs on, set once for every database of the process
+static constexpr rocksdb::CpuPriority CompactionPriority = rocksdb::CpuPriority::kLow;
+
 #pragma pack(push, 1)
 struct CBaseCfg {
   uint32_t Version;
@@ -155,6 +158,14 @@ public:
       // levels: 15% less compaction on a catch-up of the address history
       options.max_bytes_for_level_base = static_cast<uint64_t>(cfg->lookupInt("rocksdb", "levelBaseMb", 1024)) << 20;
 
+      // A compaction of level 0 rewrites the whole level under it, so the files it waits for
+      // is how often that happens; 0 leaves rocksdb's own 4
+      if (int trigger = cfg->lookupInt("rocksdb", "level0Trigger", 0)) {
+        options.level0_file_num_compaction_trigger = trigger;
+        options.level0_slowdown_writes_trigger = std::max(20, trigger * 4);
+        options.level0_stop_writes_trigger = std::max(36, trigger * 6);
+      }
+
       // One background pool serves every database, so this is a machine-wide
       // setting: a bulk catch-up owes tens of GB of compaction and rocksdb
       // throttles the writer until it is paid, while most of a big box idles.
@@ -164,6 +175,9 @@ public:
       unsigned cores = std::max(std::thread::hardware_concurrency(), 4u);
       options.max_background_jobs = cfg->lookupInt("rocksdb", "backgroundJobs", std::clamp(cores / 4, 4u, 16u));
       options.max_subcompactions = cfg->lookupInt("rocksdb", "subcompactions", std::clamp(cores / 8, 1u, 8u));
+      // Compaction takes the processors the pipeline leaves: it is paid in the background, and
+      // a write stall is what tells the pipeline it fell behind
+      rocksdb::Env::Default()->LowerThreadPoolCPUPriority(rocksdb::Env::LOW, CompactionPriority);
 
       // Nothing here is journalled: only a joint flush keeps a batch spanning
       // families from surviving in one of them and being lost in another
@@ -261,6 +275,8 @@ public:
     typename CKvEngine<CKey>::CConfig engineCfg;
     engineCfg.Name = Name_;
     engineCfg.EraBytes = static_cast<size_t>(cfg->lookupInt(Name_.c_str(), "eraSizeMb", 256)) << 20;
+    engineCfg.FlushMinLayers = static_cast<size_t>(std::max(cfg->lookupInt(Name_.c_str(), "flushMinLayers", 1), 1));
+    engineOptions(engineCfg);
     return Engine_.initialize(engineCfg, shards, this, Stamp_);
   }
 
@@ -292,6 +308,8 @@ public:
   virtual uint32_t version() = 0;
   // Family-level knobs, read before initializeImpl - the leaves override that one
   virtual void configure(config4cpp::Configuration*) {}
+  // What a database asks of the engine beyond the defaults: shard layout, flusher threads
+  virtual void engineOptions(typename CKvEngine<CKey>::CConfig&) {}
 
   // Whether this database splits its key space into column families at all -
   // what a batch has to be made atomic across
@@ -322,6 +340,15 @@ protected:
   void commit(CKvWriter<CKey> &writer, const BaseBlob<256> &stamp, uint64_t seq = 0) {
     Stamp_ = stamp;
     Engine_.commitLive(writer, stamp, seq);
+  }
+
+  // A segment's writes built away from the mutator, then published whole by it, like commit()
+  // How the engine shards, for a caller that builds a segment layer shard by shard
+  size_t engineShardsNum() const { return Engine_.shardsNum(); }
+  bool engineShardByPrefix() const { return Engine_.shardByPrefix(); }
+  void commitSegment(CKvSegmentLayers<CKey> &layers, const BaseBlob<256> &stamp, uint64_t seq = 0) {
+    Stamp_ = stamp;
+    Engine_.commitSegment(layers, stamp, seq);
   }
 
   // Every batch carries the stamp: without WAL a crash rolls data and position

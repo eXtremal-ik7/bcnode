@@ -19,7 +19,11 @@ CInputVerdict verifyInput(CTxChecker<TxTy> &checker, size_t input, uint32_t flag
 {
   if (std::optional<CInputVerdict> verdict = fastPathInput(checker, input, flags, mode, batch))
     return *verdict;
-  const EScriptError error = interpretInput(checker, input, flags);
+  // Trust reaches the interpreter too. A script that fails with every signature valid may count on
+  // one that is not (CHECKSIG NOT before NULLFAIL): it runs again with the real ones
+  EScriptError error = interpretInput(checker, input, flags, mode == ESigMode::Trust);
+  if (error != EScriptError::Ok && mode == ESigMode::Trust)
+    error = interpretInput(checker, input, flags);
   return {error == EScriptError::Ok ? EVerdict::Valid : EVerdict::Invalid, error, true};
 }
 

@@ -18,10 +18,13 @@ private:
   bool Own_;
 
   // Only Size_ elements are alive, so only they may be copied and only they will be destroyed
+  // Locals, not members, in the element loops: a store through T = uint8_t may alias Data_, and a
+  // member forces a reload per byte instead of a memcpy/memset
   void reallocate(size_t newMemorySize) {
     T *newData = static_cast<T*>(operator new(sizeof(T)*newMemorySize));
-    for (size_t i = 0; i < Size_; i++)
-      new(&newData[i]) T(Data_[i]);
+    T *data = Data_;
+    for (size_t i = 0, size = Size_; i < size; i++)
+      new(&newData[i]) T(data[i]);
 
     free();
     Data_ = newData;
@@ -94,7 +97,9 @@ public:
   xvector(T *data, size_t size, bool own=false): Data_(data), Size_(size), MemorySize_(size), Own_(own) {}
   ~xvector() { free(); }
   
+  // Drops the buffer it owned before: a vector filled again would otherwise leak it
   void set(T *data, size_t size, size_t memorySize, bool own=false) {
+    free();
     Data_ = data;
     Size_ = size;
     MemorySize_ = memorySize;
@@ -124,8 +129,9 @@ public:
     if (Size_ < size)
       grow(size);
 
+    T *data = Data_;
     for (size_t i = Size_; i < size; i++)
-      new(&Data_[i]) T();
+      new(&data[i]) T();
 
     Size_ = size;
   }

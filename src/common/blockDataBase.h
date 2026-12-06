@@ -12,6 +12,7 @@
 #include <tbb/concurrent_unordered_map.h>
 #include <filesystem>
 #include <functional>
+#include <memory>
 
 struct BCNodeContext;
 struct asyncBase;
@@ -32,8 +33,10 @@ BC::Common::BlockIndex *rebaseChain(BC::Common::BlockIndex *newBest,
 
 // Does not wait for a concurrent writer. Read Header/Prev only after BFHeaderDone.
 // Does not check PoW; pass workChecked only if the caller has already verified it.
+// The best of the blocks the header makes ready goes to the pipeline
 BC::Common::BlockIndex *addHeader(BlockInMemoryIndex &blockIndex,
                                  BC::Common::ChainParams &chainParams,
+                                 CBlockPipeline &pipeline,
                                  const BC::Proto::CBlockHeader &header,
                                  bool workChecked = false);
 
@@ -46,8 +49,10 @@ enum class EBlockDataResult {
 // Publish a decoded block. The index owns a reference to object after Accepted; file coordinates
 // are present for disk blocks and absent for network blocks. Accepted need not mean HeaderDone:
 // a concurrent header writer will finish publication without making this caller wait.
+// The best of the blocks it makes ready goes to the pipeline
 EBlockDataResult addBlock(BlockInMemoryIndex &blockIndex,
                          BC::Common::ChainParams &chainParams,
+                         CBlockPipeline &pipeline,
                          const intrusive_ptr<BC::Common::CIndexCacheObject> &object,
                          uint32_t fileNo,
                          uint32_t fileOffset,
@@ -57,30 +62,41 @@ EBlockDataResult addBlock(BlockInMemoryIndex &blockIndex,
 // invalid ancestor.
 BC::Common::BlockIndex *bestReadyBlock(BlockInMemoryIndex &blockIndex);
 
+// The segment linker's buffers, kept by the preparation thread from one segment to the next: the sizes
+// repeat, and fresh memory of that size is paid for in page faults
+struct CLinkScratch;
+struct CLinkScratchDeleter { void operator()(CLinkScratch *scratch) const; };
+using CLinkScratchPtr = std::unique_ptr<CLinkScratch, CLinkScratchDeleter>;
+CLinkScratchPtr makeLinkScratch();
+
 // Everything a segment needs before the chain state matters: proof of work, standalone and
 // contextual checks in parallel waves, then the linking of its inputs - what a block of the
 // segment answers for itself, what an earlier block of the segment answers, and what only the
 // state right before the segment can answer (the residual list, tried in the utxo cache). Then
-// the scripts of every transaction whose spent outputs are all known. A block that fails its own
-// checks cuts the segment short. False when nothing of it is left
+// the scripts of every transaction whose spent outputs are all known. A block that fails is
+// marked invalid with the blocks of the segment above it, and the segment fails whole
 bool prepareSegment(BC::Common::ChainParams &chainParams,
                     BC::DB::Storage &storage,
                     CParallelRunner &runner,
+                    CLinkScratch &linkScratch,
                     CSegment &segment,
                     bool prefetch,
                     EScriptCheck scriptCheck);
 
 // Connect of a prepared segment: rebase if needed, the existence wave over the residual inputs,
-// the script wave over the transactions the preparation left, then apply block by block. Every verdict is made before
-// the first block lands - a segment reaches the chain whole or not at all. On failure *failedAt
-// is the position of the block the chain stops at
+// the script wave over the transactions the preparation left, then apply block by block. Every
+// verdict is made before the first block lands - a segment reaches the chain whole or not at
+// all. On failure the block the chain stops at is marked invalid, as in the preparation
 bool connectSegment(BlockInMemoryIndex &blockIndex,
                     BC::Common::ChainParams &chainParams,
                     BC::DB::Storage &storage,
                     CParallelRunner &runner,
                     CSegment &segment,
-                    EScriptCheck scriptCheck,
-                    size_t *failedAt);
+                    EScriptCheck scriptCheck);
+
+// A segment that will not connect: what its preparation left in the blocks holds only for this
+// segment connecting whole, so a later connect of them starts clean
+void discardSegment(CSegment &segment);
 
 // What the script checks of blocks went through since the start; relaxed counters
 struct CScriptCheckStats {
@@ -127,23 +143,12 @@ public:
 
   // The best chain by height; any thread
   BC::Common::BlockIndex *indexByHeight(uint32_t height) { return BlockHeightIndex_.get(height); }
-  // One writer at a time: the index loader at startup, then the pipeline's serial stage
+  // One writer at a time: the index loader at startup, then the pipeline's connect thread
   void setIndexByHeight(uint32_t height, BC::Common::BlockIndex *index) { BlockHeightIndex_.set(height, index); }
 
   auto &blockIndex() { return BlockIndex_; }
 
-  void notifyReady(BC::Common::BlockIndex *index) {
-    CBlockPipeline *pipeline = ReadyPipeline_.load(std::memory_order_acquire);
-    if (pipeline)
-      pipeline->submit(index);
-  }
-
-  void setReadyPipeline(CBlockPipeline *pipeline) {
-    ReadyPipeline_.store(pipeline, std::memory_order_release);
-  }
-
 private:
-  std::atomic<CBlockPipeline*> ReadyPipeline_ = nullptr;
   tbb::concurrent_unordered_map<BC::Proto::BlockHashTy, BC::Common::BlockIndex*, std::hash<BC::Proto::BlockHashTy>> BlockIndex_;
   CSwmrArray<BC::Common::BlockIndex*> BlockHeightIndex_;
   std::atomic<BC::Common::BlockIndex*> BestIndex_ = nullptr;
@@ -163,7 +168,15 @@ public:
   LinearDataStorage &blockReader() { return BlockStorage_; }
   LinearDataStorage &linkedOutputsReader() { return LinkedOutputsStorage_; }
 
-  bool writeBlock(BC::Common::BlockIndex *index, bool *needFlush);
+  // linkedOutputs: the block's linked outputs serialized already (serializeLinkedOutputs) by a
+  // caller that did a batch of them in parallel; nullptr to have it done here
+  bool writeBlock(BC::Common::BlockIndex *index, bool *needFlush, const void *linkedOutputs = nullptr, uint32_t linkedOutputsSize = 0);
+  static void serializeLinkedOutputs(const BC::Common::BlockIndex *index, xmstream &out);
+  // The two halves of writeBlock for blocks already on the disk, a batch at a time: the linked
+  // outputs of the batch as runs of records - each its size, then its bytes - written by the
+  // runner, then every block's index entry with the place of its record
+  bool writeLinkedRuns(LinearDataStorage::CRun *runs, size_t count, CParallelRunner *runner) { return LinkedOutputsStorage_.appendRuns(runs, count, runner); }
+  bool writeBlockIndex(BC::Common::BlockIndex *index, std::pair<uint32_t, uint32_t> linkedPosition, uint32_t linkedOutputsSize);
   bool flush() { return BlockStorage_.flush() && IndexStorage_.flush() && LinkedOutputsStorage_.flush(); }
   uint32_t magic() { return Magic_; }
 
@@ -212,7 +225,7 @@ intrusive_ptr<BC::Common::CIndexCacheObject> objectByIndex(BC::Common::BlockInde
 
 // The single definition of what a stored block must become before a database may connect or
 // disconnect it: linked outputs and validation data (txids, consensus exemptions) filled in.
-// objectByIndex reads the bytes itself, the catch-up reader brings them from a combined
+// objectByIndex reads the bytes itself, the replay reader brings them from a combined
 // read. 'info' accounts the result, null for a block nobody budgets for
 intrusive_ptr<BC::Common::CIndexCacheObject> objectFromStoredBytes(BC::Common::BlockIndex *index,
                                                                    BC::Common::ChainParams &chainParams,
@@ -225,11 +238,11 @@ intrusive_ptr<BC::Common::CIndexCacheObject> objectFromStoredBytes(BC::Common::B
 // Reads blocks back in chain order for a database that is behind, a batch at a time: a block
 // and its linked outputs come from one combined read, then a persistent worker pool decodes the
 // whole wave before the batch enters the ordered pipeline stage.
-class CCatchUpReader {
+class CReplayReader {
 public:
   // batchSizeLimit/batchBlocksLimit cut the batch, same meaning as the segment limits of the
   // pipeline; the disk read stays combined across whatever piece of it is contiguous
-  CCatchUpReader(BlockDatabase &blockDb,
+  CReplayReader(BlockDatabase &blockDb,
                  BC::Common::ChainParams &chainParams,
                  CAllocationInfo &allocationInfo,
                  BC::Common::BlockIndex *first,

@@ -245,11 +245,12 @@ public:
   // output stands alone, so this only picks it out - and a template because every coin on
   // this format has a transaction type of its own over the same CTxOut
   template<typename TxTy>
-  static void parseTransactionOutput(const TxTy &tx, size_t outIndex, xmstream &unspentOutputInfo) {
-    parseTransactionOutput(tx.TxOut[outIndex], unspentOutputInfo);
+  static uint8_t parseTransactionOutput(const TxTy &tx, size_t outIndex, xmstream &unspentOutputInfo) {
+    return parseTransactionOutput(tx.TxOut[outIndex], unspentOutputInfo);
   }
 
-  static void parseTransactionOutput(const BC::Proto::CTxOut &out, xmstream &unspentOutputInfo);
+  // Returns the type of the record, CUnspentOutputInfo::EType
+  static uint8_t parseTransactionOutput(const BC::Proto::CTxOut &out, xmstream &unspentOutputInfo);
 
 };
 

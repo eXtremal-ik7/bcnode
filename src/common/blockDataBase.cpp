@@ -6,7 +6,9 @@
 #include "blockDataBase.h"
 #include "BC/script.h"
 #include "dbengine/keyHash.h"
+#include "dbengine/kvlayer.h"
 #include "db/storage.h"
+#include "common/file.h"
 #include "common/fopen.h"
 #include "common/parallelRunner.h"
 #include "common/smallStream.h"
@@ -18,11 +20,20 @@
 #include "thirdparty/ankerl/unordered_dense.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <limits>
+#include <type_traits>
 #include <deque>
 #include <thread>
 
 struct BlockPosition {
   uint32_t Offset;
+  uint32_t Size;
+};
+
+// Record header of a block file, little-endian
+struct CBlockFileRecord {
+  uint32_t Magic;
   uint32_t Size;
 };
 
@@ -55,6 +66,9 @@ static bool resolveBlockInputs(BC::Proto::CBlockLinkedOutputs &linkedOutputs, BC
   ankerl::unordered_dense::set<CUnspentOutputKey> removed;
 
   assert(validationData.TxIds.size() == block.Vtx.size());
+  // A block linked alone: the pipeline may have left the topology unfilled, or filled it for a
+  // segment that never connected
+  BTC::fillLocalSpendTopology(block, validationData);
   // Built already when a run answered some of the inputs
   if (linkedOutputs.Tx.empty())
     linkedOutputs.build(block, sizeof(BC::Script::CUnspentOutputInfo));
@@ -131,21 +145,37 @@ static bool resolveBlockInputs(BC::Proto::CBlockLinkedOutputs &linkedOutputs, BC
 // its block invalid. The wave is the critical path, so it takes the pool before preparation
 static void resolveSegmentResidual(CSegment &segment, const BC::DB::UTXODb &db, const BC::Common::ChainParams &chainParams, CParallelRunner &runner)
 {
-  const std::vector<CSegment::CInput> &inputs = segment.Inputs;
+  // How many inputs ahead of a query the cache's tag words of its key are asked for; the slot
+  // at half of it
+  constexpr size_t ResidualAhead = 16;
+  const CSegment::CInput *inputs = segment.Inputs.data();
+  const size_t inputsCount = segment.Inputs.size();
+  // A coin that is not there is the rare case: only then are the inputs walked again for the
+  // blocks it fails. The walk is a memory miss per input, and this thread is the critical path
+  std::atomic<bool> missing = false;
 
-  runner.run(inputs.size(), [&inputs, &segment, &db, &chainParams](size_t begin, size_t end) {
+  runner.run(inputsCount, [inputs, inputsCount, &segment, &db, &chainParams, &missing](size_t begin, size_t end) {
+    bool chunkMissing = false;
     for (size_t i = begin; i < end; i++) {
+      if (i + ResidualAhead < inputsCount)
+        db.prefetchTags(inputs[i + ResidualAhead].Tx, inputs[i + ResidualAhead].Index);
+      if (i + ResidualAhead / 2 < inputsCount)
+        db.prefetchSlot(inputs[i + ResidualAhead / 2].Tx, inputs[i + ResidualAhead / 2].Index);
+
       const CSegment::CInput &input = inputs[i];
-      const CSegment::CObject &entry = segment.Objects[input.Object];
+      const CSegment::CObject &entry = segment.Blocks[input.Object];
       BC::Common::CIndexCacheObject *object = entry.Object.get();
-      const auto &txin = object->block()->Vtx[input.TxIdx].TxIn[input.InIdx];
       auto &slot = object->linkedOutputs().Tx[input.TxIdx].TxIn[input.InIdx];
       uint32_t &meta = object->linkedOutputs().Meta[input.Ordinal];
+      BC::Proto::BlockHashTy txid;
+      memcpy(txid.begin(), input.Tx, sizeof(input.Tx));
       // Emptied first: an empty slot is the only thing that means "the coin is not there", and a
       // block prepared twice still carries what an earlier wave found
       slot.resize(0);
-      if (!db.query(txin.PreviousOutputHash, txin.PreviousOutputIndex, slot, meta))
+      if (!db.query(txid, input.Index, slot, meta)) {
+        chunkMissing = true;
         continue;
+      }
       meta = linkedMeta(meta);
       // An immature coin is not there for this block either
       if (!coinMature(meta, entry.Index->Height, chainParams)) {
@@ -153,19 +183,24 @@ static void resolveSegmentResidual(CSegment &segment, const BC::DB::UTXODb &db, 
               "Block %s (%u) spends immature coin %s:%u",
               entry.Index->Header.GetHash().getHexLE().c_str(),
               entry.Index->Height,
-              txin.PreviousOutputHash.getHexLE().c_str(),
-              txin.PreviousOutputIndex);
+              txid.getHexLE().c_str(),
+              input.Index);
         slot.resize(0);
+        chunkMissing = true;
       }
     }
+    if (chunkMissing)
+      missing.store(true, std::memory_order_relaxed);
   }, /*priority=*/true);
 
-  for (const CSegment::CInput &input: inputs) {
-    if (segment.Objects[input.Object].Object.get()->linkedOutputs().Tx[input.TxIdx].TxIn[input.InIdx].empty())
-      segment.Objects[input.Object].Completable = false;
+  if (missing.load(std::memory_order_relaxed)) {
+    for (const CSegment::CInput &input: segment.Inputs) {
+      if (segment.Blocks[input.Object].Object.get()->linkedOutputs().Tx[input.TxIdx].TxIn[input.InIdx].empty())
+        segment.Blocks[input.Object].Completable = false;
+    }
   }
 
-  for (CSegment::CObject &entry: segment.Objects) {
+  for (CSegment::CObject &entry: segment.Blocks) {
     entry.Object.get()->validationData().InputsResolved = entry.Completable;
     entry.Object.get()->validationData().InputsInvalid = !entry.Completable;
   }
@@ -572,43 +607,33 @@ static bool switchTo(BC::Common::BlockIndex *newBest,
   return true;
 }
 
-// Open addressing tables for the linking of one segment. A slot holds the hash and where the key
-// already lives (validation data txids, the outpoint of an input) instead of the key itself: one
-// array, no allocation per entry. Linking is the serial stretch of the preparation, and
-// std::unordered_* cost it a malloc per insert and a pointer chase per lookup
+// Linking of a whole segment. Every input and output is laid out by the shard of its txid, in
+// chain order; one key never leaves its shard, so a shard replays the serial walk with a table of
+// its own, and the shards run on the pool. Double spends, BIP30 repeats and the exact place to cut
+// come out of that order. Nothing is looked up in the database here - that state does not exist
+// yet. A pair inside the segment is marked on both sides and skipped by the databases, which holds
+// only because the segment connects as one operation
 namespace {
-struct CTxSlot {
-  uint64_t Hash;      // 0 - empty slot
-  uint32_t Block;
-  uint32_t TxIdx;
-  uint32_t OutBase;   // block-wide ordinal of the first output of the transaction
-  uint32_t Reserved;
-};
+constexpr unsigned LinkShardBits = 10;
+constexpr size_t LinkShards = size_t(1) << LinkShardBits;
+// A layout chunk: its keys and the region they are scattered into, some 90 bytes an item, stay in
+// the second level cache of the thread laying it out - four times bigger, the items were misses to
+// memory. Still enough items to pay for the chunk's row of shard counters
+constexpr size_t LinkChunkItems = 4096;
 
-struct CSpendSlot {
-  uint64_t Hash;      // 0 - empty slot
-  uint32_t Input;     // position in the residual list, where the outpoint is
-  uint32_t Reserved;
-};
-
-// Hashing is db/keyHash.h; the only thing added here is the sentinel: a slot with hash 0 is the
-// free slot of these tables. A txid is a hash already, so a word of it is the hash of a txid
-inline uint64_t occupied(uint64_t hash) { return hash ? hash : 1; }
-
-inline uint64_t txidHash(const BC::Proto::TxHashTy &txid) { return occupied(txid.get64(0)); }
-
-inline uint64_t outpointHash(const BC::Proto::TxHashTy &txid, uint32_t index)
+// Top bits of the stored key, the order a layer of the segment would be flushed in; a txid is
+// uniform, and the outputs of one transaction share a shard
+inline size_t linkShardIdx(const BC::Proto::TxHashTy &txid)
 {
-  return occupied(dbengine::hashOutpoint(txid.begin(), index).H1);
+  const uint8_t *bytes = txid.begin();
+  return ((static_cast<size_t>(bytes[0]) << 8) | bytes[1]) >> (16 - LinkShardBits);
 }
 
-// Load factor 1/2
-size_t tableSize(size_t expected)
+// A slot with hash 0 is the free slot of a shard table
+inline uint64_t outpointHash(const BC::Proto::TxHashTy &txid, uint32_t index)
 {
-  size_t size = 1024;
-  while (size < expected * 2)
-    size <<= 1;
-  return size;
+  const uint64_t hash = dbengine::hashOutpoint(txid.begin(), index).H1;
+  return hash ? hash : 1;
 }
 
 void markOrdinal(xvector<uint64_t> &bits, size_t ordinal, size_t count)
@@ -620,234 +645,563 @@ void markOrdinal(xvector<uint64_t> &bits, size_t ordinal, size_t count)
 
   bits[ordinal >> 6] |= 1ull << (ordinal & 63);
 }
-}
 
-// Linking of a whole segment: an input is answered by its own block, then by an earlier block of
-// the segment, and anything older goes on the residual list. Nothing is looked up - that state
-// does not exist yet. A pair inside the segment is marked on both sides and skipped by the
-// databases, which holds only because the segment connects as one operation
-static void resolveSegmentInputs(CSegment &segment, const BC::Common::ChainParams &chainParams)
+constexpr uint32_t LinkInputFlag = 0x80000000u;
+// InputCreator: the segment-wide index of the output an input spends, or one of these
+constexpr uint32_t LinkResidual = 0xFFFFFFFFu;
+constexpr uint32_t LinkInvalid = 0xFFFFFFFEu;
+// OutputSpender: the segment-wide index of the input spending the output, and a flag for an
+// output that repeats a txid whose earlier copy was still there to spend
+constexpr uint32_t LinkNoSpender = 0x7FFFFFFFu;
+// How many inputs ahead of a spend its output's record is asked for
+constexpr size_t LinkAhead = 16;
+constexpr uint32_t LinkTwinInvalid = 0x80000000u;
+
+// CScratchVector (blockPipeline.h) holds the scratch arrays: plain records only - BaseBlob copies
+// by memcpy but declares it
+
+// An input or an output of a block, taken while the block is still in the cache from its checks;
+// the chunk lays these out instead of walking the decoded transactions again
+struct CLinkKey {
+  // A copy: by the time the chunk writes its keys out, its first blocks have left the cache
+  BC::Proto::TxHashTy Txid;
+  uint32_t Index;
+  uint32_t TxIdx;      // | LinkInputFlag for an input
+};
+
+// An input or an output of the segment in its shard. The key is inline: a shard compares keys of
+// the whole segment, and a pointer back to them is a miss each
+struct CLinkItem {
+  BC::Proto::TxHashTy Txid;
+  uint32_t Index;
+  uint32_t Pos;        // segment-wide output index, or input index | LinkInputFlag
+  uint32_t BlockIdx;
+  uint32_t TxIdx;
+};
+
+enum class ELinkSlot : uint32_t { Live, Spent, Tombstone };
+
+struct CLinkSlot {
+  uint64_t Hash;
+  uint32_t ItemIdx;
+  ELinkSlot State;
+  uint32_t SpentBlockIdx;
+};
+
+// What a spend or the layer takes from an output, by its segment-wide index: one cache line
+// instead of two arrays and the block's own offset table. DataSize zero is an output that is no
+// utxo
+struct CLinkOutput {
+  uint32_t BlockIdx;
+  uint32_t TxIdx;
+  uint32_t DataOffset;
+  uint32_t DataSize;
+};
+
+// A block in the segment-wide numbering; the next entry (a sentinel after the last block) closes
+// its ranges
+struct CLinkBlock {
+  uint32_t FirstTxIdx;
+  uint32_t FirstInputIdx;
+  uint32_t FirstOutputIdx;
+};
+
+inline size_t linkBlockOfTx(const std::vector<CLinkBlock> &blocks, size_t segmentTxIdx)
 {
-  const size_t count = segment.Objects.size();
-
-  segment.Inputs.clear();
-
-  // Kept between segments (same size every time, warm memory); one set per preparation lane
-  static thread_local std::vector<CTxSlot> txTable;
-  static thread_local std::vector<CSpendSlot> spendTable;
-  static thread_local std::vector<const BC::Proto::TxHashTy*> txIds;
-
-  size_t txCount = 0;
-  size_t inputCount = 0;
-  txIds.resize(count);
-  for (size_t pos = 0; pos < count; pos++) {
-    const BC::Proto::CBlockValidationData &validationData = segment.Objects[pos].Object.get()->validationDataConst();
-    txIds[pos] = validationData.TxIds.begin();
-    txCount += validationData.TxIds.size();
-    inputCount += validationData.InputLocalTx.size();
-  }
-
-  const size_t txMask = tableSize(txCount) - 1;
-  const size_t spendMask = tableSize(inputCount) - 1;
-  txTable.assign(txMask + 1, CTxSlot{});
-  spendTable.assign(spendMask + 1, CSpendSlot{});
-
-  // Where a transaction of the segment lives, nullptr when this txid is seen the first time
-  auto txInsert = [&](uint64_t hash, const BC::Proto::TxHashTy &txid, uint32_t block, uint32_t txIdx, uint32_t outBase) -> CTxSlot* {
-    size_t pos = hash & txMask;
-    for (;;) {
-      CTxSlot &slot = txTable[pos];
-      if (!slot.Hash) {
-        slot = CTxSlot{hash, block, txIdx, outBase, 0};
-        return nullptr;
-      }
-      if (slot.Hash == hash && txIds[slot.Block][slot.TxIdx] == txid)
-        return &slot;
-      pos = (pos + 1) & txMask;
-    }
-  };
-
-  auto txFind = [&](uint64_t hash, const BC::Proto::TxHashTy &txid) -> const CTxSlot* {
-    size_t pos = hash & txMask;
-    for (;;) {
-      const CTxSlot &slot = txTable[pos];
-      if (!slot.Hash)
-        return nullptr;
-      if (slot.Hash == hash && txIds[slot.Block][slot.TxIdx] == txid)
-        return &slot;
-      pos = (pos + 1) & txMask;
-    }
-  };
-
-  // The outpoint of a residual input, read back from where it lives
-  auto outpointOf = [&](uint32_t inputIdx, uint32_t &index) -> const BC::Proto::TxHashTy& {
-    const CSegment::CInput &input = segment.Inputs[inputIdx];
-    const auto &txin = segment.Objects[input.Object].Object.get()->block()->Vtx[input.TxIdx].TxIn[input.InIdx];
-    index = txin.PreviousOutputIndex;
-    return txin.PreviousOutputHash;
-  };
-
-  // False when the segment already spends this coin: the residual wave would find it for both,
-  // and that is a double spend
-  auto spendInsert = [&](uint64_t hash, uint32_t inputIdx) -> bool {
-    size_t pos = hash & spendMask;
-    for (;;) {
-      CSpendSlot &slot = spendTable[pos];
-      if (!slot.Hash) {
-        slot = CSpendSlot{hash, inputIdx, 0};
-        return true;
-      }
-      if (slot.Hash == hash) {
-        uint32_t indexA, indexB;
-        const BC::Proto::TxHashTy &a = outpointOf(slot.Input, indexA);
-        const BC::Proto::TxHashTy &b = outpointOf(inputIdx, indexB);
-        if (indexA == indexB && a == b)
-          return false;
-      }
-      pos = (pos + 1) & spendMask;
-    }
-  };
-
-  for (size_t pos = 0; pos < count; pos++) {
-    BC::Common::CIndexCacheObject *object = segment.Objects[pos].Object.get();
-    BC::Proto::CBlock &block = *object->block();
-    BC::Proto::CBlockValidationData &validationData = object->validationData();
-    BC::Proto::CBlockLinkedOutputs &linkedOutputs = object->linkedOutputs();
-
-    assert(validationData.TxIds.size() == block.Vtx.size());
-
-    // Nothing to link: the same-block topology already proved the block invalid, and the segment
-    // is cut here
-    if (validationData.LocalSpendInvalid) {
-      segment.Objects[pos].Completable = false;
-      validationData.InputsInvalid = true;
-      continue;
-    }
-
-    // Built already when the block was prepared before, or loaded with its links
-    if (linkedOutputs.Tx.empty())
-      linkedOutputs.build(block, sizeof(BC::Script::CUnspentOutputInfo));
-
-    // An input left unresolved keeps its block out of the chain; the truncation happens after
-    // the linking, so nothing else has to stop here
-    bool completable = true;
-    size_t inOrdinal = 0;
-    const uint32_t height = segment.Objects[pos].Index->Height;
-
-    for (size_t txIdx = 1; txIdx < block.Vtx.size(); txIdx++) {
-      BC::Proto::CTransaction &tx = block.Vtx[txIdx];
-      auto &txLinked = linkedOutputs.Tx[txIdx];
-
-      for (size_t j = 0; j < tx.TxIn.size(); j++, inOrdinal++) {
-        const auto &txin = tx.TxIn[j];
-        auto &txinLinked = txLinked.TxIn[j];
-        uint32_t &meta = linkedOutputs.Meta[inOrdinal];
-
-        // Spend of an output of this very block; the topology pass checked it
-        uint32_t localTxIdx = validationData.InputLocalTx[inOrdinal];
-        if (localTxIdx != BC::Proto::CBlockValidationData::NoLocalTx) {
-          const BC::Proto::CTransaction &localTx = block.Vtx[localTxIdx];
-          SmallStream<128> s;
-          BC::Script::parseTransactionOutput(localTx, txin.PreviousOutputIndex, s);
-          txinLinked.resize(s.sizeOf());
-          memcpy(txinLinked.begin(), s.data(), s.sizeOf());
-          meta = BC::DB::utxoMeta(height, BC::DB::utxoCreationFlags(localTx, localTxIdx, txin.PreviousOutputIndex));
-          if (!coinMature(meta, height, chainParams))
-            completable = false;
-          continue;
-        }
-
-        // Spend of an output created by an earlier block of the segment
-        uint64_t hash = txidHash(txin.PreviousOutputHash);
-        if (const CTxSlot *slot = txFind(hash, txin.PreviousOutputHash)) {
-          BC::Common::CIndexCacheObject *creator = segment.Objects[slot->Block].Object.get();
-          BC::Proto::CBlockValidationData &creatorData = creator->validationData();
-          const BC::Proto::CTransaction &creatorTx = creator->block()->Vtx[slot->TxIdx];
-          if (txin.PreviousOutputIndex >= creatorTx.TxOut.size()) {
-            completable = false;
-            continue;
-          }
-
-          // Spent once already inside the segment, or not a utxo at all
-          size_t ordinal = slot->OutBase + txin.PreviousOutputIndex;
-          if (creatorData.outputSpentLocally(ordinal) || creatorData.outputSpentInBatch(ordinal)) {
-            completable = false;
-            continue;
-          }
-          size_t infoSize;
-          const void *info = creatorData.outputData(ordinal, infoSize);
-          if (!infoSize) {
-            completable = false;
-            continue;
-          }
-
-          txinLinked.resize(infoSize);
-          memcpy(txinLinked.begin(), info, infoSize);
-          meta = BC::DB::utxoMeta(segment.Objects[slot->Block].Index->Height,
-                                  BC::DB::utxoCreationFlags(creatorTx, slot->TxIdx, txin.PreviousOutputIndex));
-          if (!coinMature(meta, height, chainParams)) {
-            completable = false;
-            continue;
-          }
-          markOrdinal(creatorData.OutputSpentInBatch, ordinal, creatorData.OutputSpentLocally.size() * 64);
-          markOrdinal(validationData.InputSpendsInBatch, inOrdinal, validationData.InputLocalTx.size());
-          continue;
-        }
-
-        // A coin older than the segment: only the serial stage sees the state it lives in
-        uint32_t inputIdx = static_cast<uint32_t>(segment.Inputs.size());
-        segment.Inputs.push_back(CSegment::CInput{static_cast<uint32_t>(pos),
-                                                  static_cast<uint32_t>(txIdx),
-                                                  static_cast<uint32_t>(j),
-                                                  static_cast<uint32_t>(inOrdinal)});
-        if (!spendInsert(outpointHash(txin.PreviousOutputHash, txin.PreviousOutputIndex), inputIdx)) {
-          segment.Inputs.pop_back();
-          completable = false;
-        }
-      }
-    }
-    assert(inOrdinal == validationData.InputLocalTx.size());
-
-    uint32_t outBase = 0;
-    for (size_t txIdx = 0; txIdx < block.Vtx.size(); txIdx++) {
-      uint32_t outputsNum = static_cast<uint32_t>(block.Vtx[txIdx].TxOut.size());
-      const BC::Proto::TxHashTy &txid = validationData.TxIds[txIdx];
-      CTxSlot *twin = txInsert(txidHash(txid), txid, static_cast<uint32_t>(pos), static_cast<uint32_t>(txIdx), outBase);
-      if (twin) {
-        // The same txid twice inside the segment: legal only while every output of the earlier
-        // one is spent (BIP30), and impossible since BIP34. Otherwise the block hides a live coin
-        BC::Common::CIndexCacheObject *twinObject = segment.Objects[twin->Block].Object.get();
-        const BC::Proto::CBlockValidationData &twinData = twinObject->validationDataConst();
-        uint32_t twinOutputs = static_cast<uint32_t>(twinObject->block()->Vtx[twin->TxIdx].TxOut.size());
-
-        bool spent = true;
-        for (uint32_t i = 0; i < twinOutputs; i++) {
-          size_t ordinal = twin->OutBase + i;
-          if (!twinData.outputSpentLocally(ordinal) && !twinData.outputSpentInBatch(ordinal)) {
-            spent = false;
-            break;
-          }
-        }
-
-        // A BIP30 repeat is valid with the twin's coins still live and overwrites them. Either
-        // way the newer transaction becomes the creator a later spend links to
-        if (spent || validationData.CoinbaseRepeat) {
-          twin->Block = static_cast<uint32_t>(pos);
-          twin->TxIdx = static_cast<uint32_t>(txIdx);
-          twin->OutBase = outBase;
-        } else {
-          completable = false;
-        }
-      }
-      outBase += outputsNum;
-    }
-
-    // A verdict of the segment, not a lookup that came too early
-    segment.Objects[pos].Completable = completable;
-    validationData.InputsInvalid = !completable;
-  }
+  return std::upper_bound(blocks.begin(), blocks.end(), segmentTxIdx,
+                          [](size_t value, const CLinkBlock &linkBlock) { return value < linkBlock.FirstTxIdx; }) - blocks.begin() - 1;
+}
 }
 
+// Kept by the preparation thread between segments: the sizes repeat, warm memory
+// One write of a segment's utxo layer before it lands: Seq is the walk order, the later write of
+// a key wins, as it would in a layer filled one by one
+struct CLayerEntry {
+  uint64_t Prefix;
+  CUnspentOutputKey Key;
+  uint32_t Seq;
+  uint32_t Flags;
+  uint32_t InfoSize;
+  uint32_t Meta;
+  const void *Info;
+};
+
+struct CLinkScratch {
+  std::vector<CLinkBlock> Blocks;
+  // Layout chunks by their first block; a sentinel closes the last
+  std::vector<uint32_t> ChunkFirstBlockIdx;
+  // By chunk, LinkShards + 1 each: the piece of shard shardIdx the chunk laid out is
+  // Items[row[shardIdx], row[shardIdx + 1])
+  std::vector<uint32_t> ChunkShards;
+  CScratchVector<CLinkItem> Items;
+  // By segment-wide transaction index: block-wide ordinal of the transaction's first input
+  CScratchVector<uint32_t> TxFirstInputOrdinal;
+  // By segment-wide output index
+  CScratchVector<CLinkOutput> Outputs;
+  // By block: where its parsed output records start, what DataOffset counts from
+  std::vector<const uint8_t*> BlockOutputData;
+  CScratchVector<uint32_t> OutputSpender;
+  // By segment-wide input index
+  CScratchVector<uint32_t> InputCreator;
+  // The parts the inputs are linked in, by their first transaction: where a part's residual
+  // inputs start in segment.Inputs; a sentinel closes the last
+  std::vector<uint32_t> PartFirstResidual;
+  // By segment-wide transaction index: an input of it found no coin in the cache, its scripts
+  // wait for the connect
+  CScratchVector<uint8_t> TxScriptsLater;
+  // By link shard, the utxo layer build: its writes in key order, one per key, and where they
+  // split between two database shards
+  std::vector<CLayerEntry> LayerEntries[LinkShards];
+  uint32_t LayerSplit[LinkShards];
+  uint32_t LayerFirstDbShard[LinkShards];
+  size_t LayerBytes[LinkShards][2];
+  uint32_t LayerIndex[LinkShards][2];
+  size_t LayerOffset[LinkShards][2];
+};
+
+void CLinkScratchDeleter::operator()(CLinkScratch *scratch) const { delete scratch; }
+CLinkScratchPtr makeLinkScratch() { return CLinkScratchPtr(new CLinkScratch); }
+
+// The writes a link shard leaves in the segment's utxo layer: collected in walk order, sorted by
+// key and folded into one per key, as the put/erase of a live layer would. Run by the shard's own
+// replay, while its items and what it wrote for them are still in the cache
+static void collectShardLayer(const CSegment &segment, CLinkScratch &scratch, size_t shardIdx, size_t dbShardsNum)
+{
+  using CUtxoLayer = dbengine::CLayer<CUnspentOutputKey>;
+  const size_t chunksCount = scratch.ChunkFirstBlockIdx.size() - 1;
+  std::vector<CLayerEntry> &entries = scratch.LayerEntries[shardIdx];
+  entries.clear();
+  for (size_t chunkIdx = 0; chunkIdx < chunksCount; chunkIdx++) {
+    const uint32_t *row = &scratch.ChunkShards[chunkIdx * (LinkShards + 1)];
+    for (uint32_t itemIdx = row[shardIdx]; itemIdx < row[shardIdx + 1]; itemIdx++) {
+      const CLinkItem &item = scratch.Items[itemIdx];
+      CLayerEntry entry;
+      entry.Key.Tx = item.Txid;
+      entry.Key.Index = item.Index;
+      if (item.Pos & LinkInputFlag) {
+        if (scratch.InputCreator[item.Pos & ~LinkInputFlag] != LinkResidual)
+          continue;
+        entry.Flags = dbengine::CGenRecord::TombstoneFlag;
+        entry.InfoSize = 0;
+        entry.Info = nullptr;
+        entry.Meta = 0;
+      } else {
+        if ((scratch.OutputSpender[item.Pos] & ~LinkTwinInvalid) != LinkNoSpender)
+          continue;
+        const CLinkOutput output = scratch.Outputs[item.Pos];
+        const size_t infoSize = output.DataSize;
+        if (!infoSize)
+          continue;
+        const BC::Common::CIndexCacheObject *object = segment.Blocks[item.BlockIdx].Object.get();
+        const BC::Proto::CBlockValidationData &validationData = object->validationDataConst();
+        const void *info = validationData.OutputData.begin() + output.DataOffset;
+        // A coinbase below BIP34 may repeat an earlier one and land on its live coin
+        const BC::Proto::CTransaction &tx = object->block()->Vtx[item.TxIdx];
+        const bool mayRepeat = item.TxIdx == 0 && (validationData.CoinbaseRepeat || validationData.CoinbaseMayRepeat);
+        entry.Flags = mayRepeat ? dbengine::CGenRecord::MayExistBelowFlag : 0;
+        entry.InfoSize = static_cast<uint32_t>(infoSize);
+        entry.Info = info;
+        entry.Meta = BC::DB::utxoMeta(segment.Blocks[item.BlockIdx].Index->Height, BC::DB::utxoCreationFlags(tx, item.TxIdx, item.Index));
+      }
+      entry.Prefix = CUtxoLayer::keyPrefix(entry.Key);
+      entry.Seq = static_cast<uint32_t>(entries.size());
+      entries.push_back(entry);
+    }
+  }
+
+  std::sort(entries.begin(), entries.end(), [](const CLayerEntry &l, const CLayerEntry &r) {
+    if (l.Prefix != r.Prefix)
+      return l.Prefix < r.Prefix;
+    const int cmp = memcmp(&l.Key, &r.Key, sizeof(CUnspentOutputKey));
+    return cmp ? cmp < 0 : l.Seq < r.Seq;
+  });
+
+  // The fold: a tombstone survives the flush while the disk may hold the key - nothing before
+  // it here, or a write that admitted layers below; a write inherits that admission
+  size_t kept = 0;
+  for (size_t i = 0; i < entries.size(); i++) {
+    CLayerEntry entry = entries[i];
+    if (kept && memcmp(&entries[kept - 1].Key, &entry.Key, sizeof(CUnspentOutputKey)) == 0) {
+      const bool prevMeb = (entries[kept - 1].Flags & dbengine::CGenRecord::MayExistBelowFlag) != 0;
+      if (prevMeb)
+        entry.Flags |= dbengine::CGenRecord::MayExistBelowFlag;
+      entries[kept - 1] = entry;
+    } else {
+      if (entry.Flags & dbengine::CGenRecord::TombstoneFlag)
+        entry.Flags |= dbengine::CGenRecord::MayExistBelowFlag;
+      entries[kept++] = entry;
+    }
+  }
+  entries.resize(kept);
+
+  // Where the shard splits between database shards, and what each part takes
+  const uint32_t firstDbShard = static_cast<uint32_t>(dbengine::kvShardOf(entries.empty() ? CUnspentOutputKey{} : entries.front().Key, 0, dbShardsNum, true));
+  size_t split = entries.size();
+  size_t bytes[2] = {0, 0};
+  for (size_t i = 0; i < entries.size(); i++) {
+    if (split == entries.size() && dbengine::kvShardOf(entries[i].Key, 0, dbShardsNum, true) != firstDbShard)
+      split = i;
+    const size_t size = entries[i].Info ? BC::DB::UTXODb::segmentRecordSize(entries[i].InfoSize) : 0;
+    bytes[i < split ? 0 : 1] += CUtxoLayer::sortedEntryBytes(size);
+  }
+  scratch.LayerFirstDbShard[shardIdx] = firstDbShard;
+  scratch.LayerSplit[shardIdx] = static_cast<uint32_t>(split);
+  scratch.LayerBytes[shardIdx][0] = bytes[0];
+  scratch.LayerBytes[shardIdx][1] = bytes[1];
+}
+
+// The residual inputs are left in segment.Inputs, the verdicts in Completable. A residual input
+// takes the utxo cache's answer into its slot when prefetch is on: it warms the cache for the
+// existence wave and lets the scripts be checked here, with no authority over existence
+static void linkSegment(CSegment &segment,
+                        const BC::Common::ChainParams &chainParams,
+                        const BC::DB::UTXODb &db,
+                        bool prefetch,
+                        bool collectLayer,
+                        CParallelRunner &runner,
+                        CLinkScratch &scratch)
+{
+  // A link shard is a txid prefix range: with the database sharded by the prefix too, its writes
+  // in key order fall into at most two database shards, in order
+  assert((!collectLayer || db.segmentShardByPrefix()) && "a sorted segment layer needs shards by key prefix");
+  const size_t dbShardsNum = db.segmentShardsNum();
+  const std::vector<CLinkBlock> &blocks = scratch.Blocks;
+  const size_t blocksCount = segment.Blocks.size();
+  const size_t txsCount = blocks[blocksCount].FirstTxIdx;
+  const size_t chunksCount = scratch.ChunkFirstBlockIdx.size() - 1;
+  assert(blocks.size() == blocksCount + 1);
+
+  // 1. The layout is prepareSegmentBlocks'. 2. Every shard replays the serial walk over its keys. What it writes is by the index of its
+  // own inputs and outputs, which no other shard has
+  runner.run(LinkShards, [&](size_t firstShardIdx, size_t lastShardIdx) {
+    static thread_local std::vector<CLinkSlot> table;
+    const CLinkItem *items = scratch.Items.data();
+    for (size_t shardIdx = firstShardIdx; shardIdx < lastShardIdx; shardIdx++) {
+      size_t itemsCount = 0;
+      for (size_t chunkIdx = 0; chunkIdx < chunksCount; chunkIdx++) {
+        const uint32_t *row = &scratch.ChunkShards[chunkIdx * (LinkShards + 1)];
+        itemsCount += row[shardIdx + 1] - row[shardIdx];
+      }
+
+      // Load factor 1/2
+      size_t tableSize = 16;
+      while (tableSize < itemsCount * 2)
+        tableSize <<= 1;
+      const size_t mask = tableSize - 1;
+      table.assign(tableSize, CLinkSlot{});
+
+      for (size_t chunkIdx = 0; chunkIdx < chunksCount; chunkIdx++) {
+        const uint32_t *row = &scratch.ChunkShards[chunkIdx * (LinkShards + 1)];
+        for (uint32_t itemIdx = row[shardIdx]; itemIdx < row[shardIdx + 1]; itemIdx++) {
+          const CLinkItem &item = items[itemIdx];
+          const uint64_t hash = outpointHash(item.Txid, item.Index);
+          size_t slotIdx = hash & mask;
+          for (; table[slotIdx].Hash; slotIdx = (slotIdx + 1) & mask) {
+            if (table[slotIdx].Hash != hash)
+              continue;
+            const CLinkItem &other = items[table[slotIdx].ItemIdx];
+            if (other.Index == item.Index && other.Txid == item.Txid)
+              break;
+          }
+          CLinkSlot &slot = table[slotIdx];
+          const bool found = slot.Hash != 0;
+
+          if (item.Pos & LinkInputFlag) {
+            const uint32_t inputIdx = item.Pos & ~LinkInputFlag;
+            if (!found) {
+              // A coin older than the segment: only the connect sees the state it lives in. The
+              // tombstone stays, so a second spend of the same coin finds it
+              slot = CLinkSlot{hash, itemIdx, ELinkSlot::Tombstone, 0};
+              scratch.InputCreator[inputIdx] = LinkResidual;
+            } else if (slot.State == ELinkSlot::Live) {
+              const uint32_t outputIdx = items[slot.ItemIdx].Pos;
+              slot.State = ELinkSlot::Spent;
+              slot.SpentBlockIdx = item.BlockIdx;
+              scratch.InputCreator[inputIdx] = outputIdx;
+              scratch.OutputSpender[outputIdx] = (scratch.OutputSpender[outputIdx] & LinkTwinInvalid) | inputIdx;
+            } else {
+              // Taken already by an earlier input of the segment: this is the second spend
+              scratch.InputCreator[inputIdx] = LinkInvalid;
+            }
+          } else {
+            // The same txid again (BIP30): legal only while the earlier copy is gone at the start of
+            // this block, as Core checks it, or for a pinned coinbase repeat that overwrites it.
+            // Either way the newer output is the one a later spend takes
+            if (found) {
+              const bool unspent = slot.State == ELinkSlot::Live || (slot.State == ELinkSlot::Spent && slot.SpentBlockIdx == item.BlockIdx);
+              if (unspent && !segment.Blocks[item.BlockIdx].Object.get()->validationDataConst().CoinbaseRepeat)
+                scratch.OutputSpender[item.Pos] |= LinkTwinInvalid;
+            }
+            slot = CLinkSlot{hash, itemIdx, ELinkSlot::Live, 0};
+          }
+        }
+      }
+
+      if (collectLayer)
+        collectShardLayer(segment, scratch, shardIdx, dbShardsNum);
+    }
+  }, false, 1);
+
+  // 3. Every input, in parts of transactions: a block of a late segment is big enough to keep the
+  // pool waiting if it went whole. What an input writes is its own - slot, coin word, verdict.
+  // The parts are fixed ahead and their residual inputs counted, so that a part writes them in
+  // chain order straight into their place in segment.Inputs
+  const size_t partsCount = std::clamp<size_t>(txsCount / 64, 1, static_cast<size_t>(runner.threadsNum()) * 2);
+  auto partFirstTx = [txsCount, partsCount](size_t part) { return txsCount * part / partsCount; };
+  auto firstInputOfTx = [&](size_t segmentTxIdx) -> size_t {
+    if (segmentTxIdx >= txsCount)
+      return scratch.InputCreator.size();
+    return blocks[linkBlockOfTx(blocks, segmentTxIdx)].FirstInputIdx + scratch.TxFirstInputOrdinal[segmentTxIdx];
+  };
+  scratch.PartFirstResidual.assign(partsCount + 1, 0);
+  runner.run(partsCount, [&](size_t firstPart, size_t lastPart) {
+    const uint32_t *creators = scratch.InputCreator.data();
+    for (size_t part = firstPart; part < lastPart; part++) {
+      uint32_t count = 0;
+      for (size_t inputIdx = firstInputOfTx(partFirstTx(part)), end = firstInputOfTx(partFirstTx(part + 1)); inputIdx < end; inputIdx++)
+        count += creators[inputIdx] == LinkResidual;
+      scratch.PartFirstResidual[part + 1] = count;
+    }
+  }, false, 1);
+  for (size_t part = 0; part < partsCount; part++)
+    scratch.PartFirstResidual[part + 1] += scratch.PartFirstResidual[part];
+  segment.Inputs.resize(scratch.PartFirstResidual[partsCount]);
+  scratch.TxScriptsLater.assign(txsCount, 0);
+
+  runner.run(partsCount, [&](size_t firstPart, size_t lastPart) {
+   for (size_t part = firstPart; part < lastPart; part++) {
+    const size_t firstSegmentTxIdx = partFirstTx(part);
+    const size_t lastSegmentTxIdx = partFirstTx(part + 1);
+    if (firstSegmentTxIdx == lastSegmentTxIdx)
+      continue;
+    size_t blockIdx = linkBlockOfTx(blocks, firstSegmentTxIdx);
+    // The record of a spent output is a miss in another block of the segment, and the place it
+    // is found by is one more: both are asked for ahead, within the inputs of this range
+    const uint32_t *creators = scratch.InputCreator.data();
+    const CLinkOutput *outputs = scratch.Outputs.data();
+    const size_t endInputIdx = firstInputOfTx(lastSegmentTxIdx);
+    CSegment::CInput *residual = segment.Inputs.data() + scratch.PartFirstResidual[part];
+
+    // The cache's answer for a residual input is two or three misses of its own. It is asked
+    // LinkAhead residual inputs later, the misses meanwhile: the tag words at once, the slot
+    // half way
+    struct CPrefill {
+      const BC::Proto::CTxIn *TxIn;
+      xvector<uint8_t> *Slot;
+      uint32_t SegmentTxIdx;
+    };
+    CPrefill ring[LinkAhead];
+    size_t pushed = 0;
+    auto resolve = [&db, &scratch](const CPrefill &query) {
+      uint32_t cacheMeta;
+      if (!db.query(query.TxIn->PreviousOutputHash, query.TxIn->PreviousOutputIndex, *query.Slot, cacheMeta, /*cacheOnly=*/true))
+        scratch.TxScriptsLater[query.SegmentTxIdx] = 1;
+    };
+
+    for (size_t segmentTxIdx = firstSegmentTxIdx; segmentTxIdx < lastSegmentTxIdx; segmentTxIdx++) {
+      while (segmentTxIdx >= blocks[blockIdx + 1].FirstTxIdx)
+        blockIdx++;
+      const size_t txIdx = segmentTxIdx - blocks[blockIdx].FirstTxIdx;
+      if (!txIdx)
+        continue;
+
+      BC::Common::CIndexCacheObject *object = segment.Blocks[blockIdx].Object.get();
+      BC::Proto::CBlockValidationData &validationData = object->validationData();
+      BC::Proto::CBlockLinkedOutputs &linkedOutputs = object->linkedOutputs();
+      const BC::Proto::CTransaction &tx = object->block()->Vtx[txIdx];
+      const uint32_t height = segment.Blocks[blockIdx].Index->Height;
+      auto &txLinked = linkedOutputs.Tx[txIdx];
+      size_t inOrdinal = scratch.TxFirstInputOrdinal[segmentTxIdx];
+
+      for (size_t txinIdx = 0; txinIdx < tx.TxIn.size(); txinIdx++, inOrdinal++) {
+        const auto &txin = tx.TxIn[txinIdx];
+        auto &txinLinked = txLinked.TxIn[txinIdx];
+        const size_t inputIdx = blocks[blockIdx].FirstInputIdx + inOrdinal;
+        if (inputIdx + LinkAhead < endInputIdx) {
+          const uint32_t farIdx = creators[inputIdx + LinkAhead];
+          if (farIdx < LinkInvalid)
+            dbengine::kvPrefetch(&outputs[farIdx]);
+          const uint32_t nearIdx = creators[inputIdx + LinkAhead / 2];
+          if (nearIdx < LinkInvalid) {
+            const CLinkOutput &ahead = outputs[nearIdx];
+            const uint8_t *record = scratch.BlockOutputData[ahead.BlockIdx] + ahead.DataOffset;
+            dbengine::kvPrefetch(record);
+            dbengine::kvPrefetch(record + ahead.DataSize);
+          }
+        }
+
+        uint32_t &creatorIdx = scratch.InputCreator[inputIdx];
+        validationData.InputLocalTx[inOrdinal] = BC::Proto::CBlockValidationData::NoLocalTx;
+
+        if (creatorIdx == LinkInvalid)
+          continue;
+        if (creatorIdx == LinkResidual) {
+          // Emptied first: a block prepared before still carries what an earlier lookup found
+          txinLinked.resize(0);
+          CSegment::CInput &out = *residual++;
+          out.Object = static_cast<uint32_t>(blockIdx);
+          out.TxIdx = static_cast<uint32_t>(txIdx);
+          out.InIdx = static_cast<uint32_t>(txinIdx);
+          out.Ordinal = static_cast<uint32_t>(inOrdinal);
+          memcpy(out.Tx, txin.PreviousOutputHash.begin(), sizeof(out.Tx));
+          out.Index = txin.PreviousOutputIndex;
+          if (!prefetch) {
+            scratch.TxScriptsLater[segmentTxIdx] = 1;
+            continue;
+          }
+
+          db.prefetchTags(out.Tx, out.Index);
+          if (pushed >= LinkAhead)
+            resolve(ring[pushed % LinkAhead]);
+          ring[pushed % LinkAhead] = CPrefill{&txin, &txinLinked, static_cast<uint32_t>(segmentTxIdx)};
+          if (pushed >= LinkAhead / 2) {
+            const CPrefill &mid = ring[(pushed - LinkAhead / 2) % LinkAhead];
+            db.prefetchSlot(mid.TxIn->PreviousOutputHash.begin(), mid.TxIn->PreviousOutputIndex);
+          }
+          pushed++;
+          continue;
+        }
+
+        const CLinkOutput creatorOutput = scratch.Outputs[creatorIdx];
+        const uint32_t creatorBlockIdx = creatorOutput.BlockIdx;
+        const uint32_t creatorTxIdx = creatorOutput.TxIdx;
+        const BC::Common::CIndexCacheObject *creator = segment.Blocks[creatorBlockIdx].Object.get();
+        const BC::Proto::CTransaction &creatorTx = creator->block()->Vtx[creatorTxIdx];
+
+        // An empty record is an output that is no utxo: not there to spend
+        const size_t infoSize = creatorOutput.DataSize;
+        const void *info = scratch.BlockOutputData[creatorBlockIdx] + creatorOutput.DataOffset;
+        if (!infoSize) {
+          creatorIdx = LinkInvalid;
+          continue;
+        }
+
+        txinLinked.resize(infoSize);
+        memcpy(txinLinked.begin(), info, infoSize);
+        uint32_t &meta = linkedOutputs.Meta[inOrdinal];
+        meta = BC::DB::utxoMeta(segment.Blocks[creatorBlockIdx].Index->Height,
+                                BC::DB::utxoCreationFlags(creatorTx, creatorTxIdx, txin.PreviousOutputIndex));
+        if (!coinMature(meta, height, chainParams)) {
+          creatorIdx = LinkInvalid;
+          continue;
+        }
+
+        if (creatorBlockIdx == blockIdx)
+          validationData.InputLocalTx[inOrdinal] = creatorTxIdx;
+      }
+    }
+
+    for (size_t k = pushed > LinkAhead ? pushed - LinkAhead : 0; k < pushed; k++)
+      resolve(ring[k % LinkAhead]);
+    assert(residual == segment.Inputs.data() + scratch.PartFirstResidual[part + 1]);
+   }
+  }, false, 1);
+
+  // 4. Verdicts and the marks of the pairs, block by block: the bits of one block share words
+  // across transactions, so only the block's own task writes them
+  runner.run(blocksCount, [&](size_t firstBlockIdx, size_t lastBlockIdx) {
+    for (size_t blockIdx = firstBlockIdx; blockIdx < lastBlockIdx; blockIdx++) {
+      BC::Proto::CBlockValidationData &validationData = segment.Blocks[blockIdx].Object.get()->validationData();
+      const CLinkBlock &linkBlock = blocks[blockIdx];
+      const CLinkBlock &nextBlock = blocks[blockIdx + 1];
+      const size_t outputsCount = nextBlock.FirstOutputIdx - linkBlock.FirstOutputIdx;
+      const size_t inputsCount = nextBlock.FirstInputIdx - linkBlock.FirstInputIdx;
+      bool completable = true;
+
+      memset(validationData.OutputSpentLocally.begin(), 0, validationData.OutputSpentLocally.size() * sizeof(uint64_t));
+      for (size_t outOrdinal = 0; outOrdinal < outputsCount; outOrdinal++) {
+        uint32_t spender = scratch.OutputSpender[linkBlock.FirstOutputIdx + outOrdinal];
+        if (spender & LinkTwinInvalid)
+          completable = false;
+        spender &= ~LinkTwinInvalid;
+        if (spender == LinkNoSpender)
+          continue;
+        if (spender >= linkBlock.FirstInputIdx && spender < nextBlock.FirstInputIdx)
+          validationData.OutputSpentLocally[outOrdinal >> 6] |= 1ull << (outOrdinal & 63);
+        else
+          markOrdinal(validationData.OutputSpentInBatch, outOrdinal, outputsCount);
+      }
+
+      for (size_t inOrdinal = 0; inOrdinal < inputsCount; inOrdinal++) {
+        const uint32_t creatorIdx = scratch.InputCreator[linkBlock.FirstInputIdx + inOrdinal];
+        if (creatorIdx == LinkInvalid)
+          completable = false;
+        // Step 3 left the creator's transaction only where it is this block's
+        else if (creatorIdx != LinkResidual && validationData.InputLocalTx[inOrdinal] == BC::Proto::CBlockValidationData::NoLocalTx)
+          markOrdinal(validationData.InputSpendsInBatch, inOrdinal, inputsCount);
+      }
+
+      // A verdict of the segment, not a lookup that came too early
+      segment.Blocks[blockIdx].Completable = completable;
+      validationData.InputsInvalid = !completable;
+    }
+  });
+}
+
+
+// The utxo layer of the segment, built here rather than walked by the connect: what outlives
+// the segment as puts, the spends of older coins as erases. A shard's items are in chain order, so
+// the last write of a key wins as it would in the walk; the shards hold disjoint keys
+static void buildSegmentUtxoLayer(CSegment &segment, CLinkScratch &scratch, const BC::DB::UTXODb &db, CParallelRunner &runner)
+{
+  using CUtxoLayer = dbengine::CLayer<CUnspentOutputKey>;
+  const size_t dbShardsNum = db.segmentShardsNum();
+
+  // 1. The writes of every link shard are collected by its replay in linkSegment
+
+  // 2. Every part its place in its database shard's layer, in link shard order
+  size_t count[dbengine::MaxShards] = {};
+  size_t bytes[dbengine::MaxShards] = {};
+  for (size_t shardIdx = 0; shardIdx < LinkShards; shardIdx++) {
+    const size_t total = scratch.LayerEntries[shardIdx].size();
+    const size_t split = scratch.LayerSplit[shardIdx];
+    for (size_t part = 0; part < 2; part++) {
+      const size_t dbShardIdx = std::min<size_t>(scratch.LayerFirstDbShard[shardIdx] + part, dbShardsNum - 1);
+      scratch.LayerIndex[shardIdx][part] = static_cast<uint32_t>(count[dbShardIdx]);
+      scratch.LayerOffset[shardIdx][part] = bytes[dbShardIdx];
+      count[dbShardIdx] += part ? total - split : split;
+      bytes[dbShardIdx] += scratch.LayerBytes[shardIdx][part];
+    }
+  }
+
+  std::shared_ptr<BC::DB::CUtxoSegmentLayer> layer = db.newSortedSegmentLayer();
+  CUtxoLayer *layers[dbengine::MaxShards];
+  for (size_t dbShardIdx = 0; dbShardIdx < dbShardsNum; dbShardIdx++) {
+    layers[dbShardIdx] = CUtxoLayer::makeSorted(count[dbShardIdx], bytes[dbShardIdx]);
+    layer->Layers->setLayer(dbShardIdx, layers[dbShardIdx]);
+  }
+
+  // 3. The entries written in place, every link shard by itself
+  runner.run(LinkShards, [&](size_t firstShardIdx, size_t lastShardIdx) {
+    for (size_t shardIdx = firstShardIdx; shardIdx < lastShardIdx; shardIdx++) {
+      const std::vector<CLayerEntry> &entries = scratch.LayerEntries[shardIdx];
+      const size_t split = scratch.LayerSplit[shardIdx];
+      for (size_t part = 0; part < 2; part++) {
+        const size_t begin = part ? split : 0;
+        const size_t end = part ? entries.size() : split;
+        if (begin == end)
+          continue;
+        CUtxoLayer *target = layers[scratch.LayerFirstDbShard[shardIdx] + part];
+        size_t index = scratch.LayerIndex[shardIdx][part];
+        size_t offset = scratch.LayerOffset[shardIdx][part];
+        for (size_t i = begin; i < end; i++, index++) {
+          const CLayerEntry &entry = entries[i];
+          const size_t size = entry.Info ? BC::DB::UTXODb::segmentRecordSize(entry.InfoSize) : 0;
+          dbengine::CGenRecord *rec = target->sortedEntry(index, offset, entry.Key, entry.Flags, size);
+          if (entry.Info)
+            BC::DB::UTXODb::segmentRecord(rec + 1, entry.Info, entry.InfoSize, entry.Meta);
+          offset += CUtxoLayer::sortedEntryBytes(size);
+        }
+      }
+    }
+  }, false, 8);
+  runner.run(dbShardsNum, [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; i++)
+      layers[i]->sealSorted();
+  }, false, 1);
+
+  segment.UtxoLayer = std::move(layer);
+}
 
 // A wave helper pays the proof of work of the blocks it takes; the context is per thread and
 // lives as long as the pool does
@@ -872,7 +1226,7 @@ static void checkSegmentWork(CSegment &segment,
   // Headers checked in one call: a multiple of the width a multi-way hash takes
   static constexpr size_t CheckWorkGroup = 64;
 
-  runner.run(segment.Objects.size(), [&segment, &chainParams](size_t begin, size_t end) {
+  runner.run(segment.Blocks.size(), [&segment, &chainParams](size_t begin, size_t end) {
     BC::Common::CheckConsensusCtx &ccCtx = waveConsensusCtx();
     const BC::Proto::CBlockHeader *headers[CheckWorkGroup];
     size_t positions[CheckWorkGroup];
@@ -882,11 +1236,11 @@ static void checkSegmentWork(CSegment &segment,
     auto verify = [&]() {
       BC::Common::checkConsensusMulti(headers, num, ccCtx, chainParams, results);
       for (size_t i = 0; i < num; i++) {
-        BC::Common::BlockIndex *index = segment.Objects[positions[i]].Index;
+        BC::Common::BlockIndex *index = segment.Blocks[positions[i]].Index;
         if (results[i]) {
           index->Flags.fetch_or(BFWorkChecked, std::memory_order_release);
         } else {
-          segment.Objects[positions[i]].Valid = false;
+          segment.Blocks[positions[i]].Valid = false;
           LOG_F(ERROR,
                 "Check Proof-Of-Work failed for block %s",
                 index->Header.GetHash().getHexLE().c_str());
@@ -896,7 +1250,7 @@ static void checkSegmentWork(CSegment &segment,
     };
 
     for (size_t i = begin; i < end; i++) {
-      CSegment::CObject &entry = segment.Objects[i];
+      CSegment::CObject &entry = segment.Blocks[i];
       if (entry.Index->hasFlags(BFWorkChecked))
         continue;
 
@@ -911,78 +1265,258 @@ static void checkSegmentWork(CSegment &segment,
   });
 }
 
-// Everything that needs no mutable chain state, block by block over the whole pool. Heights are
-// already published by the index, so the contextual check is paid here too.
-static void prepareSegmentBlocks(BC::Common::ChainParams &chainParams,
-                                 BC::DB::Storage &storage,
-                                 CSegment &segment,
-                                 CParallelRunner &runner)
+// The objects of the segment and their sizes: where every block's transactions, inputs and
+// outputs go in the segment-wide numbering, before anything is checked
+static void loadSegmentBlocks(BC::Common::ChainParams &chainParams,
+                              BC::DB::Storage &storage,
+                              CSegment &segment,
+                              CParallelRunner &runner,
+                              CLinkScratch &scratch)
 {
-  runner.run(segment.Objects.size(), [&](size_t begin, size_t end) {
-    for (size_t i = begin; i < end; i++) {
-      CSegment::CObject &entry = segment.Objects[i];
-      BC::Common::BlockIndex *index = entry.Index;
+  std::vector<CLinkBlock> &blocks = scratch.Blocks;
+  const size_t blocksCount = segment.Blocks.size();
+  blocks.resize(blocksCount + 1);
 
+  // A block is a sizeable task of its own: a late segment has a hundred of them
+  runner.run(blocksCount, [&](size_t firstBlockIdx, size_t lastBlockIdx) {
+    for (size_t blockIdx = firstBlockIdx; blockIdx < lastBlockIdx; blockIdx++) {
+      CSegment::CObject &entry = segment.Blocks[blockIdx];
+      // Sizes first, made into starts below
+      CLinkBlock &sizes = blocks[blockIdx + 1];
+      sizes = CLinkBlock{0, 0, 0};
       if (!entry.Valid)
         continue;
 
-      intrusive_ptr<BC::Common::CIndexCacheObject> object(index->Serialized);
+      intrusive_ptr<BC::Common::CIndexCacheObject> object(entry.Index->Serialized);
       if (!object.get()) {
         // Written to disk by an earlier connect and asked for again by a reorg
-        object = objectByIndexChecked(index, chainParams, storage.blockDb());
+        object = objectByIndexChecked(entry.Index, chainParams, storage.blockDb());
+        entry.Index->Serialized.reset(object.get());
       }
       entry.Relay = object.get()->relay();
+      entry.Object = object;
 
-      BC::Proto::CBlock *block = object.get()->block();
-      BC::Proto::CBlockValidationData &validationData = object.get()->validationData();
-      BC::Proto::CBlockLinkedOutputs &linkedOutputs = object.get()->linkedOutputs();
-
-      std::string error;
-      if (validationData.TxIds.size() != block->Vtx.size()) {
-        BC::Common::initializeValidationContext(*block, validationData);
-        if (!BC::Common::checkBlockStandalone(*block, validationData, chainParams, error)) {
-          LOG_F(WARNING, "block %s check failed, error: %s", block->Header.GetHash().getHexLE().c_str(), error.c_str());
-          entry.Valid = false;
-          continue;
+      const BC::Proto::CBlock &block = *object.get()->block();
+      const BC::Proto::CBlockValidationData &validationData = object.get()->validationDataConst();
+      sizes.FirstTxIdx = static_cast<uint32_t>(block.Vtx.size());
+      if (validationData.TxIds.size() == block.Vtx.size() && !validationData.OutputDataOffset.empty()) {
+        // Counted when the block was decoded: its transactions are out of the cache by now
+        sizes.FirstInputIdx = static_cast<uint32_t>(validationData.InputLocalTx.size());
+        sizes.FirstOutputIdx = static_cast<uint32_t>(validationData.OutputDataOffset.size() - 1);
+      } else {
+        for (size_t txIdx = 0; txIdx < block.Vtx.size(); txIdx++) {
+          if (txIdx)
+            sizes.FirstInputIdx += static_cast<uint32_t>(block.Vtx[txIdx].TxIn.size());
+          sizes.FirstOutputIdx += static_cast<uint32_t>(block.Vtx[txIdx].TxOut.size());
         }
       }
-
-      if (!BC::Common::checkBlockContextual(*index, *block, validationData, linkedOutputs, chainParams, error)) {
-        LOG_F(ERROR,
-              "Block %s (%u) contextual check failed, error: %s",
-              index->Header.GetHash().getHexLE().c_str(),
-              index->Height,
-              error.c_str());
-        entry.Valid = false;
-        continue;
-      }
-
-      validationData.InputsResolved = false;
-      validationData.InputsInvalid = false;
-      validationData.dropPairs();
-
-      index->Serialized.reset(object.get());
-      entry.Object = object;
     }
-  });
-}
+  }, false, 1);
 
-// Everything above the block the chain stops at is a descendant of it, so it goes with it
-static void cutSegment(CSegment &segment, size_t keep, const char *reason)
-{
-  const size_t count = segment.Objects.size();
-  LOG_F(ERROR,
-        "Block pipeline: block %s (%u) %s, %zu blocks above it dropped",
-        segment.Objects[keep].Index->Header.GetHash().getHexLE().c_str(),
-        segment.Objects[keep].Index->Height,
-        reason,
-        count - keep - 1);
-
-  for (size_t i = keep; i < count; i++) {
-    segment.Objects[i].Index->Flags.fetch_or(BFInvalid, std::memory_order_relaxed);
+  blocks[0] = CLinkBlock{0, 0, 0};
+  for (size_t blockIdx = 0; blockIdx < blocksCount; blockIdx++) {
+    blocks[blockIdx + 1].FirstTxIdx += blocks[blockIdx].FirstTxIdx;
+    blocks[blockIdx + 1].FirstInputIdx += blocks[blockIdx].FirstInputIdx;
+    blocks[blockIdx + 1].FirstOutputIdx += blocks[blockIdx].FirstOutputIdx;
   }
 
-  segment.Objects.resize(keep);
+  const size_t inputsCount = blocks[blocksCount].FirstInputIdx;
+  const size_t outputsCount = blocks[blocksCount].FirstOutputIdx;
+  scratch.TxFirstInputOrdinal.resize(blocks[blocksCount].FirstTxIdx);
+  scratch.Outputs.resize(outputsCount);
+  scratch.BlockOutputData.resize(blocksCount);
+  scratch.OutputSpender.resize(outputsCount);
+  scratch.InputCreator.resize(inputsCount);
+  scratch.Items.resize(inputsCount + outputsCount);
+
+  // Chunks of whole blocks, so that a chunk's items have their place from the sizes alone
+  std::vector<uint32_t> &chunkFirstBlockIdx = scratch.ChunkFirstBlockIdx;
+  chunkFirstBlockIdx.clear();
+  chunkFirstBlockIdx.push_back(0);
+  size_t nextItems = LinkChunkItems;
+  for (size_t blockIdx = 1; blockIdx < blocksCount; blockIdx++) {
+    const size_t firstItemIdx = blocks[blockIdx].FirstInputIdx + blocks[blockIdx].FirstOutputIdx;
+    if (firstItemIdx >= nextItems) {
+      chunkFirstBlockIdx.push_back(static_cast<uint32_t>(blockIdx));
+      nextItems = firstItemIdx + LinkChunkItems;
+    }
+  }
+  chunkFirstBlockIdx.push_back(static_cast<uint32_t>(blocksCount));
+  scratch.ChunkShards.resize((chunkFirstBlockIdx.size() - 1) * (LinkShards + 1));
+}
+
+// What linking leaves in a block holds only for the segment it was linked in
+static void resetLinking(BC::Proto::CBlockValidationData &validationData)
+{
+  validationData.InputsResolved = false;
+  validationData.InputsInvalid = false;
+  validationData.dropPairs();
+}
+
+void discardSegment(CSegment &segment)
+{
+  segment.UtxoLayer.reset();
+  for (CSegment::CObject &entry: segment.Blocks) {
+    if (entry.Object.get())
+      resetLinking(entry.Object.get()->validationData());
+  }
+}
+
+// Everything a block answers for itself; heights are already published by the index, so the
+// contextual check is paid here too
+static bool checkSegmentBlock(BC::Common::ChainParams &chainParams, CSegment::CObject &entry)
+{
+  BC::Common::BlockIndex *index = entry.Index;
+  BC::Common::CIndexCacheObject *object = entry.Object.get();
+  BC::Proto::CBlock *block = object->block();
+  BC::Proto::CBlockValidationData &validationData = object->validationData();
+  BC::Proto::CBlockLinkedOutputs &linkedOutputs = object->linkedOutputs();
+
+  std::string error;
+  // The same-block topology is the segment linker's here
+  if (validationData.TxIds.size() != block->Vtx.size()) {
+    BC::Common::initializeValidationContext(*block, validationData, /*isBatchPrepare=*/true);
+    if (!BC::Common::checkBlockStandalone(*block, validationData, chainParams, error)) {
+      LOG_F(WARNING, "block %s check failed, error: %s", block->Header.GetHash().getHexLE().c_str(), error.c_str());
+      return false;
+    }
+  }
+
+  if (!BC::Common::checkBlockContextual(*index, *block, validationData, linkedOutputs, chainParams, error)) {
+    LOG_F(ERROR,
+          "Block %s (%u) contextual check failed, error: %s",
+          index->Header.GetHash().getHexLE().c_str(),
+          index->Height,
+          error.c_str());
+    return false;
+  }
+
+  resetLinking(validationData);
+  // Built already when the block was prepared before, or loaded with its links
+  if (linkedOutputs.Tx.empty())
+    linkedOutputs.build(*block, sizeof(BC::Script::CUnspentOutputInfo));
+  return true;
+}
+
+// The block checks and the layout of the linker in one pass over chunks of whole blocks. A chunk
+// takes the keys of every block it checks while the block is still in the cache, counts them by
+// txid shard and writes each one at its place in the chunk's region. A shard is the chunk pieces
+// in chunk order - chain order, with no thread waiting on another. A chunk with an invalid block
+// lays nothing out: the segment is cut there
+static void prepareSegmentBlocks(BC::Common::ChainParams &chainParams,
+                                 CSegment &segment,
+                                 CParallelRunner &runner,
+                                 CLinkScratch &scratch)
+{
+  const std::vector<CLinkBlock> &blocks = scratch.Blocks;
+  const std::vector<uint32_t> &chunkFirstBlockIdx = scratch.ChunkFirstBlockIdx;
+
+  auto chunkProc = [&](size_t firstChunkIdx, size_t lastChunkIdx) {
+    // A chunk's keys, a few hundred kilobytes: they stay in this thread's cache
+    static thread_local CScratchVector<CLinkKey> keys;
+    for (size_t chunkIdx = firstChunkIdx; chunkIdx < lastChunkIdx; chunkIdx++) {
+      const size_t firstBlockIdx = chunkFirstBlockIdx[chunkIdx];
+      const size_t lastBlockIdx = chunkFirstBlockIdx[chunkIdx + 1];
+      uint32_t *row = &scratch.ChunkShards[chunkIdx * (LinkShards + 1)];
+      keys.resize(blocks[lastBlockIdx].FirstInputIdx + blocks[lastBlockIdx].FirstOutputIdx -
+                  blocks[firstBlockIdx].FirstInputIdx - blocks[firstBlockIdx].FirstOutputIdx);
+      CLinkKey *key = keys.data();
+
+      // Counts go one entry up, so the prefix sum below turns them into starts in place
+      std::fill(row, row + LinkShards + 1, 0);
+      bool valid = true;
+      for (size_t blockIdx = firstBlockIdx; blockIdx < lastBlockIdx && valid; blockIdx++) {
+        CSegment::CObject &entry = segment.Blocks[blockIdx];
+        if (!entry.Valid || !checkSegmentBlock(chainParams, entry)) {
+          entry.Valid = false;
+          valid = false;
+          break;
+        }
+
+        const BC::Proto::CBlock &block = *entry.Object.get()->block();
+        const BC::Proto::CBlockValidationData &validationData = entry.Object.get()->validationDataConst();
+        for (size_t txIdx = 0; txIdx < block.Vtx.size(); txIdx++) {
+          const BC::Proto::CTransaction &tx = block.Vtx[txIdx];
+          // The coinbase spends nothing
+          if (txIdx) {
+            for (const auto &txin: tx.TxIn) {
+              *key++ = CLinkKey{txin.PreviousOutputHash, txin.PreviousOutputIndex, static_cast<uint32_t>(txIdx) | LinkInputFlag};
+              row[linkShardIdx(txin.PreviousOutputHash) + 1]++;
+            }
+          }
+
+          const BC::Proto::TxHashTy &txid = validationData.TxIds[txIdx];
+          for (uint32_t index = 0; index < tx.TxOut.size(); index++)
+            *key++ = CLinkKey{txid, index, static_cast<uint32_t>(txIdx)};
+          row[linkShardIdx(txid) + 1] += static_cast<uint32_t>(tx.TxOut.size());
+        }
+      }
+      if (!valid)
+        continue;
+      assert(key == keys.data() + keys.size());
+
+      row[0] = blocks[firstBlockIdx].FirstInputIdx + blocks[firstBlockIdx].FirstOutputIdx;
+      for (size_t shardIdx = 0; shardIdx < LinkShards; shardIdx++)
+        row[shardIdx + 1] += row[shardIdx];
+
+      // Keys come in chain order, a transaction's inputs before its outputs - it cannot spend its
+      // own; every transaction has an output, so each one shows up
+      uint32_t cursors[LinkShards];
+      std::copy(row, row + LinkShards, cursors);
+      CLinkItem *items = scratch.Items.data();
+      key = keys.data();
+      for (size_t blockIdx = firstBlockIdx; blockIdx < lastBlockIdx; blockIdx++) {
+        const CLinkBlock &linkBlock = blocks[blockIdx];
+        const CLinkBlock &nextBlock = blocks[blockIdx + 1];
+        uint32_t inputIdx = linkBlock.FirstInputIdx;
+        uint32_t outputIdx = linkBlock.FirstOutputIdx;
+        uint32_t lastTxIdx = std::numeric_limits<uint32_t>::max();
+        const BC::Proto::CBlockValidationData &blockData = segment.Blocks[blockIdx].Object.get()->validationDataConst();
+        const uint32_t *dataOffset = blockData.OutputDataOffset.begin();
+        scratch.BlockOutputData[blockIdx] = blockData.OutputData.begin();
+
+        for (const CLinkKey *blockEnd = key + (nextBlock.FirstInputIdx - inputIdx) + (nextBlock.FirstOutputIdx - outputIdx); key != blockEnd; key++) {
+          const uint32_t txIdx = key->TxIdx & ~LinkInputFlag;
+          if (txIdx != lastTxIdx) {
+            scratch.TxFirstInputOrdinal[linkBlock.FirstTxIdx + txIdx] = inputIdx - linkBlock.FirstInputIdx;
+            lastTxIdx = txIdx;
+          }
+
+          CLinkItem &item = items[cursors[linkShardIdx(key->Txid)]++];
+          if (key->TxIdx & LinkInputFlag) {
+            item = CLinkItem{key->Txid, key->Index, inputIdx++ | LinkInputFlag, static_cast<uint32_t>(blockIdx), txIdx};
+          } else {
+            item = CLinkItem{key->Txid, key->Index, outputIdx, static_cast<uint32_t>(blockIdx), txIdx};
+            const uint32_t *offset = dataOffset + (outputIdx - linkBlock.FirstOutputIdx);
+            scratch.Outputs[outputIdx] = CLinkOutput{static_cast<uint32_t>(blockIdx), txIdx, offset[0], offset[1] - offset[0]};
+            scratch.OutputSpender[outputIdx] = LinkNoSpender;
+            outputIdx++;
+          }
+        }
+        assert(lastTxIdx + 1 == nextBlock.FirstTxIdx - linkBlock.FirstTxIdx);
+        assert(inputIdx == nextBlock.FirstInputIdx);
+        assert(outputIdx == nextBlock.FirstOutputIdx);
+      }
+    }
+  };
+
+  runner.run(chunkFirstBlockIdx.size() - 1, chunkProc, false, 1);
+}
+
+// The block that failed and the blocks of the segment above it, its descendants, are invalid.
+// The segment keeps them: it is dropped whole, and the pipeline knows it by its last block
+static void markInvalidFrom(CSegment &segment, size_t failed, const char *reason)
+{
+  const size_t count = segment.Blocks.size();
+  LOG_F(ERROR,
+        "Block pipeline: block %s (%u) %s, %zu blocks above it dropped",
+        segment.Blocks[failed].Index->Header.GetHash().getHexLE().c_str(),
+        segment.Blocks[failed].Index->Height,
+        reason,
+        count - failed - 1);
+
+  for (size_t i = failed; i < count; i++)
+    segment.Blocks[i].Index->Flags.fetch_or(BFInvalid, std::memory_order_relaxed);
 }
 
 // The scripts of every transaction whose spent outputs the preparation knows: its own block's, an
@@ -993,20 +1527,26 @@ static bool prepareSegmentScripts(CSegment &segment,
                                   const BC::Common::ChainParams &chainParams,
                                   CParallelRunner &runner,
                                   EScriptCheck scriptCheck,
+                                  const CLinkScratch &scratch,
                                   size_t *failedAt)
 {
-  // Unknown first, inverted below into what was checked
-  for (CSegment::CObject &entry: segment.Objects)
-    entry.ScriptsChecked.assign((entry.Object.get()->block()->Vtx.size() + 63) / 64, 0);
-  for (const CSegment::CInput &input: segment.Inputs) {
-    CSegment::CObject &entry = segment.Objects[input.Object];
-    if (entry.Object.get()->linkedOutputs().Tx[input.TxIdx].TxIn[input.InIdx].empty())
-      entry.ScriptsChecked[input.TxIdx >> 6] |= 1ull << (input.TxIdx & 63);
+  // Unknown first, inverted below into what was checked. The link wave marked the transactions
+  // that have an input the cache did not answer: their scripts wait for the connect
+  const uint8_t *later = scratch.TxScriptsLater.data();
+  for (size_t blockIdx = 0; blockIdx < segment.Blocks.size(); blockIdx++) {
+    CSegment::CObject &entry = segment.Blocks[blockIdx];
+    const size_t firstTx = scratch.Blocks[blockIdx].FirstTxIdx;
+    const size_t txCount = scratch.Blocks[blockIdx + 1].FirstTxIdx - firstTx;
+    entry.ScriptsChecked.assign((txCount + 63) / 64, 0);
+    for (size_t txIdx = 0; txIdx < txCount; txIdx++) {
+      if (later[firstTx + txIdx])
+        entry.ScriptsChecked[txIdx >> 6] |= 1ull << (txIdx & 63);
+    }
   }
 
   std::vector<CScriptTarget> targets;
-  targets.reserve(segment.Objects.size());
-  for (CSegment::CObject &entry: segment.Objects) {
+  targets.reserve(segment.Blocks.size());
+  for (CSegment::CObject &entry: segment.Blocks) {
     BC::Common::CIndexCacheObject *object = entry.Object.get();
     targets.push_back(scriptTarget(scriptCheck, entry.Index, *object->block(), object->linkedOutputs(), object->validationDataConst()));
     targets.back().Skip = entry.ScriptsChecked.data();
@@ -1014,7 +1554,7 @@ static bool prepareSegmentScripts(CSegment &segment,
   if (!checkScripts(targets, chainParams, &runner, false, failedAt))
     return false;
 
-  for (CSegment::CObject &entry: segment.Objects) {
+  for (CSegment::CObject &entry: segment.Blocks) {
     for (uint64_t &word: entry.ScriptsChecked)
       word = ~word;
   }
@@ -1024,81 +1564,73 @@ static bool prepareSegmentScripts(CSegment &segment,
 bool prepareSegment(BC::Common::ChainParams &chainParams,
                     BC::DB::Storage &storage,
                     CParallelRunner &runner,
+                    CLinkScratch &linkScratch,
                     CSegment &segment,
                     bool prefetch,
                     EScriptCheck scriptCheck)
 {
-  if (segment.Objects.empty())
+  if (segment.Blocks.empty())
     return false;
 
   checkSegmentWork(segment, chainParams, runner);
-  prepareSegmentBlocks(chainParams, storage, segment, runner);
+  loadSegmentBlocks(chainParams, storage, segment, runner, linkScratch);
+  prepareSegmentBlocks(chainParams, segment, runner, linkScratch);
 
-  // Prepared whole or not at all: a failing block cuts the chain there, and segments bitten after
+  // Prepared whole or not at all: a failing block cuts the chain there, and segments cut after
   // this one continue a chain that will not happen. The caller takes them all back - the rejected
-  // block is invalid now, so the next bite stops before it and the good part comes back
+  // block is invalid now, so the next cut stops before it and the good part comes back
   {
     size_t valid = 0;
-    while (valid < segment.Objects.size() && segment.Objects[valid].Valid)
+    while (valid < segment.Blocks.size() && segment.Blocks[valid].Valid)
       valid++;
-    if (valid < segment.Objects.size()) {
-      cutSegment(segment, valid, "rejected by its own checks");
+    if (valid < segment.Blocks.size()) {
+      markInvalidFrom(segment, valid, "rejected by its own checks");
       return false;
     }
   }
 
-  resolveSegmentInputs(segment, chainParams);
+  // Several blocks land as a utxo layer built here and published whole by the connect. A single
+  // block goes through the live era instead - a layer per block would be a flush per block
+  const bool utxoLayer = segment.Blocks.size() > 1;
+  linkSegment(segment, chainParams, storage.utxodb(), prefetch, utxoLayer, runner, linkScratch);
 
   // Everything the blocks of this segment will hold until they connect is built now
-  auto reaccount = [&segment]() {
-    for (const CSegment::CObject &entry: segment.Objects) {
-      if (entry.Object.get())
-        entry.Object.get()->reaccount();
-    }
+  // A wave: the sizes summed are cold by now, and the loop alone cost 5% of the preparation
+  auto reaccount = [&segment, &runner]() {
+    runner.run(segment.Blocks.size(), [&segment](size_t begin, size_t end) {
+      for (size_t i = begin; i < end; i++) {
+        if (segment.Blocks[i].Object.get())
+          segment.Blocks[i].Object.get()->reaccount();
+      }
+    });
   };
 
   {
     size_t completable = 0;
-    while (completable < segment.Objects.size() && segment.Objects[completable].Completable)
+    while (completable < segment.Blocks.size() && segment.Blocks[completable].Completable)
       completable++;
-    if (completable < segment.Objects.size()) {
+    if (completable < segment.Blocks.size()) {
       reaccount();
-      cutSegment(segment, completable, "spends what it may not");
+      markInvalidFrom(segment, completable, "spends what it may not");
       return false;
     }
   }
 
-  // The utxo cache's answer for a residual input stays in its slot: it warms the cache for the
-  // existence wave and lets the scripts be checked here. It has no authority over existence - it
-  // may be stale by the time the segment connects, only the wave decides that
   const bool scripts = scriptCheck != EScriptCheck::Off;
-  if ((prefetch || scripts) && !segment.Inputs.empty()) {
-    const BC::DB::UTXODb &db = storage.utxodb();
-    runner.run(segment.Inputs.size(), [&segment, &db, prefetch](size_t begin, size_t end) {
-      uint32_t meta;
-      for (size_t i = begin; i < end; i++) {
-        const CSegment::CInput &input = segment.Inputs[i];
-        BC::Common::CIndexCacheObject *object = segment.Objects[input.Object].Object.get();
-        const auto &txin = object->block()->Vtx[input.TxIdx].TxIn[input.InIdx];
-        auto &slot = object->linkedOutputs().Tx[input.TxIdx].TxIn[input.InIdx];
-        slot.resize(0);
-        if (prefetch)
-          db.query(txin.PreviousOutputHash, txin.PreviousOutputIndex, slot, meta, /*cacheOnly=*/true);
-      }
-    });
-  }
-
   if (scripts) {
     size_t failedAt = 0;
-    if (!prepareSegmentScripts(segment, chainParams, runner, scriptCheck, &failedAt)) {
+    if (!prepareSegmentScripts(segment, chainParams, runner, scriptCheck, linkScratch, &failedAt)) {
       reaccount();
-      cutSegment(segment, failedAt, "fails its scripts");
+      markInvalidFrom(segment, failedAt, "fails its scripts");
       return false;
     }
   } else {
-    for (CSegment::CObject &entry: segment.Objects)
+    for (CSegment::CObject &entry: segment.Blocks)
       entry.ScriptsChecked.clear();
   }
+
+  if (utxoLayer)
+    buildSegmentUtxoLayer(segment, linkScratch, storage.utxodb(), runner);
 
   reaccount();
   return true;
@@ -1109,29 +1641,29 @@ bool connectSegment(BlockInMemoryIndex &blockIndex,
                     BC::DB::Storage &storage,
                     CParallelRunner &runner,
                     CSegment &segment,
-                    EScriptCheck scriptCheck,
-                    size_t *failedAt)
+                    EScriptCheck scriptCheck)
 {
-
-  *failedAt = 0;
+  size_t failedAt = 0;
   bool result = true;
-  BC::Common::BlockIndex *head = segment.Objects.front().Index;
+  BC::Common::BlockIndex *head = segment.Blocks.front().Index;
 
-  // The chain may stand elsewhere than when the segment was admitted: only disconnects are
+  // The chain may stand elsewhere than when the segment was cut: only disconnects are
   // needed here; the new path is the segment itself.
   if (head->Prev != blockIndex.best()) {
     // A block of the new path failing is invalid (switchTo marks it), the segment above it too;
     // the chain stays at the last block connected
-    if (!switchTo(head->Prev, chainParams, blockIndex, storage, scriptCheck))
+    if (!switchTo(head->Prev, chainParams, blockIndex, storage, scriptCheck)) {
+      markInvalidFrom(segment, 0, "has no valid chain under it");
       return false;
+    }
   }
 
   // Only now does the database hold the state the segment was built on
   resolveSegmentResidual(segment, storage.utxodb(), chainParams, runner);
 
-  for (size_t i = 0; i < segment.Objects.size(); i++) {
-    if (!segment.Objects[i].Completable) {
-      *failedAt = i;
+  for (size_t i = 0; i < segment.Blocks.size(); i++) {
+    if (!segment.Blocks[i].Completable) {
+      failedAt = i;
       result = false;
       break;
     }
@@ -1141,14 +1673,14 @@ bool connectSegment(BlockInMemoryIndex &blockIndex,
   // the last verdict before the segment lands
   if (result && scriptCheck != EScriptCheck::Off) {
     std::vector<CScriptTarget> targets;
-    targets.reserve(segment.Objects.size());
-    for (const CSegment::CObject &entry: segment.Objects) {
+    targets.reserve(segment.Blocks.size());
+    for (const CSegment::CObject &entry: segment.Blocks) {
       BC::Common::CIndexCacheObject *object = entry.Object.get();
       targets.push_back(scriptTarget(scriptCheck, entry.Index, *object->block(), object->linkedOutputs(), object->validationDataConst()));
       if (!entry.ScriptsChecked.empty())
         targets.back().Skip = entry.ScriptsChecked.data();
     }
-    result = checkScripts(targets, chainParams, &runner, true, failedAt);
+    result = checkScripts(targets, chainParams, &runner, true, &failedAt);
   }
 
   if (result) {
@@ -1156,17 +1688,19 @@ bool connectSegment(BlockInMemoryIndex &blockIndex,
     // judged as. The index bookkeeping stays per block and goes first: it is what makes
     // these blocks the chain the databases are about to be told about
     std::vector<BC::DB::CBlockRef> batch;
-    batch.reserve(segment.Objects.size());
-    for (CSegment::CObject &entry: segment.Objects) {
+    batch.reserve(segment.Blocks.size());
+    for (CSegment::CObject &entry: segment.Blocks) {
       BC::Common::CIndexCacheObject *object = entry.Object.get();
       markConnected(entry.Index, blockIndex);
       batch.push_back(BC::DB::CBlockRef{entry.Index, object->block(), &object->linkedOutputs(), &object->validationData()});
     }
 
-    storage.connect(batch, blockIndex);
-    blockIndex.setBest(segment.Objects.back().Index);
+    storage.connect(batch, blockIndex, segment.UtxoLayer.get(), &runner);
+    segment.UtxoLayer.reset();
+    blockIndex.setBest(segment.Blocks.back().Index);
+  } else {
+    markInvalidFrom(segment, failedAt, "rejected by the chain state");
   }
-
 
   return result;
 }
@@ -1210,8 +1744,8 @@ static uint32_t successorEvents(uintptr_t phases)
 }
 
 // Each event has one owner; concurrent header/data builders publish disjoint Ready bits.
-static void buildChain(BlockInMemoryIndex &blockIndex,
-                       BC::Common::ChainParams &chainParams,
+static void buildChain(BC::Common::ChainParams &chainParams,
+                       CBlockPipeline &pipeline,
                        BC::Common::BlockIndex *index,
                        uint32_t initialEvents)
 {
@@ -1259,7 +1793,7 @@ static void buildChain(BlockInMemoryIndex &blockIndex,
   }
 
   if (best)
-    blockIndex.notifyReady(best);
+    pipeline.submit(best);
 }
 
 // Insert once, retaining the list for both phases. Insertion before a phase's fetch_or
@@ -1280,6 +1814,7 @@ static uint32_t addSuccessor(BC::Common::BlockIndex *index)
 // by the elected writer. A caller's successful PoW check is recorded even for a duplicate.
 BC::Common::BlockIndex *addHeader(BlockInMemoryIndex &blockIndex,
                                  BC::Common::ChainParams &chainParams,
+                                 CBlockPipeline &pipeline,
                                  const BC::Proto::CBlockHeader &header,
                                  bool workChecked)
 {
@@ -1297,12 +1832,13 @@ BC::Common::BlockIndex *addHeader(BlockInMemoryIndex &blockIndex,
   index->Header = header;
   index->Flags.fetch_or(BFHeaderDone, std::memory_order_release);
   uint32_t events = addSuccessor(index);
-  buildChain(blockIndex, chainParams, index, events);
+  buildChain(chainParams, pipeline, index, events);
   return index;
 }
 
 EBlockDataResult addBlock(BlockInMemoryIndex &blockIndex,
                          BC::Common::ChainParams &chainParams,
+                         CBlockPipeline &pipeline,
                          const intrusive_ptr<BC::Common::CIndexCacheObject> &object,
                          uint32_t fileNo,
                          uint32_t fileOffset,
@@ -1335,7 +1871,7 @@ EBlockDataResult addBlock(BlockInMemoryIndex &blockIndex,
   } else if (index->Flags.fetch_or(BFDataDone, std::memory_order_acq_rel) & BFParentDataReady) {
     events = CEPublishDataReady;
   }
-  buildChain(blockIndex, chainParams, index, events);
+  buildChain(chainParams, pipeline, index, events);
   return EBlockDataResult::Accepted;
 }
 
@@ -1562,13 +2098,14 @@ bool loadingBlockIndex(BlockInMemoryIndex &blockIndex,
 }
 
 
-static bool decodeBlockRange(BlockInMemoryIndex &blockIndex,
-                             BC::Common::ChainParams &chainParams,
-                             BC::DB::Storage &storage,
-                             const uint8_t *fileData,
-                             const BlockPosition *positions,
-                             size_t count,
-                             uint32_t fileNo)
+static bool processBlockRange(BlockInMemoryIndex &blockIndex,
+                              BC::Common::ChainParams &chainParams,
+                              BC::DB::Storage &storage,
+                              CBlockPipeline &pipeline,
+                              const uint8_t *fileData,
+                              const BlockPosition *positions,
+                              size_t count,
+                              uint32_t fileNo)
 {
   for (size_t i = 0; i < count; i++) {
     const BlockPosition &position = positions[i];
@@ -1580,17 +2117,24 @@ static bool decodeBlockRange(BlockInMemoryIndex &blockIndex,
       return false;
     }
 
-    // The serialized bytes remain in the block file and are released with fileData after this
-    // wave. Only the decoded block is cached; its index is the durable reference back to disk.
+    // The serialized bytes remain in the block file. Only the decoded block is cached; its
+    // index is the durable reference back to disk.
     intrusive_ptr<BC::Common::CIndexCacheObject> object(
       new BC::Common::CIndexCacheObject(&storage.cache(), nullptr, position.Size, 0,
                                         block, unpackedSize));
-    if (addBlock(blockIndex,
-                 chainParams,
-                 object,
-                 fileNo,
-                 position.Offset,
-                 nullptr) == EBlockDataResult::Invalid)
+
+    // The context-free checks run here, off the preparation thread: the reader waits on the
+    // pipeline anyway. A failure leaves TxIds empty, and the preparation repeats it with its verdict
+    {
+      BC::Proto::CBlockValidationData &validationData = object.get()->validationData();
+      std::string error;
+      BC::Common::initializeValidationContext(*block, validationData, /*isBatchPrepare=*/true);
+      if (!BC::Common::checkBlockStandalone(*block, validationData, chainParams, error))
+        validationData.TxIds.resize(0);
+      object.get()->reaccount();
+    }
+
+    if (addBlock(blockIndex, chainParams, pipeline, object, fileNo, position.Offset, nullptr) == EBlockDataResult::Invalid)
       return false;
   }
   return true;
@@ -1611,11 +2155,12 @@ bool reindex(BlockInMemoryIndex &blockIndex,
   std::vector<BlockPosition> positions;
 
   // One pool for the whole run: a fresh thread per block file costs more than the decode of a
-  // small file, and there are thousands of files
+  // small file, and there are thousands of files. At a low priority: the decode runs ahead of
+  // the pipeline, whose waves are the critical path and want the same processors
   CParallelRunner runner;
-  runner.start(hardwareThreads > 1 ? hardwareThreads - 1 : 0);
+  runner.start(hardwareThreads > 1 ? hardwareThreads - 1 : 0, true);
 
-  pipeline.setBulkFeed(true);
+  pipeline.setMode(EBlockPipelineMode::Sync);
   for (;;) {
     snprintf(blockFileName, sizeof(blockFileName), "blk%05u.dat", fileNo);
     const std::filesystem::path path = blockPath / blockFileName;
@@ -1627,73 +2172,54 @@ bool reindex(BlockInMemoryIndex &blockIndex,
 
     const std::string pathUtf8 = pathToUtf8(path);
     const size_t fileSize = std::filesystem::file_size(path);
-    std::unique_ptr<uint8_t[]> fileData(new uint8_t[fileSize]);
     LOG_F(INFO, "Loading block file %s ...", pathUtf8.c_str());
 
-    std::unique_ptr<FILE, std::function<void(FILE*)>> file(fopen_path(path, "rb"), [](FILE *f) { fclose(f); });
-    if (!file || (fileSize && fread(fileData.get(), 1, fileSize, file.get()) != fileSize)) {
-      LOG_F(ERROR, "Can't read block file %s", pathUtf8.c_str());
+    // The file is decoded where the page cache holds it, without the copy a read makes
+    const CFileMap map(path, fileSize);
+    const uint8_t *fileData = map.data();
+    if (fileSize && !fileData) {
+      LOG_F(ERROR, "Can't map block file %s", pathUtf8.c_str());
       return false;
     }
 
-    // First pass is deliberately serial: it only identifies flat record boundaries. The second
-    // pass below splits these independent slices over all hardware threads.
+    // First pass is deliberately serial: it reads the record headers alone, not the blocks, and
+    // only finds the record boundaries. The second pass splits the records over all threads
     positions.clear();
-    xmstream stream(fileData.get(), fileSize);
-    while (stream.remaining()) {
-      // Tail padding is a run of zeros, and so is the record header of a coin whose magic is
-      // zero - the size field is what tells them apart, because a record is never empty
-      size_t recordOffset = stream.offsetOf();
-      if (fileData[recordOffset] == 0) {
-        bool padding = true;
-        if (stream.remaining() >= 8) {
-          for (size_t i = recordOffset + 4; i < recordOffset + 8; i++) {
-            if (fileData[i]) {
-              padding = false;
-              break;
-            }
-          }
-        }
+    for (size_t offset = 0; offset < fileSize;) {
+      const size_t remaining = fileSize - offset;
+      // A copy, not a cast: a header lies at any offset, and the cast would be unaligned
+      CBlockFileRecord header = {};
+      memcpy(&header, fileData + offset, std::min(remaining, sizeof(header)));
+      header.Size = xletoh(header.Size);
 
-        if (padding) {
-          while (recordOffset < fileSize && fileData[recordOffset] == 0)
-            recordOffset++;
-          if (recordOffset == fileSize)
-            break;
-          stream.seekSet(recordOffset);
-        }
+      // Core pads a file with zeros. A record is never empty, so a zero size is padding even for
+      // a coin whose magic is zero too
+      if (!header.Size && !fileData[offset]) {
+        while (offset < fileSize && !fileData[offset])
+          offset++;
+        continue;
       }
 
-      if (stream.remaining() < 8) {
-        LOG_F(ERROR, "Can't parse block file %s (truncated record header)", pathUtf8.c_str());
+      if (remaining < sizeof(header) || xletoh(header.Magic) != chainParams.magic || !header.Size ||
+          header.Size > remaining - sizeof(header)) {
+        LOG_F(ERROR, "Can't parse block file %s (invalid record at %zu)", pathUtf8.c_str(), offset);
         return false;
       }
 
-      uint32_t magic = 0;
-      uint32_t blockSize = 0;
-      BTC::unserialize(stream, magic);
-      BTC::unserialize(stream, blockSize);
-      if (magic != chainParams.magic || !blockSize || blockSize > stream.remaining()) {
-        LOG_F(ERROR, "Can't parse block file %s (invalid record)", pathUtf8.c_str());
-        return false;
-      }
-
-      positions.push_back(BlockPosition{static_cast<uint32_t>(stream.offsetOf() - 8), blockSize});
-      stream.seek<uint8_t>(blockSize);
+      positions.push_back(BlockPosition{static_cast<uint32_t>(offset), header.Size});
+      offset += sizeof(header) + header.Size;
     }
 
     std::atomic<bool> decodeFailed = false;
     runner.run(positions.size(), [&](size_t begin, size_t end) {
-      if (!decodeBlockRange(blockIndex, chainParams, storage, fileData.get(),
-                            positions.data() + begin, end - begin, fileNo))
+      if (!processBlockRange(blockIndex, chainParams, storage, pipeline, fileData, positions.data() + begin, end - begin, fileNo))
         decodeFailed.store(true, std::memory_order_relaxed);
-    });
+    }, false, 1);
 
     if (decodeFailed.load(std::memory_order_relaxed)) {
       LOG_F(ERROR, "Can't parse block file %s (invalid block structure)", pathUtf8.c_str());
       return false;
     }
-
     LOG_F(INFO,
           "%u blocks decoded from %s; cache: %.3lfM best: [%u]%s",
           static_cast<unsigned>(positions.size()),
@@ -1707,9 +2233,9 @@ bool reindex(BlockInMemoryIndex &blockIndex,
     fileNo++;
   }
 
-  // Ending bulk mode cuts the only deliberately short segment: the final tail.
-  pipeline.setBulkFeed(false);
-  pipeline.waitDrained();
+  // Leaving the sync mode cuts the only deliberately short segment: the final tail.
+  pipeline.setMode(EBlockPipelineMode::Live);
+  pipeline.waitAll();
   while (!storage.queue().empty())
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
@@ -1762,7 +2288,28 @@ bool BlockDatabase::init(const std::filesystem::path &blocksDir,
   return true;
 }
 
-bool BlockDatabase::writeBlock(BC::Common::BlockIndex *index, bool *needFlush)
+// Linked outputs are the engine's own form, written and read by their io in BTC/proto.h whatever
+// the coin is
+void BlockDatabase::serializeLinkedOutputs(const BC::Common::BlockIndex *index, xmstream &out)
+{
+  BTC::serialize(out, index->Serialized.get()->linkedOutputs());
+}
+
+bool BlockDatabase::writeBlockIndex(BC::Common::BlockIndex *index, std::pair<uint32_t, uint32_t> linkedPosition, uint32_t linkedOutputsSize)
+{
+  assert(index->blockStored() && !index->indexStored());
+  index->LinkedOutputsFileNo = linkedPosition.first;
+  index->LinkedOutputsFileOffset = linkedPosition.second;
+  index->LinkedOutputsSerializedSize = linkedOutputsSize;
+
+  SmallStream<1024> data;
+  BTC::serialize(data, *index);
+  uint32_t serializedSize = static_cast<uint32_t>(data.sizeOf());
+  std::pair<uint32_t, uint32_t> position;
+  return IndexStorage_.append2(&serializedSize, sizeof(serializedSize), data.data(), serializedSize, position);
+}
+
+bool BlockDatabase::writeBlock(BC::Common::BlockIndex *index, bool *needFlush, const void *linkedOutputs, uint32_t linkedOutputsSize)
 {
   if (index->indexStored())
     return true;
@@ -1780,13 +2327,15 @@ bool BlockDatabase::writeBlock(BC::Common::BlockIndex *index, bool *needFlush)
     index->FileOffset = position.second;
   }
 
-  // Serialize index for storage. Linked outputs are the engine's own form, written and read by
-  // their io in BTC/proto.h whatever the coin is
   uint32_t serializedSize;
   SmallStream<1024> data;
-  BTC::serialize(data, serialized->linkedOutputs());
-  serializedSize = static_cast<uint32_t>(data.sizeOf());
-  if (!LinkedOutputsStorage_.append2(&serializedSize, sizeof(serializedSize), data.data(), static_cast<uint32_t>(data.sizeOf()), position))
+  if (!linkedOutputs) {
+    serializeLinkedOutputs(index, data);
+    linkedOutputs = data.data();
+    linkedOutputsSize = static_cast<uint32_t>(data.sizeOf());
+  }
+  serializedSize = linkedOutputsSize;
+  if (!LinkedOutputsStorage_.append2(&serializedSize, sizeof(serializedSize), const_cast<void*>(linkedOutputs), linkedOutputsSize, position))
     return false;
 
   index->LinkedOutputsFileNo = position.first;
@@ -1905,7 +2454,7 @@ void BlockSearcher::fetchPending()
 
 // One read per contiguous run: the walk and the block database are both in chain order, so a
 // whole batch is usually one or two reads
-CCatchUpReader::CCatchUpReader(BlockDatabase &blockDb,
+CReplayReader::CReplayReader(BlockDatabase &blockDb,
                                BC::Common::ChainParams &chainParams,
                                CAllocationInfo &allocationInfo,
                                BC::Common::BlockIndex *first,
@@ -1924,7 +2473,7 @@ CCatchUpReader::CCatchUpReader(BlockDatabase &blockDb,
   Runner_.start(waveThreads > 1 ? waveThreads - 1 : 0);
 }
 
-bool CCatchUpReader::readRecords(LinearDataStorage &storage, const std::vector<CRecord> &records, void *destination)
+bool CReplayReader::readRecords(LinearDataStorage &storage, const std::vector<CRecord> &records, void *destination)
 {
   uint8_t *out = static_cast<uint8_t*>(destination);
   size_t i = 0;
@@ -1955,7 +2504,7 @@ bool CCatchUpReader::readRecords(LinearDataStorage &storage, const std::vector<C
   return true;
 }
 
-std::unique_ptr<CSegment> CCatchUpReader::next()
+std::unique_ptr<CSegment> CReplayReader::next()
 {
   if (Failed_)
     return nullptr;
@@ -2017,14 +2566,14 @@ std::unique_ptr<CSegment> CCatchUpReader::next()
 
   auto segment = std::make_unique<CSegment>();
   segment->Size = rawBytes;
-  segment->Objects.resize(Indexes_.size());
+  segment->Blocks.resize(Indexes_.size());
   std::vector<CStoredView> views(Indexes_.size());
   uint8_t *blockData = blockBlob.get();
   uint8_t *linkedOutputsData = linkedOutputsBlob.get();
 
   for (size_t i = 0; i < Indexes_.size(); i++) {
     BC::Common::BlockIndex *index = Indexes_[i];
-    CSegment::CObject &entry = segment->Objects[i];
+    CSegment::CObject &entry = segment->Blocks[i];
     entry.Index = index;
 
     uint32_t magic = 0;
@@ -2058,9 +2607,9 @@ std::unique_ptr<CSegment> CCatchUpReader::next()
   }
 
   std::atomic<bool> decodeFailed = false;
-  Runner_.run(segment->Objects.size(), [&](size_t begin, size_t end) {
+  Runner_.run(segment->Blocks.size(), [&](size_t begin, size_t end) {
     for (size_t i = begin; i < end; i++) {
-      CSegment::CObject &entry = segment->Objects[i];
+      CSegment::CObject &entry = segment->Blocks[i];
       const CStoredView &view = views[i];
       entry.Object = objectFromStoredBytes(entry.Index,
                                            ChainParams_,

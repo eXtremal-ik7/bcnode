@@ -388,14 +388,12 @@ bool checkBlockStandalone(const XPM::Proto::CBlock &block,
   // Block validation
   isValid &= BTC::validateBlockSize(block, XPM::Configuration::MaxBlockSize, error);
   isValid &= BTC::validateMerkleRoot(block, validation.TxIds, error);
-
-  validation.HasWitnessData = false;
+  isValid &= BTC::validateBlockCoinbase(block, error);
+  isValid &= BTC::validateBlockSigOps(block, XPM::Configuration::MaxBlockSigOps, error);
 
   // Transaction validation
-  isValid &= BTC::validateBlockCoinbase(block, error);
   for (const auto &tx: block.Vtx)
     isValid &= checkTransactionStandalone(tx, chainParams, error);
-  isValid &= BTC::validateBlockSigOps(block, XPM::Configuration::MaxBlockSigOps, error);
   return isValid;
 }
 

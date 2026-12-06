@@ -290,20 +290,17 @@ bool checkConsensus(const BTC::Proto::CBlockHeader &header, CheckConsensusCtx&, 
 bool checkBlockStandalone(const Proto::CBlock &block, Proto::CBlockValidationData &validation, const ChainParams &chainParams, std::string &error)
 {
   bool isValid = true;
-  bool hasWitnessData = false;
 
   // Block validation
   isValid &= BTC::validateBlockSize(block, BTC::Configuration::MaxBlockSize, error);
   isValid &= BTC::validateMerkleRoot(block, validation.TxIds, error);
-  isValid &= BTC::validateWitnessCommitment(block, hasWitnessData, error);
-
-  validation.HasWitnessData = hasWitnessData;
+  isValid &= BTC::validateWitnessCommitment(block, validation.TxIds, validation.HasWitnessData, error);
+  isValid &= BTC::validateBlockCoinbase(block, error);
+  isValid &= BTC::validateBlockSigOps(block, BTC::Configuration::MaxBlockSigOps, error);
 
   // Transaction validation
-  isValid &= BTC::validateBlockCoinbase(block, error);
   for (const auto &tx: block.Vtx)
     isValid &= checkTransactionStandalone(tx, chainParams, error);
-  isValid &= BTC::validateBlockSigOps(block, BTC::Configuration::MaxBlockSigOps, error);
   return isValid;
 }
 

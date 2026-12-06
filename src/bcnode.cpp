@@ -333,10 +333,8 @@ int main(int argc, char **argv)
       waveThreadsNum = cfg->lookupInt("bcnode", "waveThreadsNum", 0);
       pipelineParams.SegmentSizeLimit = static_cast<size_t>(cfg->lookupInt("bcnode", "segmentSizeMb", static_cast<int>(pipelineParams.SegmentSizeLimit / 1048576))) * 1048576;
       pipelineParams.SegmentBlocksLimit = static_cast<size_t>(cfg->lookupInt("bcnode", "segmentBlocks", static_cast<int>(pipelineParams.SegmentBlocksLimit)));
-      pipelineParams.BiteFloorSize = static_cast<size_t>(cfg->lookupInt("bcnode", "biteFloorMb", static_cast<int>(pipelineParams.BiteFloorSize / 1048576))) * 1048576;
-      pipelineParams.BiteFloorBlocks = static_cast<size_t>(cfg->lookupInt("bcnode", "biteFloorBlocks", static_cast<int>(pipelineParams.BiteFloorBlocks)));
-      pipelineParams.ReadyQueueDepth = static_cast<size_t>(cfg->lookupInt("bcnode", "readyQueueDepth", static_cast<int>(pipelineParams.ReadyQueueDepth)));
-      pipelineParams.PrepLanes = static_cast<size_t>(cfg->lookupInt("bcnode", "prepLanes", static_cast<int>(pipelineParams.PrepLanes)));
+      pipelineParams.SegmentMinSize = static_cast<size_t>(cfg->lookupInt("bcnode", "segmentMinSizeMb", static_cast<int>(pipelineParams.SegmentMinSize / 1048576))) * 1048576;
+      pipelineParams.SegmentMinBlocks = static_cast<size_t>(cfg->lookupInt("bcnode", "segmentMinBlocks", static_cast<int>(pipelineParams.SegmentMinBlocks)));
       pipelineParams.PreparedSizeLimit = static_cast<size_t>(cfg->lookupInt("bcnode", "preparedMb", static_cast<int>(pipelineParams.PreparedSizeLimit / 1048576))) * 1048576;
       pipelineParams.Prefetch = cfg->lookupBoolean("bcnode", "prefetch", pipelineParams.Prefetch);
       {
@@ -440,10 +438,9 @@ int main(int argc, char **argv)
   if (!loadingBlockIndex(context.BlockIndex, context.BlocksDir, context.IndexDir))
     return 1;
 
-  // Shared validation/connect pipeline. Database catch-up enters its ordered stage directly.
+  // Shared validation/connect pipeline. Database replay enters its ordered stage directly.
   pipelineParams.WaveThreads = waveThreadsNum;
-  if (!context.Pipeline.start(context.BlockIndex, context.ChainParams, context.Storage, pipelineParams))
-    return 1;
+  context.Pipeline.start(context.BlockIndex, context.ChainParams, context.Storage, pipelineParams);
 
   // Initialize databases. The archive also holds the coin's own databases, which go whether it
   // is enabled or not
@@ -486,7 +483,7 @@ int main(int argc, char **argv)
     }
   }
 
-  // Both ways in are behind us: the catch-up of the databases above, and the
+  // Both ways in are behind us: the replay for the databases above, and the
   // reindex that feeds them from the block files
   if (gExitAfterResync) {
     context.Pipeline.stop();

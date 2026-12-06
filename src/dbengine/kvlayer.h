@@ -15,6 +15,7 @@
 
 #include "libpow/baseBlob.h"
 #include "dbengine/arena.h"
+#include "dbengine/rawvector.h"
 #include "dbengine/swmrhashmap.h"
 
 #include <p2putils/strExtras.h>
@@ -23,6 +24,8 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <vector>
 
 namespace dbengine {
@@ -64,6 +67,10 @@ struct CKvSortedRef {
   const void *Entry;    // CGenRecord*, the newest version of the key
 };
 
+// Assigned whole before they are read - by the builders of a sorted layer, by the counting sort
+// of a scattered one - so sized without the pass that would value-initialize them
+template<typename CKey> using CKvSortedRefs = CScratchVector<CKvSortedRef<CKey>>;
+
 // Scatter geometry shared by the layers and the folds: buckets by the top
 // bits of the big-endian prefix, so bucket order is memcmp order of keys.
 // Key heads are uniform (txids), and one bucket of a whole flush stays small
@@ -74,7 +81,7 @@ static constexpr size_t KvScatterBuckets = size_t(1) << KvScatterBucketBits;
 // Sort of one scatter bucket into memcmp order of keys, the flush-side half:
 // bucket order itself already follows the top bits of the prefix
 template<typename CKey>
-inline void kvSortBucket(std::vector<CKvSortedRef<CKey>> &scattered, const std::vector<uint32_t> &bounds, size_t b) {
+inline void kvSortBucket(CKvSortedRefs<CKey> &scattered, const std::vector<uint32_t> &bounds, size_t b) {
   const uint32_t begin = b ? bounds[b - 1] : 0;
   std::sort(scattered.begin() + begin, scattered.begin() + bounds[b],
             [](const CKvSortedRef<CKey> &l, const CKvSortedRef<CKey> &r) {
@@ -87,8 +94,8 @@ inline void kvSortBucket(std::vector<CKvSortedRef<CKey>> &scattered, const std::
 // Counting sort of scattered refs into the prefix buckets, in place: after it
 // Bounds[i] is the end of bucket i - the ranges the fold reads
 template<typename CKey>
-inline void kvScatterSort(std::vector<CKvSortedRef<CKey>> &scattered, std::vector<uint32_t> &bounds) {
-  static thread_local std::vector<CKvSortedRef<CKey>> scratch;
+inline void kvScatterSort(CKvSortedRefs<CKey> &scattered, std::vector<uint32_t> &bounds) {
+  static thread_local CKvSortedRefs<CKey> scratch;
   scratch.resize(scattered.size());
   bounds.assign(KvScatterBuckets, 0);
   for (const auto &ref: scattered)
@@ -124,6 +131,54 @@ template<typename CKey>
 class CLayer {
 public:
   CLayer(size_t arenaBytes, size_t mapCapacity) : Arena_(arenaBytes), Map_(mapCapacity) {}
+
+  // A layer built whole and in key order elsewhere - a segment's utxo writes. No map and no
+  // records chained by generation: keys and records lie in one blob, entry by entry, and the
+  // flush-side scatter is the build's own. Filled with sortedEntry() from any threads, an entry
+  // each, then sealSorted()
+  static constexpr size_t SortedKeyBytes = (sizeof(CKey) + 7) & ~size_t(7);
+  static size_t sortedEntryBytes(size_t size) { return SortedKeyBytes + sizeof(CGenRecord) + ((size + 7) & ~size_t(7)); }
+
+  static CLayer *makeSorted(size_t count, size_t bytes) {
+    CLayer *layer = new CLayer(0, 4);
+    layer->Sorted_ = true;
+    layer->SortedBlob_.reset(new uint64_t[(bytes + 7) / 8]);
+    layer->SortedBytes_ = bytes;
+    layer->Scattered.resize(count);
+    return layer;
+  }
+
+  // Entry index at byte offset; the payload of size bytes is the caller's to write after the
+  // returned header
+  CGenRecord *sortedEntry(size_t index, size_t offset, const CKey &key, uint32_t flags, size_t size) {
+    uint8_t *base = reinterpret_cast<uint8_t*>(SortedBlob_.get()) + offset;
+    memcpy(base, &key, sizeof(CKey));
+    CGenRecord *rec = reinterpret_cast<CGenRecord*>(base + SortedKeyBytes);
+    rec->Gen = 0;
+    rec->SizeAndFlags = static_cast<uint32_t>(size) | flags;
+    Scattered[index] = {keyPrefix(key), reinterpret_cast<const CKey*>(base), rec};
+    return rec;
+  }
+
+  void sealSorted() {
+    Bounds.assign(KvScatterBuckets, 0);
+    for (const auto &ref: Scattered)
+      Bounds[ref.Prefix >> (64 - KvScatterBucketBits)]++;
+    uint32_t sum = 0;
+    for (size_t i = 0; i < KvScatterBuckets; i++) {
+      sum += Bounds[i];
+      Bounds[i] = sum;
+    }
+    BatchBytesBound = Scattered.size() * (sizeof(CKey) + 12) + SortedBytes_;
+  }
+
+  bool sorted() const { return Sorted_; }
+
+  static uint64_t keyPrefix(const CKey &key) {
+    uint64_t prefix = 0;
+    memcpy(&prefix, &key, std::min(sizeof(prefix), sizeof(CKey)));
+    return xhtobe(prefix);
+  }
 
   // Writer side: one mutator thread ---------------------------------------
 
@@ -205,6 +260,8 @@ public:
   // nullptr = nothing this layer knew at W - fall through to the layer below.
   // A tombstone is a result like any other
   const CGenRecord *find(const CKey &key, size_t hash, uint32_t watermark) const {
+    if (Sorted_)
+      return findSorted(key);
     const CGenRecord *rec = record(Map_.find(key, hash));
     while (rec && rec->Gen > watermark)
       rec = record(rec->prevRef());
@@ -234,10 +291,44 @@ public:
     });
   }
 
-  size_t used() const { return Map_.used(); }
+  size_t used() const { return Sorted_ ? Scattered.size() : Map_.used(); }
+
+  // A sealed layer walked by several threads: each takes a range of map slots, fn(key, record)
+  // for the newest record of every key in it
+  size_t slotsCount() const { return Sorted_ ? Scattered.size() : Map_.capacity(); }
+  template<typename F>
+  void forEachSealed(size_t beginSlot, size_t endSlot, F &&fn) const {
+    if (Sorted_) {
+      for (size_t i = beginSlot; i < endSlot && i < Scattered.size(); i++)
+        fn(*Scattered[i].Key, *static_cast<const CGenRecord*>(Scattered[i].Entry));
+      return;
+    }
+    Map_.forEachCurrentRange(beginSlot, endSlot, [this, &fn](const CKey &key, CArena::CRef ref) {
+      if (const CGenRecord *rec = record(ref))
+        fn(key, *rec);
+    });
+  }
+
+  // forEachSealed that also names the entries the caller comes to `distance` and `distance / 2` slots later:
+  // ahead(key, record, halfway) is where it asks for the memory they will take. A sorted layer only
+  template<typename A, typename F>
+  void forEachSealedAhead(size_t beginSlot, size_t endSlot, size_t distance, A &&ahead, F &&fn) const {
+    if (!Sorted_) {
+      forEachSealed(beginSlot, endSlot, fn);
+      return;
+    }
+    const size_t size = Scattered.size();
+    for (size_t i = beginSlot; i < endSlot && i < size; i++) {
+      if (i + distance < size)
+        ahead(*Scattered[i + distance].Key, *static_cast<const CGenRecord*>(Scattered[i + distance].Entry), false);
+      if (i + distance / 2 < size)
+        ahead(*Scattered[i + distance / 2].Key, *static_cast<const CGenRecord*>(Scattered[i + distance / 2].Entry), true);
+      fn(*Scattered[i].Key, *static_cast<const CGenRecord*>(Scattered[i].Entry));
+    }
+  }
 
   // What this layer holds - the backpressure currency
-  size_t bytes() { return Arena_.size(); }
+  size_t bytes() { return Arena_.size() + SortedBytes_; }
 
   // The layer in the engine -------------------------------------------------
 
@@ -279,7 +370,7 @@ public:
     kvScatterSort(Scattered, Bounds);
   }
 
-  mutable std::vector<CKvSortedRef<CKey>> Scattered;
+  mutable CKvSortedRefs<CKey> Scattered;
   mutable std::vector<uint32_t> Bounds;
   mutable size_t BatchBytesBound = 0;
 
@@ -333,8 +424,31 @@ private:
     });
   }
 
+  // The bucket by the prefix, then a binary search in it
+  const CGenRecord *findSorted(const CKey &key) const {
+    const uint64_t prefix = keyPrefix(key);
+    const size_t b = prefix >> (64 - KvScatterBucketBits);
+    size_t lo = b ? Bounds[b - 1] : 0;
+    size_t hi = Bounds[b];
+    while (lo < hi) {
+      const size_t mid = (lo + hi) / 2;
+      const CKvSortedRef<CKey> &ref = Scattered[mid];
+      const int cmp = ref.Prefix != prefix ? (ref.Prefix < prefix ? -1 : 1) : memcmp(ref.Key, &key, sizeof(CKey));
+      if (cmp == 0)
+        return static_cast<const CGenRecord*>(ref.Entry);
+      if (cmp < 0)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    return nullptr;
+  }
+
   CArena Arena_;
   CSwmrHashMap<CKey> Map_;
+  bool Sorted_ = false;
+  std::unique_ptr<uint64_t[]> SortedBlob_;
+  size_t SortedBytes_ = 0;
 
   // The mutator's own copy of "the generation being filled": the watermark is
   // what readers pair with, the writer never pays an atomic load

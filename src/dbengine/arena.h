@@ -30,6 +30,10 @@
 #include <vector>
 
 #ifdef _WIN32
+// Without winsock.h: a network header that comes later brings winsock2.h, and the two collide
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #else
 #include <sys/mman.h>

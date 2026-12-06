@@ -23,6 +23,7 @@
 #include "common/intrusive_ptr.h"
 #include "dbengine/keyHash.h"
 #include "dbengine/kvlayer.h"
+#include <p2putils/strExtras.h>
 #include "loguru.hpp"
 
 #include <rocksdb/db.h>
@@ -44,8 +45,11 @@ namespace dbengine {
 static constexpr size_t MaxShards = 16;
 
 // Admission closes when a shard owes the disk this many layers: the queue
-// absorbs flusher jitter, the cap is what bounds memory
+// absorbs flusher jitter, the cap is what bounds memory. A shard whose flush
+// waits for layers (CKvEngine::CConfig::FlushMinLayers) is admitted twice those
 static constexpr size_t MaxUnflushedLayers = 4;
+// The most layers a flush can be made to wait for
+static constexpr size_t MaxFlushMinLayers = 16;
 
 // The disk half of a revision: a snapshot and how much of the freeze order is
 // inside it, published as ONE object by the flusher right after its write - a
@@ -130,6 +134,18 @@ private:
 
 template<typename CKey> class CKvEngine;
 
+// Which shard holds a key: a slice of its hash, or - for a store whose layers come in key order -
+// a range of the key itself, its big-endian head, so a shard is a contiguous run of memcmp order
+template<typename CKey>
+inline size_t kvShardOf(const CKey &key, size_t hash, size_t shardsNum, bool byPrefix)
+{
+  if (!byPrefix)
+    return fastrange(hash, shardsNum);
+  uint64_t prefix = 0;
+  memcpy(&prefix, &key, std::min(sizeof(prefix), sizeof(CKey)));
+  return fastrange(xhtobe(prefix), shardsNum);
+}
+
 // One unit of connect writes through this: a reference to the engine's active
 // eras, borrowed for exactly one unit - each key routed to its shard's era by
 // one hash, no engine in the way on the hottest path there is. Per-shard byte
@@ -142,6 +158,7 @@ public:
     Layers_(std::move(other.Layers_)),
     Baselines_(other.Baselines_),
     ShardsNum_(other.ShardsNum_),
+    ShardByPrefix_(other.ShardByPrefix_),
     Committed_(other.Committed_) {
     other.ShardsNum_ = 0;
     other.Committed_ = true;
@@ -169,7 +186,7 @@ public:
   // One hash per operation: shard from its high bits, map slot from its low
   void putNew(const CKey &key, const void *data, size_t size, const void *suffix = nullptr, size_t suffixSize = 0) {
     const size_t hash = std::hash<CKey>()(key);
-    layerFor(hash).put(key, hash, data, size, suffix, suffixSize, false);
+    layerFor(key, hash).put(key, hash, data, size, suffix, suffixSize, false);
   }
 
   // May land on an existing value: an output restored by a disconnect, a BIP30
@@ -177,12 +194,12 @@ public:
   // Put plus one Delete instead of nothing
   void putRestore(const CKey &key, const void *data, size_t size, const void *suffix = nullptr, size_t suffixSize = 0) {
     const size_t hash = std::hash<CKey>()(key);
-    layerFor(hash).put(key, hash, data, size, suffix, suffixSize, true);
+    layerFor(key, hash).put(key, hash, data, size, suffix, suffixSize, true);
   }
 
   void erase(const CKey &key) {
     const size_t hash = std::hash<CKey>()(key);
-    layerFor(hash).erase(key, hash);
+    layerFor(key, hash).erase(key, hash);
   }
 
   // Writes of the value families the engine does not interpret: merge folds a
@@ -193,24 +210,24 @@ public:
 
   template<typename F>
   void putWith(const CKey &key, size_t hash, size_t size, F &&fill) {
-    layerFor(hash).putWith(key, hash, size, fill);
+    layerFor(key, hash).putWith(key, hash, size, fill);
   }
 
   // The unit's own write for the key, if any: the era's uncommitted
   // generation - an older head belongs to a committed unit and is not the
   // caller's to touch
   const CGenRecord *findOwn(const CKey &key, size_t hash) const {
-    return layerFor(hash).findOwn(key, hash);
+    return layerFor(key, hash).findOwn(key, hash);
   }
 
   // Raw era-arena bytes of the key's shard - array tail buffers live next to
   // the descriptors that frame them and share the era's lifetime
-  void *allocRaw(size_t hash, size_t size) { return layerFor(hash).allocRaw(size); }
+  void *allocRaw(const CKey &key, size_t hash, size_t size) { return layerFor(key, hash).allocRaw(size); }
 
 private:
   friend class CKvEngine<CKey>;
 
-  explicit CKvWriter(size_t shardsNum) : ShardsNum_(shardsNum) {}
+  CKvWriter(size_t shardsNum, bool shardByPrefix) : ShardsNum_(shardsNum), ShardByPrefix_(shardByPrefix) {}
 
   // Did this unit write the shard - against the baseline, so an era full of
   // earlier units still answers for this unit alone
@@ -225,14 +242,36 @@ private:
   }
 
   CLayer<CKey> *layer(size_t i) const { return Layers_[i].get(); }
-  CLayer<CKey> &layerFor(size_t hash) const { return *Layers_[fastrange(hash, ShardsNum_)].get(); }
+  CLayer<CKey> &layerFor(const CKey &key, size_t hash) const { return *Layers_[kvShardOf(key, hash, ShardsNum_, ShardByPrefix_)].get(); }
 
   std::array<intrusive_ptr<CLayer<CKey>>, MaxShards> Layers_;
   std::array<size_t, MaxShards> Baselines_{};
   size_t ShardsNum_;
+  bool ShardByPrefix_ = false;
 
   // Set by commitLive: an uncommitted writer discards on destruction
   bool Committed_ = false;
+};
+
+// The writes of one prepared segment, built off the mutator thread into fresh layers, one per
+// shard. Nobody reads them until commitSegment() puts them into a revision whole, frozen: the
+// segment is one unit, there are no generations to tear off. Dropped uncommitted, they just die
+template<typename CKey>
+class CKvSegmentLayers {
+public:
+  // Layers built by the caller, handed over with setLayer(), one per shard
+  CKvSegmentLayers(size_t shardsNum, bool shardByPrefix) : ShardsNum_(shardsNum), ShardByPrefix_(shardByPrefix) {}
+  void setLayer(size_t i, CLayer<CKey> *layer) { Layers_[i] = layer; }
+
+  size_t shardsNum() const { return ShardsNum_; }
+  CLayer<CKey> *layer(size_t i) const { return Layers_[i].get(); }
+  size_t shardOf(const CKey &key, size_t hash) const { return kvShardOf(key, hash, ShardsNum_, ShardByPrefix_); }
+  bool byPrefix() const { return ShardByPrefix_; }
+
+private:
+  std::array<intrusive_ptr<CLayer<CKey>>, MaxShards> Layers_;
+  size_t ShardsNum_;
+  bool ShardByPrefix_;
 };
 
 // How a layer becomes rocksdb rows: the family's business, not the engine's.
@@ -249,6 +288,13 @@ public:
                           size_t shardIndex,
                           const CLayer<CKey> *layer,
                           const BaseBlob<256> &stamp) = 0;
+
+  // Consecutive sealed layers, oldest first, as one batch: a family that can fold across them
+  // annihilates the pairs between them too. The default writes them one by one
+  virtual void writeLayers(rocksdb::DB *db, size_t shardIndex, const CLayer<CKey> *const *layers, size_t count) {
+    for (size_t k = 0; k < count; k++)
+      writeLayer(db, shardIndex, layers[k], layers[k]->Stamp);
+  }
 };
 
 template<typename CKey>
@@ -261,6 +307,16 @@ public:
     // policy there is: an era leaves when it fills, a checkpoint freezes it
     // regardless
     size_t EraBytes = 256u << 20;
+
+    // Shards by the key's big-endian head instead of its hash (kvShardOf)
+    bool ShardByPrefix = false;
+    // A flusher thread per shard; the family's writeLayers must then be safe to run for
+    // different shards at once
+    bool FlushPerShard = false;
+    // A shard goes to the disk once it owes this many frozen layers, all of them as one batch:
+    // what one layer puts and a later one erases never reaches the disk, and the shard gets one
+    // file where it got one per layer. The price is those layers kept in memory
+    size_t FlushMinLayers = 1;
   };
 
   ~CKvEngine() { shutdown(); }
@@ -277,7 +333,7 @@ public:
     // Reopening is a real path (rebaseChain, reindex): a leftover stop bit
     // would kill the new flusher, leftover sequences would sit above the fresh
     // watermarks and hide every layer from it
-    assert(!FlushThread_.joinable());
+    assert(FlushThreads_.empty());
     assert(LiveViews_.load(std::memory_order_relaxed) == 0);
     Published_.store(0, std::memory_order_relaxed);
     Flushed_.store(0, std::memory_order_relaxed);
@@ -292,6 +348,9 @@ public:
     Name_ = cfg.Name;
     ShardsNum_ = shards.size();
     EraBytes_ = cfg.EraBytes;
+    ShardByPrefix_ = cfg.ShardByPrefix;
+    FlushMinLayers_ = std::clamp<size_t>(cfg.FlushMinLayers, 1, MaxFlushMinLayers);
+    AdmissionLayers_ = std::max(MaxUnflushedLayers, 2 * FlushMinLayers_);
 
     // The first view: nothing in memory, everything on the disk
     CKvView<CKey> *view = newView();
@@ -302,18 +361,25 @@ public:
     }
     Current_.reset(view);
 
-    FlushThread_ = std::thread([this]() { flushLoop(); });
+    if (cfg.FlushPerShard && ShardsNum_ > 1) {
+      for (size_t i = 0; i < ShardsNum_; i++)
+        FlushThreads_.emplace_back([this, i]() { flushLoop(i, i + 1); });
+    } else {
+      FlushThreads_.emplace_back([this]() { flushLoop(0, ShardsNum_); });
+    }
     return true;
   }
 
   // Stops the flusher and drops the published view. A unit committed but not
   // flushed is lost unless flushAll() ran first - same contract as today
   void shutdown() {
-    if (!FlushThread_.joinable())
+    if (FlushThreads_.empty())
       return;
     Published_.fetch_or(StopBit, std::memory_order_release);
     Published_.notify_all();
-    FlushThread_.join();
+    for (std::thread &thread: FlushThreads_)
+      thread.join();
+    FlushThreads_.clear();
 
     // Dropping our reference is not enough: a reader inside a call holds a
     // revision - not necessarily the last - and its snapshot would be released
@@ -335,7 +401,7 @@ public:
   bool isPipelineFull() const {
     assert(!stopped());
     for (size_t i = 0; i < ShardsNum_; i++) {
-      if (Unflushed_[i].load(std::memory_order_relaxed) >= MaxUnflushedLayers)
+      if (Unflushed_[i].load(std::memory_order_relaxed) >= AdmissionLayers_)
         return true;
     }
 
@@ -349,7 +415,7 @@ public:
   // when the unit that wrote it commits
   CKvWriter<CKey> liveWriter() {
     assert(!stopped());
-    CKvWriter<CKey> writer(ShardsNum_);
+    CKvWriter<CKey> writer(ShardsNum_, ShardByPrefix_);
     for (size_t i = 0; i < ShardsNum_; i++) {
       CLayer<CKey> *era = ActiveEra_[i].get();
       if (!era) {
@@ -414,6 +480,39 @@ public:
     Published_.notify_all();
   }
 
+  // A prepared segment's layers, published as one unit. A live era goes first in the freeze
+  // order - it holds what came before the segment; the segment layers sit on top, frozen, and
+  // reach the flusher in that order. Same single mutator as commitLive()
+  void commitSegment(CKvSegmentLayers<CKey> &layers, const BaseBlob<256> &stamp, uint64_t seq = 0) {
+    assert(layers.shardsNum() == ShardsNum_);
+    assert(!stopped());
+
+    CKvView<CKey> *next = cloneView();
+    next->Stamp = stamp;
+    next->Seq = seq;
+    for (size_t i = 0; i < ShardsNum_; i++) {
+      freezeEra(next, i);
+      CLayer<CKey> *layer = layers.layer(i);
+      if (!layer->used())
+        continue;
+
+      layer->Stamp = stamp;
+      layer->tearOff();
+      layer->Bytes = layer->bytes();
+      // release: a flusher that reads this seq through an older view must see every record
+      layer->Seq.store(NextSeq_++, std::memory_order_release);
+      next->Shards[i].Layers.push_back(intrusive_ptr<const CLayer<CKey>>(layer));
+      next->Shards[i].Watermark = UINT32_MAX;
+      Unflushed_[i].fetch_add(1, std::memory_order_relaxed);
+    }
+
+    Current_.reset(next);
+    Published_.fetch_add(1, std::memory_order_release);
+    Published_.notify_all();
+  }
+
+  bool shardByPrefix() const { return ShardByPrefix_; }
+
   // Checkpoint and shutdown: everything committed reaches the disk, then every
   // shard - including those that never saw a write - gets the stamp, which
   // initialize() rejects the database for if the shards disagree
@@ -465,7 +564,7 @@ public:
   template<typename F, typename D>
   bool find(const CKvGuard<CKey> &guard, const CKey &key, F &&callback, D &&diskCallback) const {
     const size_t hash = std::hash<CKey>()(key);
-    return lookup(guard, fastrange(hash, ShardsNum_), key, hash, callback, diskCallback);
+    return lookup(guard, kvShardOf(key, hash, ShardsNum_, ShardByPrefix_), key, hash, callback, diskCallback);
   }
 
   // One shard of the pinned revision, for the families that fold every layer
@@ -475,7 +574,7 @@ public:
     return guard.view()->Shards[shardIndex];
   }
 
-  size_t shardOf(const CKey &key) const { return fastrange(std::hash<CKey>()(key), ShardsNum_); }
+  size_t shardOf(const CKey &key) const { return kvShardOf(key, std::hash<CKey>()(key), ShardsNum_, ShardByPrefix_); }
 
 private:
   bool stopped() const { return (Published_.load(std::memory_order_relaxed) & StopBit) != 0; }
@@ -594,8 +693,9 @@ private:
     return false;
   }
 
-  void flushLoop() {
-    loguru::set_thread_name((Name_ + ".flush").c_str());
+  // The shards [firstShard, lastShard) are this thread's
+  void flushLoop(size_t firstShard, size_t lastShard) {
+    loguru::set_thread_name((Name_ + ".flush" + (lastShard - firstShard < ShardsNum_ ? std::to_string(firstShard) : std::string())).c_str());
 
     for (;;) {
       // Word before the view it announces, always: a unit this pass misses
@@ -605,7 +705,9 @@ private:
 
       {
         CKvGuard<CKey> guard = this->guard();
-        if (flushPending(guard.view()))
+        // A drain or the stop takes whatever there is
+        const bool force = (published & StopBit) || Draining_.load(std::memory_order_acquire) != 0;
+        if (flushPending(guard.view(), firstShard, lastShard, force))
           continue;
       }
 
@@ -618,32 +720,45 @@ private:
     }
   }
 
-  // One layer, one batch, as soon as it is frozen: a frozen era is folded at
-  // insert, so there is nothing to wait for and nothing to merge across
-  bool flushPending(const CKvView<CKey> *view) {
+  // Every frozen layer the shard owes, as one batch: a live era is folded at insert, but the
+  // layers of prepared segments are one per segment, and a coin made in one and spent in the next
+  // dies here instead of reaching the disk twice. Whatever piled up while the flusher wrote goes
+  // in the next batch
+  bool flushPending(const CKvView<CKey> *view, size_t firstShard, size_t lastShard, bool force) {
     bool flushed = false;
 
-    for (size_t i = 0; i < ShardsNum_; i++) {
+    for (size_t i = firstShard; i < lastShard; i++) {
       const typename CKvView<CKey>::CShardView &shard = view->Shards[i];
       // The stack is oldest first; whatever is already on the disk waits for
       // the next revision to drop it, a live era (Seq zero) is not owed yet
+      std::array<const CLayer<CKey>*, MaxFlushMinLayers * 8> pending;
+      size_t count = 0;
+      uint64_t lastSeq = 0;
       for (const auto &ref: shard.Layers) {
         const CLayer<CKey> *frozen = ref.get();
         const uint64_t seq = frozen->Seq.load(std::memory_order_acquire);
         if (!seq || seq <= DurableThrough_[i].load(std::memory_order_acquire))
           continue;
-
-        rocksdb::DB *db = shard.Disk.get()->Db;
-        SegmentWriter_->writeLayer(db, i, frozen, frozen->Stamp);
-
-        // Only after the write returned, and as one object: whoever picks up
-        // this disk state finds the batch inside its snapshot and the layer
-        // that carried it already excluded
-        Disk_[i].reset(new CDiskState(db, seq));
-        DurableThrough_[i].store(seq, std::memory_order_release);
-        Unflushed_[i].fetch_sub(1, std::memory_order_relaxed);
-        flushed = true;
+        // The freeze order is the stack order; a live era (Seq zero) is only ever last
+        assert(seq > lastSeq);
+        pending[count++] = frozen;
+        lastSeq = seq;
+        if (count == pending.size())
+          break;
       }
+      if (!count || (count < FlushMinLayers_ && !force))
+        continue;
+
+      rocksdb::DB *db = shard.Disk.get()->Db;
+      SegmentWriter_->writeLayers(db, i, pending.data(), count);
+
+      // Only after the write returned, and as one object: whoever picks up
+      // this disk state finds the batch inside its snapshot and the layers
+      // that carried it already excluded
+      Disk_[i].reset(new CDiskState(db, lastSeq));
+      DurableThrough_[i].store(lastSeq, std::memory_order_release);
+      Unflushed_[i].fetch_sub(count, std::memory_order_relaxed);
+      flushed = true;
     }
 
     if (flushed) {
@@ -657,9 +772,11 @@ private:
   }
 
   // Waits the flusher out - the wake is the ticket the commit uses, the check
-  // is the view itself. No forcing: the flusher writes everything it sees, so
-  // "no work in the current revision" is exactly "drained"
+  // is the view itself. A drain in progress makes the flusher write everything
+  // it sees, so "no work in the current revision" is exactly "drained"
   void drain() {
+    Draining_.fetch_add(1, std::memory_order_seq_cst);
+    struct CLeave { std::atomic<unsigned> &Counter; ~CLeave() { Counter.fetch_sub(1, std::memory_order_seq_cst); } } leave{Draining_};
     Published_.fetch_add(1, std::memory_order_release);
     Published_.notify_all();
 
@@ -686,6 +803,8 @@ private:
   // Keys the last frozen era of the shard held, zero until there was one
   std::array<size_t, MaxShards> LastEraUsed_{};
   size_t EraBytes_ = 256u << 20;
+  size_t FlushMinLayers_ = 1;
+  size_t AdmissionLayers_ = MaxUnflushedLayers;
 
   // Whose fold turns those layers into rows - the database class
   IKvSegmentWriter<CKey> *SegmentWriter_ = nullptr;
@@ -711,6 +830,8 @@ private:
   // The admission mirror: how many layers each shard still owes the disk.
   // ++ by the mutator at freeze, -- by the flusher once durable
   std::array<std::atomic<size_t>, MaxShards> Unflushed_{};
+  // Drains in progress: while there is one the flusher does not wait for FlushMinLayers_
+  std::atomic<unsigned> Draining_{0};
 
   // Tickets, one per direction, bumped after the state they announce. They
   // count nothing - only "look at the view again" - so there is nothing to add
@@ -719,7 +840,8 @@ private:
   std::atomic<uint64_t> Published_{0};
   std::atomic<uint64_t> Flushed_{0};
 
-  std::thread FlushThread_;
+  bool ShardByPrefix_ = false;
+  std::vector<std::thread> FlushThreads_;
 };
 
 }

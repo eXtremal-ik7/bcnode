@@ -34,15 +34,7 @@ namespace BTC {
 template<typename BlockTy>
 void fillLocalSpendTopology(const BlockTy &block, BTC::Proto::CBlockValidationData &validation)
 {
-  size_t inputsNum = 0;
-  uint64_t outputsNum = 0;
-  for (size_t i = 0; i < block.Vtx.size(); i++) {
-    outputsNum += block.Vtx[i].TxOut.size();
-    if (i)
-      inputsNum += block.Vtx[i].TxIn.size();
-  }
-  validation.InputLocalTx.resize(inputsNum);
-  validation.OutputSpentLocally.resize((outputsNum + 63) / 64);
+  // The arrays come sized by validationDataInitialize
   memset(validation.OutputSpentLocally.begin(), 0, validation.OutputSpentLocally.size() * sizeof(uint64_t));
 
   // Value packs the tx index with the block-wide ordinal of its first output
@@ -79,33 +71,43 @@ void fillLocalSpendTopology(const BlockTy &block, BTC::Proto::CBlockValidationDa
     txIndexMap[validation.TxIds[i]] = static_cast<uint64_t>(i) | (outOrdinal << 32);
     outOrdinal += tx.TxOut.size();
   }
+  assert(inOrdinal == validation.InputLocalTx.size());
 }
 
+// isBatchPrepare: the block goes through the batch preparation of the pipeline, whose segment
+// linker finds the spends inside the block along with those across blocks
 template<typename BlockTy>
-void validationDataInitialize(const BlockTy &block, BTC::Proto::CBlockValidationData &validation)
+void validationDataInitialize(const BlockTy &block, BTC::Proto::CBlockValidationData &validation, bool isBatchPrepare = false)
 {
-  validation.HasWitnessData = false;
+  // Core's HasWitness of any transaction; a segwit block answers at its coinbase input
+  validation.HasWitnessData = std::any_of(block.Vtx.begin(), block.Vtx.end(), [](const auto &tx) {
+    return std::any_of(tx.TxIn.begin(), tx.TxIn.end(), [](const auto &in) { return !in.WitnessStack.empty(); });
+  });
   validation.InputsResolved = false;
   validation.InputsInvalid = false;
   validation.LocalSpendInvalid = false;
   validation.TxIds.resize(block.Vtx.size());
+  // Calculate the txid of every transaction
   for (size_t i = 0; i < block.Vtx.size(); i++)
     validation.TxIds[i] = block.Vtx[i].getTxId();
+  // Retrieve the offset and size of every transaction
   BTC::fillTxLayout(block, validation.TxLayout);
-  validation.TxData.resize(block.Vtx.size());
+
+  // What the spend topology and the parsed output blob are sized by
+  uint64_t outputsNum = 0;
+  size_t inputsNum = 0;
   for (size_t i = 0; i < block.Vtx.size(); i++) {
-    validation.TxData[i].ScriptSigKnownValid.resize(block.Vtx[i].TxIn.size());
-    for (auto &v: validation.TxData[i].ScriptSigKnownValid) {
-      v.ScriptSigKnownValid = false;
-    }
+    outputsNum += block.Vtx[i].TxOut.size();
+    if (i)
+      inputsNum += block.Vtx[i].TxIn.size();
   }
 
-  BTC::fillLocalSpendTopology(block, validation);
-
-  // What the parsed output blob is sized by; the topology pass counts for itself
-  uint64_t outputsNum = 0;
-  for (size_t i = 0; i < block.Vtx.size(); i++)
-    outputsNum += block.Vtx[i].TxOut.size();
+  // Spends inside the block are looked up here only for a block that skips the batch preparation:
+  // one reloaded from storage for a replay or a disconnect, and the genesis
+  validation.InputLocalTx.resize(inputsNum);
+  validation.OutputSpentLocally.resize((outputsNum + 63) / 64);
+  if (!isBatchPrepare)
+    BTC::fillLocalSpendTopology(block, validation);
 
   // Parsed here, where several blocks are parsed in parallel: the connect stage copies the
   // record instead of walking the script. An OP_RETURN output is left empty - "not a utxo" to a
@@ -117,18 +119,14 @@ void validationDataInitialize(const BlockTy &block, BTC::Proto::CBlockValidation
     validation.OutputDataOffset.resize(outputsNum + 1);
 
     size_t ordinal = 0;
-    for (size_t i = 0; i < block.Vtx.size(); i++) {
-      const auto &tx = block.Vtx[i];
+    for (const auto &tx: block.Vtx) {
       for (size_t j = 0; j < tx.TxOut.size(); j++, ordinal++) {
-        size_t begin = outputData.offsetOf();
+        const size_t begin = outputData.offsetOf();
         validation.OutputDataOffset[ordinal] = static_cast<uint32_t>(begin);
-        Script::parseTransactionOutput(tx, j, outputData);
-        const Script::CUnspentOutputInfo *info =
-          reinterpret_cast<const Script::CUnspentOutputInfo*>(outputData.data<uint8_t>() + begin);
-        if (info->Type == Script::CUnspentOutputInfo::EOpReturn) {
+        if (Script::parseTransactionOutput(tx, j, outputData) == Script::CUnspentOutputInfo::EOpReturn) {
           outputData.seekSet(begin);
           // No utxo, as in Core: a spend of it from this very block is of an output that is not there
-          if (validation.OutputSpentLocally[ordinal >> 6] & (1ull << (ordinal & 63)))
+          if (!isBatchPrepare && validation.outputSpentLocally(ordinal))
             validation.LocalSpendInvalid = true;
         }
       }
@@ -152,17 +150,8 @@ bool validateBlockSize(const BlockTy &block, size_t limit, std::string &error, C
   return result;
 }
 
-template<typename BlockTy>
-bool validateMerkleRoot(const BlockTy &block, std::string &error) {
-  bool result = calculateBlockMerkleRoot(block) == block.Header.HashMerkleRoot;
-  if (!result)
-    error = "bad-merkleroot";
-  return result;
-}
-
-// Variant consuming txids precomputed by validationDataInitialize - checking
-// them against the header makes them trustworthy for every later consumer.
-// calculateMerkleRoot folds the array in place, hence the copy
+// Over the txids precomputed by validationDataInitialize - checking them against the header makes
+// them trustworthy for every later consumer. calculateMerkleRoot folds the array in place, hence the copy
 template<typename BlockTy>
 bool validateMerkleRoot(const BlockTy &block, const xvector<Proto::TxHashTy> &txIds, std::string &error) {
   assert(txIds.size() == block.Vtx.size());
@@ -175,7 +164,7 @@ bool validateMerkleRoot(const BlockTy &block, const xvector<Proto::TxHashTy> &tx
 }
 
 template<typename BlockTy>
-bool validateWitnessCommitment(const BlockTy &block, bool &hasWitness, std::string &error) {
+bool validateWitnessCommitment(const BlockTy &block, const xvector<Proto::TxHashTy> &txIds, bool hasWitnessData, std::string &error) {
   if (block.Vtx.empty() || block.Vtx[0].TxIn.empty()) {
     error = "bad-coinbase-missing";
     return false;
@@ -199,20 +188,12 @@ bool validateWitnessCommitment(const BlockTy &block, bool &hasWitness, std::stri
   }
 
   if (commitmentPos == std::numeric_limits<size_t>::max()) {
-    for (size_t i = 0, ie = block.Vtx.size(); i != ie; ++i) {
-      const auto &tx = block.Vtx[i];
-      for (size_t j = 0, je = tx.TxIn.size(); j != je; ++j) {
-        const auto &txIn = tx.TxIn[j];
-        if (!txIn.WitnessStack.empty()) {
-          error = "witness-data-without-commitment";
-          return false;
-        }
-      }
+    if (hasWitnessData) {
+      error = "witness-data-without-commitment";
+      return false;
     }
     return true;
   }
-
-  hasWitness = true;
 
   const uint8_t *commitmentData = block.Vtx[0].TxOut[commitmentPos].PkScript.data();
 
@@ -221,21 +202,8 @@ bool validateWitnessCommitment(const BlockTy &block, bool &hasWitness, std::stri
     // Miners embedded the commitment output before segwit activation, in
     // blocks with no witness data at all; Core checks it only after activation.
     // Height-free equivalent: skip the check when nothing carries witness data
-    bool blockHasWitnessData = false;
-    for (size_t i = 0, ie = block.Vtx.size(); i != ie && !blockHasWitnessData; ++i) {
-      const auto &tx = block.Vtx[i];
-      for (size_t j = 0, je = tx.TxIn.size(); j != je; ++j) {
-        if (!tx.TxIn[j].WitnessStack.empty()) {
-          blockHasWitnessData = true;
-          break;
-        }
-      }
-    }
-
-    if (!blockHasWitnessData) {
-      hasWitness = false;
+    if (!hasWitnessData)
       return true;
-    }
 
     error = "bad-witness-nonce";
     return false;
@@ -243,7 +211,7 @@ bool validateWitnessCommitment(const BlockTy &block, bool &hasWitness, std::stri
   const uint8_t *witnessNonce = coinbaseTxIn.WitnessStack[0].data();
 
   // Calculate witness merkle root
-  BaseBlob<256> witnessMerkleRoot = calculateBlockWitnessMerkleRoot(block);
+  BaseBlob<256> witnessMerkleRoot = calculateBlockWitnessMerkleRoot(block, txIds);
   // Calculate witness commitment
   BaseBlob<256> commitment = sha256d(witnessMerkleRoot.begin(), witnessMerkleRoot.size(), witnessNonce, 32);
 

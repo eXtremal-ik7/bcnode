@@ -170,6 +170,51 @@ bool LinearDataStorage::copy(uint32_t srcFileNo, uint32_t srcOffset, uint32_t ds
   return true;
 }
 
+bool LinearDataStorage::appendRuns(CRun *runs, size_t count, CParallelRunner *runner)
+{
+  // Places are counted from the file: what append2 holds goes first
+  if (!flush())
+    return false;
+
+  const uint32_t firstFileNo = FileNo_;
+  for (size_t i = 0; i < count; i++) {
+    if (FileOffset_ && FileOffset_ + static_cast<uint64_t>(runs[i].Size) > FileSizeLimit_) {
+      FileNo_++;
+      FileOffset_ = 0;
+    }
+    if (!file(FileNo_).isOpened())
+      return false;
+    runs[i].Position = {FileNo_, FileOffset_};
+    FileOffset_ += runs[i].Size;
+  }
+
+  std::atomic<bool> ok = true;
+  auto write = [this, runs, &ok](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; i++) {
+      FileDescriptor hFile = Files_[runs[i].Position.first];
+      const ssize_t result = hFile.write(runs[i].Data, runs[i].Position.second, runs[i].Size, false);
+      if (result < 0 || static_cast<size_t>(result) != runs[i].Size)
+        ok.store(false, std::memory_order_relaxed);
+    }
+  };
+  if (runner)
+    runner->run(count, write, false, 1);
+  else
+    write(0, count);
+
+  for (uint32_t fileNo = firstFileNo; fileNo <= FileNo_; fileNo++) {
+    if (!Files_[fileNo].sync())
+      ok.store(false, std::memory_order_relaxed);
+  }
+  if (!ok.load(std::memory_order_relaxed)) {
+    LOG_F(ERROR, "Can't write data to %s", pathToUtf8(getFilePath(FileNo_)).c_str());
+    return false;
+  }
+
+  LastWritePoint_ = std::chrono::steady_clock::now();
+  return true;
+}
+
 bool LinearDataStorage::append2(void *prefix, uint32_t prefixSize, void *data, uint32_t size, std::pair<uint32_t, uint32_t> &position)
 {
   position.first = FileNo_;

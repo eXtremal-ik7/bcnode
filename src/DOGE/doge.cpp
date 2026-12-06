@@ -180,21 +180,18 @@ bool DOGE::Common::checkBlockStandalone(const Proto::CBlock &block,
                                         std::string &error)
 {
   bool isValid = true;
-  bool hasWitnessData = false;
 
   // Block validation
   isValid &= BTC::validateBlockSize(block, DOGE::Configuration::MaxBlockSize, error);
-  isValid &= BTC::validateMerkleRoot(block, error);
-  isValid &= BTC::validateWitnessCommitment(block, hasWitnessData, error);
+  isValid &= BTC::validateMerkleRoot(block, validation.TxIds, error);
+  isValid &= BTC::validateWitnessCommitment(block, validation.TxIds, validation.HasWitnessData, error);
   isValid &= validateAuxPow(block, chainParams, error);
-
-  validation.HasWitnessData = hasWitnessData;
+  isValid &= BTC::validateBlockCoinbase(block, error);
+  isValid &= BTC::validateBlockSigOps(block, DOGE::Configuration::MaxBlockSigOps, error);
 
   // Transaction validation
-  isValid &= BTC::validateBlockCoinbase(block, error);
   for (const auto &tx: block.Vtx)
     isValid &= checkTransactionStandalone(tx, chainParams, error);
-  isValid &= BTC::validateBlockSigOps(block, DOGE::Configuration::MaxBlockSigOps, error);
   return isValid;
 }
 

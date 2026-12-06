@@ -100,6 +100,48 @@ private:
   // true = disjoint-key concurrent mutators (CAS claims, atomic counters)
   bool ConcurrentMutators_ = false;
 
+  // The scalar counters of one concurrent mutator. A shared word is a cache line every mutator
+  // takes on every record, and the table pointers above live on it; the owner folds these in
+  // when the wave is over
+  struct alignas(64) CTally {
+    std::atomic<long long> Live{0};
+    std::atomic<long long> Condemned{0};
+    std::atomic<long long> Displaced{0};
+    std::atomic<long long> DupOverwrite{0};
+  };
+  static constexpr size_t TalliesNum = 64;
+  CTally Tallies_[TalliesNum];
+
+  // A thread keeps its tally; atomic all the same, more threads than tallies share them
+  CTally &tally() {
+    static std::atomic<unsigned> next{0};
+    static thread_local unsigned index = next.fetch_add(1, std::memory_order_relaxed) % TalliesNum;
+    return Tallies_[index];
+  }
+
+  template<typename T>
+  void addScalar(T &plain, std::atomic<long long> CTally::*striped, long long delta) {
+    if (!ConcurrentMutators_)
+      plain = static_cast<T>(plain + delta);
+    else
+      (tally().*striped).fetch_add(delta, std::memory_order_relaxed);
+  }
+
+  static void prefetchLine(const void *p) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
+#else
+    __builtin_prefetch(p);
+#endif
+  }
+
+  static void prefetchSlotLines(const SSlot *slot) {
+    const char *p = reinterpret_cast<const char*>(slot);
+    for (size_t offset = 0; offset < sizeof(SSlot); offset += 64)
+      prefetchLine(p + offset);
+    prefetchLine(p + sizeof(SSlot) - 1);
+  }
+
   static SRef refOf(const uint8_t *txid, uint32_t vout) {
     const COutpointHash h = hashOutpoint(txid, vout);
     SRef ref;
@@ -219,10 +261,10 @@ private:
   }
 
   void accountRemoval(uint32_t height) {
-    addCounter(LiveCount_, -1);
+    addScalar(LiveCount_, &CTally::Live, -1);
     addCounter(AliveByHeight_[height], -1);
     if (height < Floor_)
-      addCounter(Condemned_, -1);
+      addScalar(Condemned_, &CTally::Condemned, -1);
   }
 
   // mutator-side search with plain reads. With concurrent mutators a slot
@@ -271,7 +313,11 @@ private:
           continue; // impossible under the owner-quiescence contract; skip
         setTag(b, i, 0);
         writeEnd(s);
-        accountRemoval(height);
+        // Owner-side: the plain counters whatever the mode, maintain() reads them as it goes
+        LiveCount_--;
+        AliveByHeight_[height]--;
+        if (height < Floor_)
+          Condemned_--;
         SweptCount_++;
       }
     }
@@ -351,11 +397,11 @@ public:
         writeEnd(s);
         addCounter(AliveByHeight_[oldHeight], -1);
         if (oldHeight < Floor_)
-          addCounter(Condemned_, -1);
+          addScalar(Condemned_, &CTally::Condemned, -1);
         addCounter(AliveByHeight_[height], 1);
         if (height < Floor_)
-          addCounter(Condemned_, 1);
-        addCounter(DupOverwriteCount_, 1);
+          addScalar(Condemned_, &CTally::Condemned, 1);
+        addScalar(DupOverwriteCount_, &CTally::DupOverwrite, 1);
         return false;
       }
 
@@ -411,7 +457,7 @@ public:
         // the victim payload is stable under the claim; a slot picked as a
         // victim but freed meanwhile falls through as a plain free insert
         accountRemoval(s.Value.Height);
-        addCounter(DisplacedCount_, 1);
+        addScalar(DisplacedCount_, &CTally::Displaced, 1);
       }
       s.Vout = vout;
       memcpy(s.TxId, txid, 32);
@@ -421,12 +467,44 @@ public:
       // never look free to a concurrent mutator scanning for empty slots
       setTag(bucket, slot, ref.Tag);
       writeEnd(s);
-      addCounter(LiveCount_, 1);
+      addScalar(LiveCount_, &CTally::Live, 1);
       addCounter(AliveByHeight_[height], 1);
       if (height < Floor_)
-        addCounter(Condemned_, 1);
+        addScalar(Condemned_, &CTally::Condemned, 1);
       return true;
     }
+  }
+
+  // Hints for an operation on this key a few records later. The misses of a probe come one after
+  // another - the tag words of the two buckets, then the slot they name - in a table far bigger
+  // than the processor's cache. A caller that knows its keys ahead makes them overlap: the tags
+  // first, the slot once the tags are here
+  void prefetchTags(const uint8_t *txid, uint32_t vout) const {
+    const SRef ref = refOf(txid, vout);
+    prefetchLine(&Tags_[bucketOf(ref.H1)]);
+    prefetchLine(&Tags_[bucketOf(ref.H2)]);
+  }
+
+  // insert: the key is new, its slot is the free one insertWith() would take
+  void prefetchSlot(const uint8_t *txid, uint32_t vout, bool insert) const {
+    const SRef ref = refOf(txid, vout);
+    const size_t b1 = bucketOf(ref.H1);
+    const size_t b2 = bucketOf(ref.H2);
+    const uint64_t w1 = Tags_[b1].load(std::memory_order_relaxed);
+    const uint64_t w2 = Tags_[b2].load(std::memory_order_relaxed);
+    if (insert) {
+      const int free1 = freeCount(w1);
+      const int free2 = b2 == b1 ? 0 : freeCount(w2);
+      if (free1 || free2) {
+        const bool first = free1 >= free2;
+        prefetchSlotLines(&slotAt(first ? b1 : b2, static_cast<unsigned>(findFree(first ? w1 : w2))));
+      }
+      return;
+    }
+    if (const uint64_t mask = matchMask(w1, ref.Tag))
+      prefetchSlotLines(&slotAt(b1, ctz64(mask) >> 3));
+    else if (const uint64_t mask2 = matchMask(w2, ref.Tag))
+      prefetchSlotLines(&slotAt(b2, ctz64(mask2) >> 3));
   }
 
   // mutator-side find-and-erase; fn(const ValueT&) is called before removal
@@ -505,7 +583,21 @@ public:
 
   // owner-side, quiescent: toggle the disjoint-key concurrent mutator mode
   // around a wave (see the contract at the top of the file)
-  void setConcurrentMutators(bool on) { ConcurrentMutators_ = on; }
+  void setConcurrentMutators(bool on) {
+    ConcurrentMutators_ = on;
+    if (!on)
+      foldTallies();
+  }
+
+  // owner-side, quiescent: what the mutators of a wave counted goes into the plain counters
+  void foldTallies() {
+    for (CTally &tally: Tallies_) {
+      LiveCount_ = static_cast<size_t>(LiveCount_ + tally.Live.exchange(0, std::memory_order_relaxed));
+      Condemned_ = static_cast<size_t>(Condemned_ + tally.Condemned.exchange(0, std::memory_order_relaxed));
+      DisplacedCount_ += tally.Displaced.exchange(0, std::memory_order_relaxed);
+      DupOverwriteCount_ += tally.DupOverwrite.exchange(0, std::memory_order_relaxed);
+    }
+  }
 
   // advance the floor until the live population fits the limit, then reclaim
   // condemned slots under pressure; sweeping is pure memory bandwidth and
@@ -513,6 +605,8 @@ public:
   // Owner-side: requires no concurrent mutators (reads the counters plainly
   // and moves the floor, which mutators read unsynchronized)
   void maintain() {
+    // A caller that keeps the concurrent mode on between waves is counted too
+    foldTallies();
     while (LiveCount_ - Condemned_ >= Limit_ && Floor_ < AliveByHeight_.size()) {
       Condemned_ += AliveByHeight_[Floor_];
       Floor_++;

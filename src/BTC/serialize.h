@@ -256,24 +256,16 @@ template<typename T> struct Io<xvector<T>> {
   template<typename... Ctx>
   static inline size_t getSerializedSize(const xvector<T> &data, Ctx... ctx) {
     size_t size = getSerializedVarSizeSize(data.size());
-    for (const auto &v: data) {
-      if constexpr (requires { Io<T>::getSerializedSize(v, ctx...); })
-        size += Io<T>::getSerializedSize(v, ctx...);
-      else
-        size += Io<T>::getSerializedSize(v);
-    }
+    for (const auto &v: data)
+      size += Io<T>::getSerializedSize(v, ctx...);
     return size;
   }
 
   template<typename... Ctx>
   static inline void serialize(xmstream &dst, const xvector<T> &data, Ctx... ctx) {
     serializeVarSize(dst, data.size());
-    for (const auto &v: data) {
-      if constexpr (requires { Io<T>::serialize(dst, v, ctx...); })
-        Io<T>::serialize(dst, v, ctx...);
-      else
-        Io<T>::serialize(dst, v);
-    }
+    for (const auto &v: data)
+      Io<T>::serialize(dst, v, ctx...);
   }
 };
 

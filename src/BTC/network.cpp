@@ -135,7 +135,7 @@ Peer::~Peer()
 
   blockDownloading.fetch_sub(sub);
   if (downloadActive)
-    ParentNode->setBulkFeed(false);
+    ParentNode->setMode(EBlockPipelineMode::Live);
   if (!hashes.empty())
     ParentNode->Sync(hashes);
 
@@ -153,7 +153,7 @@ void Peer::start()
 void Peer::sendMessage(MessageTy type, void *data, size_t size)
 {
   aioBtcSend(Socket, messageName(type), data, size, afNone, 0, nullptr, nullptr);
-  // The pipeline relay callback sends from the serial thread, whose default id aliases worker0's slot
+  // The pipeline relay callback sends from the connect thread, whose default id aliases worker0's slot
   unsigned numberOfMessages = static_cast<unsigned>(MessageTy::last);
   unsigned commandId = static_cast<unsigned>(type);
   SentCommands_[GetWorkerThreadId()*numberOfMessages + commandId].fetch_add(1, std::memory_order_relaxed);
@@ -660,10 +660,10 @@ void Peer::onBlockData(void *data, size_t size, size_t memorySize, std::chrono::
     }
   }
 
-  // All scheduled handlers enter bulk mode before dropping their in-flight count. Therefore the
-  // handler that observes zero below is also the last one that can precede the final bulk=false.
+  // All scheduled handlers enter the sync mode before dropping their in-flight count. Therefore the
+  // handler that observes zero below is also the last one that can precede the final switch to live.
   if (scheduledBlock)
-    ParentNode->setBulkFeed(true);
+    ParentNode->setMode(EBlockPipelineMode::Sync);
   bool downloadFinished = (blockDownloading.fetch_sub(sub) - sub) == 0;
   if (downloadFinished && scheduledBlock) {
     // No concurrency here
@@ -783,7 +783,7 @@ void Peer::downloadBlocks(std::vector<BC::Proto::BlockHashTy> &hashes)
 void Peer::cancelDownloadBlocks()
 {
   blockDownloading = 0;
-  ParentNode->setBulkFeed(false);
+  ParentNode->setMode(EBlockPipelineMode::Live);
 }
 
 void Peer::ping()
@@ -990,10 +990,10 @@ void Node::OnGetAddr(Peer *peer)
 
 void Node::Start()
 {
-  // The verdict on a block is asynchronous now: relay happens when the serial stage connects it,
+  // The verdict on a block is asynchronous now: relay happens when the pipeline connects it,
   // not when the peer thread hands it over. Blocks of a catch-up download are not relayed - they
   // never carry the flag
-  Pipeline_->setCallback([this](const std::vector<BC::Common::BlockIndex*> &connected) {
+  Pipeline_->setRelayCallback([this](const std::vector<BC::Common::BlockIndex*> &connected) {
     enumeratePeers([&connected](Peer *peer) {
       for (const auto index: connected)
         peer->inv({index->Header.GetHash()});
@@ -1185,7 +1185,7 @@ void Node::Sync(Peer *currentPeer, const xvector<BC::Proto::CBlockHeaderNet> &he
         return;
       }
 
-      index = addHeader(*BlockIndex_, *ChainParams_, headers[i].Header, /*workChecked=*/true);
+      index = addHeader(*BlockIndex_, *ChainParams_, *Pipeline_, headers[i].Header, /*workChecked=*/true);
       indexes[i] = index;
     }
 
@@ -1237,7 +1237,7 @@ void Node::Sync(Peer *peer,
                 bool scheduledBlock,
                 bool downloadFinished)
 {
-  // Network workers deserialize before publication. Scheduled downloads build bulk segments;
+  // Network workers deserialize before publication. Scheduled downloads build sync mode segments;
   // live relay remains an immediate one-block segment.
   BC::Common::BlockIndex *attached = nullptr;
   size_t unpackedSize = 0;
@@ -1248,7 +1248,7 @@ void Node::Sync(Peer *peer,
     intrusive_ptr<BC::Common::CIndexCacheObject> object(
       new BC::Common::CIndexCacheObject(&Storage_->cache(), data, size, memorySize,
                                        block, unpackedSize, !scheduledBlock));
-    result = addBlock(*BlockIndex_, *ChainParams_, object,
+    result = addBlock(*BlockIndex_, *ChainParams_, *Pipeline_, object,
                       std::numeric_limits<uint32_t>::max(),
                       std::numeric_limits<uint32_t>::max(), &attached);
   } else {
@@ -1256,7 +1256,7 @@ void Node::Sync(Peer *peer,
     operator delete(data);
   }
   if (scheduledBlock && downloadFinished)
-    Pipeline_->setBulkFeed(false);
+    Pipeline_->setMode(EBlockPipelineMode::Live);
 
   if (result == EBlockDataResult::Invalid) {
     // The header unserialized in onBlockData, the body did not: nothing of the block survived,

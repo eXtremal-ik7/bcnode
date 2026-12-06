@@ -84,19 +84,6 @@ struct CNetworkAddress {
   }
 };
 
-  // struct CTxInInfoLink {};
-
-  // struct CTxValidationData {
-  //   xvector<CTxInInfoLink> TxIns;
-  //   xvector<bool> ScriptSigValid;
-  // };
-
-  // struct ValidationData {
-  //   uint64_t HasWitness : 1;
-  //   uint64_t TxAmoutValidated : 1;
-  //   xvector<CTxValidationData> TxData;
-  // };
-
 #pragma pack(push, 1)
   struct CBlockHeader {
     int32_t Version;
@@ -457,16 +444,6 @@ struct CNetworkAddress {
     size_t ArenaSize_ = 0;
   };
 
-  struct CTxInValidationData {
-    bool ScriptSigKnownValid;
-  };
-
-  struct CTxValidationData {
-    xvector<CTxInValidationData> ScriptSigKnownValid;
-
-    size_t memorySize() const { return ScriptSigKnownValid.memoryBytes(); }
-  };
-
   // Memory only, never serialized: per-block precomputed context. Every path
   // that reaches a database connect/disconnect runs validationDataInitialize
   // first, so consumers assert on it instead of recomputing
@@ -503,7 +480,6 @@ struct CNetworkAddress {
     // its block and never touches the utxo db or cache
     xvector<uint32_t> InputLocalTx;
     xvector<uint64_t> OutputSpentLocally;
-    xvector<CTxValidationData> TxData;
     // Outputs parsed once, off the connect thread: serialized CUnspentOutputInfo of every output
     // in walk order, empty record for an OP_RETURN one. Databases copy these bytes
     xvector<uint8_t> OutputData;
@@ -532,12 +508,9 @@ struct CNetworkAddress {
     // Built after the block is already in the block cache and outweighs it: the cache limit
     // means nothing unless this is charged to it too
     size_t memorySize() const {
-      size_t size = TxIds.memoryBytes() + TxLayout.memoryBytes() + InputLocalTx.memoryBytes() + OutputSpentLocally.memoryBytes() +
-                    TxData.memoryBytes() + OutputData.memoryBytes() + OutputDataOffset.memoryBytes() +
-                    OutputSpentInBatch.memoryBytes() + InputSpendsInBatch.memoryBytes();
-      for (const CTxValidationData &tx: TxData)
-        size += tx.memorySize();
-      return size;
+      return TxIds.memoryBytes() + TxLayout.memoryBytes() + InputLocalTx.memoryBytes() + OutputSpentLocally.memoryBytes() +
+             OutputData.memoryBytes() + OutputDataOffset.memoryBytes() +
+             OutputSpentInBatch.memoryBytes() + InputSpendsInBatch.memoryBytes();
     }
 
     // Parsed output record; size 0 means the output is not a utxo (OP_RETURN)
@@ -761,12 +734,9 @@ static inline void fillChainContext(const BlockIndexTy &index,
 }
 
 
-// Where each transaction lies inside the serialized block: the header size and the transaction
-// count give the offset of the first one, every next offset is the previous plus that
-// transaction's size. Exact because unserializeVarSize rejects non minimal encodings, so no
-// stored block can be non canonical; txLayoutMatchesStored checks the sum against the stored size.
-// Bitcoin's block layout, so it stays here - a coin that lays its block out differently fills
-// the spans its own way
+// Collect offset and size of every transaction inside the serialized block
+// Exact: the decoder rejects non-minimal VarInts, so a stored block is always canonical
+// TODO: remove the duplicated work when syncing blocks
 template<typename CBlockTy, typename VectorTy>
 static inline void fillTxLayout(const CBlockTy &block, VectorTy &out)
 {

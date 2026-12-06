@@ -445,7 +445,7 @@ bool Script::addressFromString(const std::string &hrAddress,
   return false;
 }
 
-void Script::parseTransactionOutput(const BC::Proto::CTxOut &out, xmstream &unspentOutputInfo)
+uint8_t Script::parseTransactionOutput(const BC::Proto::CTxOut &out, xmstream &unspentOutputInfo)
 {
   const uint8_t *script = out.PkScript.data();
   const size_t size = out.PkScript.size();
@@ -459,10 +459,11 @@ void Script::parseTransactionOutput(const BC::Proto::CTxOut &out, xmstream &unsp
   // different bytes in different runs
   memset(static_cast<void*>(info), 0, sizeof(CUnspentOutputInfo));
   info->Value = out.Value;
-  info->Type = classify(script, size);
+  const uint8_t type = classify(script, size);
+  info->Type = type;
 
   // Writing past the union moves the buffer: info is not touched after
-  switch (info->Type) {
+  switch (type) {
     case CUnspentOutputInfo::EPubKeyCompressed :
       memcpy(info->PubKeyCompressed, script + 1, 33);
       break;
@@ -499,6 +500,7 @@ void Script::parseTransactionOutput(const BC::Proto::CTxOut &out, xmstream &unsp
   // Custom data shorter than the union it replaces still leaves a whole record
   if (unspentOutputInfo.offsetOf() < base + sizeof(CUnspentOutputInfo))
     unspentOutputInfo.seekSet(base + sizeof(CUnspentOutputInfo));
+  return type;
 }
 
 }

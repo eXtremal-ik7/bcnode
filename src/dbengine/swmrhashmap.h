@@ -324,6 +324,21 @@ public:
     }
   }
 
+  // quiescent scan of the slots [begin, end) only, so that a frozen map can be walked by
+  // several threads at once
+  template<typename F>
+  void forEachCurrentRange(size_t begin, size_t end, F &&fn) const {
+    const STable *t = Table_.load(std::memory_order_relaxed);
+    const uint32_t gen = Gen_.load(std::memory_order_relaxed);
+    end = std::min(end, t->Capacity);
+    for (size_t i = begin; i < end; i++) {
+      const SSlot &s = t->Slots[i];
+      if (s.Gen.load(std::memory_order_relaxed) != gen)
+        continue;
+      fn(static_cast<const CKey&>(s.Key), s.Ref.load(std::memory_order_relaxed));
+    }
+  }
+
   // reader side: the same walk while the mutator runs. The acquire on the
   // generation pairs with the publication release (the find() argument, per
   // slot); the generation itself can't move under the caller, reset() is its
@@ -360,7 +375,7 @@ public:
 
   // Several mutators with disjoint key sets between two quiescent points: the
   // claim is arbitrated by a CAS and Used_ becomes an atomic counter. Nothing
-  // turns it on today (the window is mutated by the serial thread alone), and
+  // turns it on today (the window is mutated by the connect thread alone), and
   // the two locked instructions per insert are what it costs to leave on
   void setConcurrentMutators(bool on) { ConcurrentMutators_ = on; }
 
