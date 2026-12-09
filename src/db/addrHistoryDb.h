@@ -34,6 +34,7 @@ public:
   bool queryAddrHistory(const BC::Script::CAddress &address, size_t from, size_t count, CQueryAddrHistory &result) final;
 
   uint32_t version() final { return 1; }
+  bool needsAddrTouches() const final { return true; }
   bool initializeImpl(config4cpp::Configuration *cfg);
 
   void connect(CBlockBatch batch,
@@ -48,30 +49,39 @@ public:
                   BlockDatabase &blockDb) final;
 
 private:
+  // The elements of one block, one per address touch; the sink is the live era or a segment
+  // layer under construction
+  template<dbengine::KvArraySink<BC::Script::CAddress, CAddrHistoryItem> CSink> void walkBlock(const CBlockRef &ref, CSink &sink);
+  // The layer of a batch, built by a wave; the database is not touched
+  std::unique_ptr<dbengine::CKvSegmentLayers<BC::Script::CAddress>> buildSegmentLayer(CBlockBatch batch, CParallelRunner &runner);
+
   struct CTouch {
     uint32_t KeyId;
     CAddrHistoryItem Item;
   };
 
-  // Net balance delta of one transaction per affected address
-  struct CTxTouch {
-    uint32_t KeyId;
-    BC::Proto::BalanceType Delta;
+  // The live era takes the tail of an address whole, so the elements of a connect are collected
+  // first: addresses interned into numbers, one hash lookup per element
+  struct CLiveSink {
+    AddrHistoryDb &Db;
+    void append(const BC::Script::CAddress &address, const CAddrHistoryItem &item) {
+      auto [it, inserted] = Db.KeyIds_.try_emplace(address, static_cast<uint32_t>(Db.KeyById_.size()));
+      if (inserted) {
+        Db.KeyById_.push_back(address);
+        Db.Counts_.push_back(0);
+      }
+      Db.Counts_[it->second]++;
+      Db.Touches_.push_back(CTouch{it->second, item});
+    }
   };
 
   // The scratch of one connect, kept between calls: the database is mutated by
-  // one thread, so clearing beats rebuilding - the capacity and the pages of
-  // the previous batch stay, and a batch of a segment is millions of touches
+  // one thread, so clearing beats rebuilding
   ankerl::unordered_dense::map<BC::Script::CAddress, uint32_t> KeyIds_;
   std::vector<BC::Script::CAddress> KeyById_;
   std::vector<uint32_t> Counts_;
   std::vector<CTouch> Touches_;
-  std::vector<uint64_t> TouchEpoch_;  // per id: serial of the tx that touched it last
-  std::vector<uint32_t> TxSlot_;      // per id: the touch's slot within that tx
-  std::vector<CTxTouch> TxTouches_;   // current tx, insertion order
   std::vector<CTailWriter> Cursors_;
-  // Never restarts: an epoch of a fresh id is zero, so any live serial differs
-  uint64_t TxSerial_ = 0;
 };
 
 }

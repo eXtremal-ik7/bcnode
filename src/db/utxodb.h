@@ -72,10 +72,61 @@ struct CUtxoValueCodec {
   static bool unpack(const void *data, size_t size, xvector<uint8_t> &out);
 };
 
-// The utxo writes of one prepared segment, built by its preparation: the outputs that outlive the
-// segment and the spends of older coins, one layer per shard
-struct CUtxoSegmentLayer {
-  std::unique_ptr<dbengine::CKvSegmentLayers<CUnspentOutputKey>> Layers;
+// What a segment changes in the utxo database: the coins it spends as erases, the outputs that
+// outlive it as puts with the value the database stores. By shard - a range of keys, see
+// UTXODb::segmentChangesShard - and in chain order inside a shard
+struct CUtxoSegmentRecords {
+  struct CRecord {
+    CUnspentOutputKey Key;
+    // Of its record in the layer: a tombstone for an erase
+    uint32_t Flags;
+    // Of a put: the stored value in the data of the shard, the output info and then the coin word
+    uint32_t RecordOffset;
+    uint32_t RecordSize;
+  };
+
+  struct CShard {
+    std::vector<CRecord> Records;
+    xmstream Data;
+
+    void clear() {
+      Records.clear();
+      Data.reset();
+    }
+
+    void erase(const BC::Proto::TxHashTy &txid, uint32_t index) {
+      Records.push_back(CRecord{{txid, index}, dbengine::CGenRecord::TombstoneFlag, 0, 0});
+    }
+
+    // An output that is no coin leaves no change. mayRepeat: the key may hold a live coin already
+    // (a coinbase below BIP34 that repeats an earlier one)
+    void put(const BC::Proto::TxHashTy &txid, const BC::Proto::CTransaction &tx, uint32_t index, uint32_t meta, bool mayRepeat) {
+      const size_t offset = Data.offsetOf();
+      if (!BC::Script::appendOutputData(tx, index, Data))
+        return;
+      Data.write(&meta, sizeof(meta));
+      Records.push_back(CRecord{{txid, index},
+                              mayRepeat ? dbengine::CGenRecord::MayExistBelowFlag : 0,
+                              static_cast<uint32_t>(offset),
+                              static_cast<uint32_t>(Data.offsetOf() - offset)});
+    }
+
+    // The records in chain order through the verbs of a writer: the live era or a segment builder
+    template<dbengine::KvSink<CUnspentOutputKey> CWriter>
+    void writeTo(CWriter &writer) const {
+      const uint8_t *data = Data.data<uint8_t>();
+      for (const CRecord &record: Records) {
+        if (record.Flags & dbengine::CGenRecord::TombstoneFlag)
+          writer.erase(record.Key);
+        else if (record.Flags & dbengine::CGenRecord::MayExistBelowFlag)
+          writer.putRestore(record.Key, data + record.RecordOffset, record.RecordSize);
+        else
+          writer.putNew(record.Key, data + record.RecordOffset, record.RecordSize);
+      }
+    }
+  };
+
+  std::vector<CShard> Shards;
 };
 
 class UTXODb : public CChainDb<dbengine::CKvBase<CUnspentOutputKey, CUtxoValueCodec>> {
@@ -83,23 +134,11 @@ public:
   UTXODb() : CChainDb<dbengine::CKvBase<CUnspentOutputKey, CUtxoValueCodec>>("utxo") {}
   virtual ~UTXODb() {}
   void *interface(int) final { return nullptr; }
-  // Seqlock cache probe, then shard logs and RocksDB. Concurrent loaders
-  // running ahead of connect pass cacheOnly: the miss (usually an output of
-  // a still-unconnected block) is legal and resolved by the serial
-  // contextual pass; a full search from workers measured 2-3% of reindex
-  // wall in negative RocksDB gets. Cache disabled: falls back to the db.
-  // meta receives the coin word
+  // Seqlock cache probe, then shard logs and RocksDB. cacheOnly stops at the cache: the mempool
+  // asks so whether a transaction is in the chain already, a miss costs it no read. Cache
+  // disabled: falls back to the db. meta receives the coin word
   bool query(const BC::Proto::BlockHashTy &txid, unsigned txoutIdx, xvector<uint8_t> &result, uint32_t &meta, bool cacheOnly = false) const;
   bool cacheEnabled() const { return Cache_.enabled(); }
-  // Hints ahead of a query(): the cache's tag words of the outpoint, then its slot (CSwmrCache)
-  void prefetchTags(const uint8_t *txid, unsigned txoutIdx) const {
-    if (Cache_.enabled())
-      Cache_.prefetchTags(txid, txoutIdx);
-  }
-  void prefetchSlot(const uint8_t *txid, unsigned txoutIdx) const {
-    if (Cache_.enabled())
-      Cache_.prefetchSlot(txid, txoutIdx, false);
-  }
 
   // Cache dump location and the block index resolving the stamp height;
   // must be called before initialize()
@@ -117,25 +156,17 @@ public:
                BlockInMemoryIndex &blockIndex,
                BlockDatabase &blockDb) final;
 
-  // A segment's layer, built by its preparation as sorted layers, one per shard (see
-  // segmentShardsNum): what connect() would have written for the same batch. A record is the
-  // output info followed by its meta, segmentRecord() writes it
-  std::shared_ptr<CUtxoSegmentLayer> newSortedSegmentLayer() const {
-    auto layer = std::make_shared<CUtxoSegmentLayer>();
-    layer->Layers.reset(new dbengine::CKvSegmentLayers<CUnspentOutputKey>(segmentShardsNum(), segmentShardByPrefix()));
-    return layer;
-  }
-  size_t segmentShardsNum() const { return this->engineShardsNum(); }
-  bool segmentShardByPrefix() const { return this->engineShardByPrefix(); }
-  static size_t segmentRecordSize(size_t infoSize) { return infoSize + sizeof(uint32_t); }
-  static void segmentRecord(void *dst, const void *info, size_t infoSize, uint32_t meta) {
-    memcpy(dst, info, infoSize);
-    memcpy(static_cast<uint8_t*>(dst) + infoSize, &meta, sizeof(meta));
+  // The shard of a txid among the shards of a segment's records: a range of the stored key's prefix
+  static size_t segmentChangesShard(const BC::Proto::TxHashTy &txid, size_t shardsNum) {
+    uint64_t prefix;
+    memcpy(&prefix, txid.begin(), sizeof(prefix));
+    return dbengine::fastrange(xhtobe(prefix), shardsNum);
   }
 
-  // connect() of a batch whose layer is built already: the cache follows the layer, the layer
-  // enters the revision whole
-  void connectSegmentLayer(CBlockBatch batch, CUtxoSegmentLayer &layer, CParallelRunner &runner);
+  // connect() of a segment from the records its linking left. Those of several blocks become a
+  // sorted layer per shard that enters the revision whole, and the cache follows the layer; those
+  // of a single block go to the live era
+  void connectSegment(CBlockBatch batch, const CUtxoSegmentRecords &records, CParallelRunner &runner);
 
   void disconnect(const BC::Common::BlockIndex *index,
                   const BC::Proto::CBlock &block,
@@ -175,11 +206,9 @@ private:
   }
 
   uint32_t version() final { return 1; }
-  // Shards are ranges of the txid, the way the preparation lays a segment out, and each one has a
-  // flusher of its own: the plain fold is per shard and shares nothing
+  // Shards are ranges of the txid, the way the preparation lays a segment out
   void engineOptions(dbengine::CKvEngine<CUnspentOutputKey>::CConfig &cfg) final {
     cfg.ShardByPrefix = true;
-    cfg.FlushPerShard = true;
   }
   bool initializeImpl(config4cpp::Configuration *cfg) override;
 
@@ -201,6 +230,14 @@ private:
     });
   }
 
+  // The same from a value as the database stores it: the output info and then the coin word
+  void cacheAddValue(const CUnspentOutputKey &key, const void *value, size_t size) {
+    const size_t infoSize = size - sizeof(uint32_t);
+    uint32_t meta;
+    memcpy(&meta, static_cast<const uint8_t*>(value) + infoSize, sizeof(meta));
+    cacheAdd(key, value, infoSize, meta);
+  }
+
   void cacheRemove(const CUnspentOutputKey &key) {
     if (Cache_.enabled())
       Cache_.spend(key.Tx.begin(), key.Index, [](const CUtxoCacheValue&) {});
@@ -208,6 +245,7 @@ private:
 
 private:
   dbengine::CSwmrCache<CUtxoCacheValue> Cache_;
+  dbengine::CKvSegmentBlobWrites<CUnspentOutputKey> SegmentWrites_;
   // One writer, the thread connecting and disconnecting blocks
   std::atomic<uint64_t> ChangeSeq_{0};
   std::filesystem::path CacheDir_;

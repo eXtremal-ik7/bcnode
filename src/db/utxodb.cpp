@@ -57,7 +57,7 @@ bool UTXODb::query(const BC::Proto::BlockHashTy &txid, unsigned txoutIdx, xvecto
         }))
       return true;
     if (cacheOnly)
-      return false; // the miss is resolved by the serial contextual pass
+      return false;
   }
 
   CUnspentOutputKey key;
@@ -73,11 +73,7 @@ bool UTXODb::query(const BC::Proto::BlockHashTy &txid, unsigned txoutIdx, xvecto
 
 bool UTXODb::initializeImpl(config4cpp::Configuration *cfg)
 {
-  // A prepared segment's layer is a flush of its own, hundreds of thousands of records: a file
-  // beats the memtable there, a live block's few records stay in it
-  DirectSstMinRecords_ = static_cast<size_t>(cfg->lookupInt("utxo", "directSstMinRecords", 65536));
-
-  int cacheSizeMb = cfg->lookupInt("utxo", "cacheSizeMb", 0);
+  int cacheSizeMb = cfg->lookupInt("utxo", "cacheSizeMb", 1024);
   if (cacheSizeMb <= 0)
     return true;
 
@@ -147,9 +143,7 @@ void UTXODb::warmupFromDb()
       CUnspentOutputKey key;
       memcpy(key.Tx.begin(), keySlice.data(), sizeof(BC::Proto::TxHashTy));
       memcpy(&key.Index, keySlice.data() + sizeof(BC::Proto::TxHashTy), sizeof(uint32_t));
-      uint32_t meta;
-      memcpy(&meta, value.data() + value.size() - sizeof(uint32_t), sizeof(uint32_t));
-      cacheAdd(key, value.data(), value.size() - sizeof(uint32_t), meta);
+      cacheAddValue(key, value.data(), value.size());
       scanned++;
 
       // the floor eviction keeps the newest entries as the scan streams by
@@ -197,8 +191,8 @@ void UTXODb::saveCache()
   }
 }
 
-// The connect walk. Honours the run pair marks: an output spent inside the
-// run is invisible outside it, so neither the log nor the cache ever sees it
+// The connect walk, block by block: the genesis and stored blocks replayed at startup, which no
+// linking has seen. A segment of the pipeline comes as its changes instead (connectSegment)
 void UTXODb::connect(CBlockBatch batch, BlockInMemoryIndex&, BlockDatabase&)
 {
   const uint64_t seq = beginChange(batch.size());
@@ -213,23 +207,16 @@ void UTXODb::connect(CBlockBatch batch, BlockInMemoryIndex&, BlockDatabase&)
       Cache_.maintain();
 
     CUnspentOutputKey key;
-    // An output spent by a later tx of the same block (and that input itself)
-    // is skipped entirely: the pair is invisible outside its block, so neither
-    // the log nor the cache ever sees it. A pair spanning two blocks of one run
-    // is skipped the same way - the run connects as one operation, and the
-    // disconnect that splits it puts the output back
-    size_t outOrdinal = 0;
-    size_t inOrdinal = 0;
+    xmstream record;
+    // An output spent by a later transaction of the same block is written and erased like any
+    // other: the walk knows nothing of pairs
     for (size_t i = 0; i < block.Vtx.size(); i++) {
       const auto &tx = block.Vtx[i];
       const bool isCoinbase = i == 0;
 
       // txin in coinbase can't spent anything
       if (!isCoinbase) {
-        for (size_t j = 0; j < tx.TxIn.size(); j++, inOrdinal++) {
-          if (validationData.InputLocalTx[inOrdinal] != BC::Proto::CBlockValidationData::NoLocalTx ||
-              validationData.inputSpendsInBatch(inOrdinal))
-            continue;
+        for (size_t j = 0; j < tx.TxIn.size(); j++) {
           const auto &txIn = tx.TxIn[j];
           key.Tx = txIn.PreviousOutputHash;
           key.Index = txIn.PreviousOutputIndex;
@@ -244,12 +231,11 @@ void UTXODb::connect(CBlockBatch batch, BlockInMemoryIndex&, BlockDatabase&)
       // as a live coin nobody can spend
       const bool mayRepeat = isCoinbase && (validationData.CoinbaseRepeat || validationData.CoinbaseMayRepeat);
       key.Tx = validationData.TxIds[i];
-      for (size_t j = 0; j < tx.TxOut.size(); j++, outOrdinal++) {
-        if (validationData.outputSpentLocally(outOrdinal) || validationData.outputSpentInBatch(outOrdinal))
-          continue;
-        size_t infoSize;
-        const void *info = validationData.outputData(outOrdinal, infoSize);
-        if (infoSize) {
+      for (size_t j = 0; j < tx.TxOut.size(); j++) {
+        record.reset();
+        if (BC::Script::appendOutputData(tx, j, record)) {
+          const void *info = record.data();
+          const size_t infoSize = record.offsetOf();
           key.Index = static_cast<uint32_t>(j);
           const uint32_t meta = utxoMeta(height, utxoCreationFlags(tx, i, j));
           if (mayRepeat)
@@ -260,8 +246,6 @@ void UTXODb::connect(CBlockBatch batch, BlockInMemoryIndex&, BlockDatabase&)
         }
       }
     }
-    assert(inOrdinal == validationData.InputLocalTx.size());
-    assert((outOrdinal + 63) / 64 == validationData.OutputSpentLocally.size());
   }
   commit(writer, batch.back().Index->Header.GetHash(), seq);
 }
@@ -269,18 +253,45 @@ void UTXODb::connect(CBlockBatch batch, BlockInMemoryIndex&, BlockDatabase&)
 // How many records ahead of a cache update its tag words are asked for; the slot at half of it
 static constexpr size_t CacheAhead = 16;
 
-void UTXODb::connectSegmentLayer(CBlockBatch batch, CUtxoSegmentLayer &layer, CParallelRunner &runner)
+void UTXODb::connectSegment(CBlockBatch batch, const CUtxoSegmentRecords &records, CParallelRunner &runner)
 {
+  const auto stamp = batch.back().Index->Header.GetHash();
+
+  // A block connected on its own goes to the live era: a layer per block would be a flush per block
+  if (!segmentBatch(batch)) {
+    const uint64_t seq = beginChange(batch.size());
+    dbengine::CKvWriter<CUnspentOutputKey> writer = liveWriter();
+    if (Cache_.enabled())
+      Cache_.maintain();
+    for (const CUtxoSegmentRecords::CShard &shard: records.Shards) {
+      shard.writeTo(writer);
+      const uint8_t *data = shard.Data.data<uint8_t>();
+      for (const CUtxoSegmentRecords::CRecord &record: shard.Records) {
+        if (record.Flags & dbengine::CGenRecord::TombstoneFlag)
+          cacheRemove(record.Key);
+        else
+          cacheAddValue(record.Key, data + record.RecordOffset, record.RecordSize);
+      }
+    }
+    commit(writer, stamp, seq);
+    return;
+  }
+
+  auto layers = SegmentWrites_.build(runner, records.Shards.size(), engineShardsNum(), engineShardByPrefix(),
+                                     [&records](size_t shardIdx) { return records.Shards[shardIdx].Records.size(); },
+                                     [&records](size_t shardIdx, auto &sink) { records.Shards[shardIdx].writeTo(sink); });
+
+  // The cache follows the layers, then they enter the revision
   const uint64_t seq = beginChange(batch.size());
   if (Cache_.enabled()) {
-    // The layer holds a key once, so the pool may write the cache with disjoint keys. The floor
+    // A layer holds a key once, so the pool may write the cache with disjoint keys. The floor
     // moves only around the wave: the table keeps a quarter of its limit in slack, and a segment
     // adds far less
     Cache_.maintain();
     Cache_.ensureHeightCapacity(batch.back().Index->Height);
     Cache_.setConcurrentMutators(true);
-    for (size_t i = 0; i < layer.Layers->shardsNum(); i++) {
-      const dbengine::CLayer<CUnspentOutputKey> *shard = layer.Layers->layer(i);
+    for (size_t i = 0; i < layers->shardsNum(); i++) {
+      const dbengine::CLayer<CUnspentOutputKey> *shard = layers->layer(i);
       runner.run(shard->slotsCount(), [this, shard](size_t begin, size_t end) {
         // A record is two or three memory misses in the cache; asked for ahead, they overlap
         shard->forEachSealedAhead(begin, end, CacheAhead, [this](const CUnspentOutputKey &key, const dbengine::CGenRecord &rec, bool halfway) {
@@ -289,28 +300,23 @@ void UTXODb::connectSegmentLayer(CBlockBatch batch, CUtxoSegmentLayer &layer, CP
           else
             Cache_.prefetchSlot(key.Tx.begin(), key.Index, !rec.tombstone());
         }, [this](const CUnspentOutputKey &key, const dbengine::CGenRecord &rec) {
-          if (rec.tombstone()) {
+          if (rec.tombstone())
             cacheRemove(key);
-            return;
-          }
-          const size_t size = rec.size() - sizeof(uint32_t);
-          uint32_t meta;
-          memcpy(&meta, static_cast<const uint8_t*>(rec.payload()) + size, sizeof(meta));
-          cacheAdd(key, rec.payload(), size, meta);
+          else
+            cacheAddValue(key, rec.payload(), rec.size());
         });
       }, true);
     }
     Cache_.setConcurrentMutators(false);
     Cache_.maintain();
   }
-  commitSegment(*layer.Layers, batch.back().Index->Header.GetHash(), seq);
+  commitSegment(*layers, stamp, seq);
 }
 
-// The disconnect walk. It does not honour the run pair marks: a same-block
-// pair was never connected, so neither side is undone, but a run pair is where
-// the hiding ends - the input puts the output back although the connect never
-// took it away, and the marks are dropped right after, so from here both
-// blocks are plain
+// The disconnect walk. An input that spent an output of this very block puts nothing back: the
+// coin word of what it spent carries this block's height, and that output goes with the block.
+// A pair across two blocks of one segment never got into its layer, but there the input puts the
+// output back although the connect never took it away: the block that created it may stay
 void UTXODb::disconnect(const BC::Common::BlockIndex *index,
                             const BC::Proto::CBlock &block,
                             const BC::Proto::CBlockLinkedOutputs &linkedOutputs,
@@ -322,13 +328,12 @@ void UTXODb::disconnect(const BC::Common::BlockIndex *index,
   dbengine::CKvWriter<CUnspentOutputKey> writer = liveWriter();
   assert(validationData.TxIds.size() == block.Vtx.size());
   assert(linkedOutputs.Tx.size() == block.Vtx.size());
-  assert(linkedOutputs.Meta.size() == validationData.InputLocalTx.size());
 
   if (Cache_.enabled())
     Cache_.maintain();
 
   CUnspentOutputKey key;
-  size_t outOrdinal = 0;
+  xmstream record;
   size_t inOrdinal = 0;
   for (size_t i = 0; i < block.Vtx.size(); i++) {
     const auto &tx = block.Vtx[i];
@@ -339,7 +344,7 @@ void UTXODb::disconnect(const BC::Common::BlockIndex *index,
       assert(linkedTx.TxIn.size() == tx.TxIn.size());
 
       for (size_t j = 0; j < tx.TxIn.size(); j++, inOrdinal++) {
-        if (validationData.InputLocalTx[inOrdinal] != BC::Proto::CBlockValidationData::NoLocalTx)
+        if (utxoMetaHeight(linkedOutputs.Meta[inOrdinal]) == index->Height)
           continue;
         const auto &txIn = tx.TxIn[j];
         const auto &linkedTxin = linkedTx.TxIn[j];
@@ -358,20 +363,16 @@ void UTXODb::disconnect(const BC::Common::BlockIndex *index,
     }
 
     key.Tx = validationData.TxIds[i];
-    for (size_t j = 0; j < tx.TxOut.size(); j++, outOrdinal++) {
-      if (validationData.outputSpentLocally(outOrdinal))
-        continue;
-      size_t infoSize;
-      validationData.outputData(outOrdinal, infoSize);
-      if (infoSize) {
+    for (size_t j = 0; j < tx.TxOut.size(); j++) {
+      record.reset();
+      if (BC::Script::appendOutputData(tx, j, record)) {
         key.Index = static_cast<uint32_t>(j);
         writer.erase(key);
         cacheRemove(key);
       }
     }
   }
-  assert(inOrdinal == validationData.InputLocalTx.size());
-  assert((outOrdinal + 63) / 64 == validationData.OutputSpentLocally.size());
+  assert(inOrdinal == linkedOutputs.Meta.size());
   commit(writer, index->Header.HashPrevBlock, seq);
 }
 

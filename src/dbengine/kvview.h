@@ -253,6 +253,15 @@ private:
   bool Committed_ = false;
 };
 
+// What the walk of a key-value database writes to: the writer of the live era or the sink of a
+// segment build
+template<typename T, typename CKey>
+concept KvSink = requires(T &sink, const CKey &key, const void *data, size_t size) {
+  sink.putNew(key, data, size);
+  sink.putRestore(key, data, size);
+  sink.erase(key);
+};
+
 // The writes of one prepared segment, built off the mutator thread into fresh layers, one per
 // shard. Nobody reads them until commitSegment() puts them into a revision whole, frozen: the
 // segment is one unit, there are no generations to tear off. Dropped uncommitted, they just die
@@ -310,9 +319,6 @@ public:
 
     // Shards by the key's big-endian head instead of its hash (kvShardOf)
     bool ShardByPrefix = false;
-    // A flusher thread per shard; the family's writeLayers must then be safe to run for
-    // different shards at once
-    bool FlushPerShard = false;
     // A shard goes to the disk once it owes this many frozen layers, all of them as one batch:
     // what one layer puts and a later one erases never reaches the disk, and the shard gets one
     // file where it got one per layer. The price is those layers kept in memory
@@ -341,6 +347,7 @@ public:
     for (size_t i = 0; i < MaxShards; i++) {
       DurableThrough_[i].store(0, std::memory_order_relaxed);
       Unflushed_[i].store(0, std::memory_order_relaxed);
+      UnflushedBytes_[i].store(0, std::memory_order_relaxed);
       ActiveEra_[i] = nullptr;
       Disk_[i].reset(nullptr);
     }
@@ -361,12 +368,9 @@ public:
     }
     Current_.reset(view);
 
-    if (cfg.FlushPerShard && ShardsNum_ > 1) {
-      for (size_t i = 0; i < ShardsNum_; i++)
-        FlushThreads_.emplace_back([this, i]() { flushLoop(i, i + 1); });
-    } else {
-      FlushThreads_.emplace_back([this]() { flushLoop(0, ShardsNum_); });
-    }
+    // A flusher per shard: a family's writeLayers runs for different shards at once
+    for (size_t i = 0; i < ShardsNum_; i++)
+      FlushThreads_.emplace_back([this, i]() { flushLoop(i); });
     return true;
   }
 
@@ -400,8 +404,11 @@ public:
   // waiting. Plain loads - no guard, no RMW on the slot readers pin
   bool isPipelineFull() const {
     assert(!stopped());
+    // By layers and by what they hold: a segment layer is a fraction of an era, and a count
+    // alone would close the admission on a few megabytes
     for (size_t i = 0; i < ShardsNum_; i++) {
-      if (Unflushed_[i].load(std::memory_order_relaxed) >= AdmissionLayers_)
+      if (Unflushed_[i].load(std::memory_order_relaxed) >= AdmissionLayers_ &&
+          UnflushedBytes_[i].load(std::memory_order_relaxed) >= MaxUnflushedLayers * EraBytes_)
         return true;
     }
 
@@ -504,6 +511,7 @@ public:
       next->Shards[i].Layers.push_back(intrusive_ptr<const CLayer<CKey>>(layer));
       next->Shards[i].Watermark = UINT32_MAX;
       Unflushed_[i].fetch_add(1, std::memory_order_relaxed);
+      UnflushedBytes_[i].fetch_add(layer->Bytes, std::memory_order_relaxed);
     }
 
     Current_.reset(next);
@@ -676,6 +684,7 @@ private:
     ActiveEra_[i] = nullptr;
     next->Shards[i].Watermark = UINT32_MAX;
     Unflushed_[i].fetch_add(1, std::memory_order_relaxed);
+    UnflushedBytes_[i].fetch_add(era->Bytes, std::memory_order_relaxed);
   }
 
   // Flusher side --------------------------------------------------------
@@ -693,9 +702,9 @@ private:
     return false;
   }
 
-  // The shards [firstShard, lastShard) are this thread's
-  void flushLoop(size_t firstShard, size_t lastShard) {
-    loguru::set_thread_name((Name_ + ".flush" + (lastShard - firstShard < ShardsNum_ ? std::to_string(firstShard) : std::string())).c_str());
+  // The shard is this thread's
+  void flushLoop(size_t shardIndex) {
+    loguru::set_thread_name((Name_ + ".flush" + (ShardsNum_ > 1 ? std::to_string(shardIndex) : std::string())).c_str());
 
     for (;;) {
       // Word before the view it announces, always: a unit this pass misses
@@ -707,7 +716,7 @@ private:
         CKvGuard<CKey> guard = this->guard();
         // A drain or the stop takes whatever there is
         const bool force = (published & StopBit) || Draining_.load(std::memory_order_acquire) != 0;
-        if (flushPending(guard.view(), firstShard, lastShard, force))
+        if (flushPending(guard.view(), shardIndex, force))
           continue;
       }
 
@@ -724,51 +733,46 @@ private:
   // layers of prepared segments are one per segment, and a coin made in one and spent in the next
   // dies here instead of reaching the disk twice. Whatever piled up while the flusher wrote goes
   // in the next batch
-  bool flushPending(const CKvView<CKey> *view, size_t firstShard, size_t lastShard, bool force) {
-    bool flushed = false;
-
-    for (size_t i = firstShard; i < lastShard; i++) {
-      const typename CKvView<CKey>::CShardView &shard = view->Shards[i];
-      // The stack is oldest first; whatever is already on the disk waits for
-      // the next revision to drop it, a live era (Seq zero) is not owed yet
-      std::array<const CLayer<CKey>*, MaxFlushMinLayers * 8> pending;
-      size_t count = 0;
-      uint64_t lastSeq = 0;
-      for (const auto &ref: shard.Layers) {
-        const CLayer<CKey> *frozen = ref.get();
-        const uint64_t seq = frozen->Seq.load(std::memory_order_acquire);
-        if (!seq || seq <= DurableThrough_[i].load(std::memory_order_acquire))
-          continue;
-        // The freeze order is the stack order; a live era (Seq zero) is only ever last
-        assert(seq > lastSeq);
-        pending[count++] = frozen;
-        lastSeq = seq;
-        if (count == pending.size())
-          break;
-      }
-      if (!count || (count < FlushMinLayers_ && !force))
+  bool flushPending(const CKvView<CKey> *view, size_t shardIndex, bool force) {
+    const typename CKvView<CKey>::CShardView &shard = view->Shards[shardIndex];
+    // The stack is oldest first; whatever is already on the disk waits for
+    // the next revision to drop it, a live era (Seq zero) is not owed yet
+    std::array<const CLayer<CKey>*, MaxFlushMinLayers * 8> pending;
+    size_t count = 0;
+    size_t bytes = 0;
+    uint64_t lastSeq = 0;
+    for (const auto &ref: shard.Layers) {
+      const CLayer<CKey> *frozen = ref.get();
+      const uint64_t seq = frozen->Seq.load(std::memory_order_acquire);
+      if (!seq || seq <= DurableThrough_[shardIndex].load(std::memory_order_acquire))
         continue;
-
-      rocksdb::DB *db = shard.Disk.get()->Db;
-      SegmentWriter_->writeLayers(db, i, pending.data(), count);
-
-      // Only after the write returned, and as one object: whoever picks up
-      // this disk state finds the batch inside its snapshot and the layers
-      // that carried it already excluded
-      Disk_[i].reset(new CDiskState(db, lastSeq));
-      DurableThrough_[i].store(lastSeq, std::memory_order_release);
-      Unflushed_[i].fetch_sub(count, std::memory_order_relaxed);
-      flushed = true;
+      // The freeze order is the stack order; a live era (Seq zero) is only ever last
+      assert(seq > lastSeq);
+      pending[count++] = frozen;
+      bytes += frozen->Bytes;
+      lastSeq = seq;
+      if (count == pending.size())
+        break;
     }
+    if (!count || (count < FlushMinLayers_ && !force))
+      return false;
 
-    if (flushed) {
-      // After the watermarks, mirroring the commit: this bump carries them
-      // and wakes drain()
-      Flushed_.fetch_add(1, std::memory_order_release);
-      Flushed_.notify_all();
-    }
+    rocksdb::DB *db = shard.Disk.get()->Db;
+    SegmentWriter_->writeLayers(db, shardIndex, pending.data(), count);
 
-    return flushed;
+    // Only after the write returned, and as one object: whoever picks up
+    // this disk state finds the batch inside its snapshot and the layers
+    // that carried it already excluded
+    Disk_[shardIndex].reset(new CDiskState(db, lastSeq));
+    DurableThrough_[shardIndex].store(lastSeq, std::memory_order_release);
+    Unflushed_[shardIndex].fetch_sub(count, std::memory_order_relaxed);
+    UnflushedBytes_[shardIndex].fetch_sub(bytes, std::memory_order_relaxed);
+
+    // After the watermarks, mirroring the commit: this bump carries them
+    // and wakes drain()
+    Flushed_.fetch_add(1, std::memory_order_release);
+    Flushed_.notify_all();
+    return true;
   }
 
   // Waits the flusher out - the wake is the ticket the commit uses, the check
@@ -830,6 +834,7 @@ private:
   // The admission mirror: how many layers each shard still owes the disk.
   // ++ by the mutator at freeze, -- by the flusher once durable
   std::array<std::atomic<size_t>, MaxShards> Unflushed_{};
+  std::array<std::atomic<size_t>, MaxShards> UnflushedBytes_{};
   // Drains in progress: while there is one the flusher does not wait for FlushMinLayers_
   std::atomic<unsigned> Draining_{0};
 

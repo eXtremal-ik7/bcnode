@@ -43,30 +43,48 @@ bool TxDb::initializeImpl(config4cpp::Configuration*)
   return true;
 }
 
+template<dbengine::KvSink<BC::Proto::TxHashTy> CSink>
+void TxDb::walkBlock(const CBlockRef &ref, CSink &sink)
+{
+  const BC::Proto::CBlock &block = *ref.Block;
+  const BC::Proto::CBlockValidationData &validationData = *ref.ValidationData;
+  assert(validationData.TxIds.size() == block.Vtx.size());
+
+  // A BIP30 repeat carries a coinbase this database already holds, byte for byte
+  // the same one: leaving the twin's record alone keeps the key write-once, and a
+  // query answers with both inclusions from the chain params
+  SmallStream<4096> stream;
+  for (size_t i = firstTx(validationData), ie = block.Vtx.size(); i != ie; i++) {
+    const auto &tx = block.Vtx[i];
+
+    stream.reset();
+    CLogData *data = stream.reserve<CLogData>(1);
+    data->Height = ref.Index->Height;
+    data->Index = i;
+    BC::serialize(stream, tx);
+    BTC::serialize(stream, ref.LinkedOutputs->Tx[i]);
+    sink.putNew(validationData.TxIds[i], stream.data(), stream.sizeOf());
+  }
+}
+
+std::unique_ptr<dbengine::CKvSegmentLayers<BC::Proto::TxHashTy>> TxDb::buildSegmentLayer(CBlockBatch batch, CParallelRunner &runner)
+{
+  return SegmentWrites_.build(runner, batch.size(), engineShardsNum(), engineShardByPrefix(),
+                              [batch](size_t i) { return walkWeight(batch[i]); },
+                              [this, batch](size_t i, auto &sink) { walkBlock(batch[i], sink); });
+}
+
 void TxDb::connect(CBlockBatch batch, BlockInMemoryIndex&, BlockDatabase&)
 {
-  dbengine::CKvWriter<BC::Proto::TxHashTy> writer = liveWriter();
-  SmallStream<4096> stream;
-  for (const CBlockRef &ref: batch) {
-    const BC::Proto::CBlock &block = *ref.Block;
-    const BC::Proto::CBlockValidationData &validationData = *ref.ValidationData;
-    assert(validationData.TxIds.size() == block.Vtx.size());
-
-    // A BIP30 repeat carries a coinbase this database already holds, byte for byte
-    // the same one: leaving the twin's record alone keeps the key write-once, and a
-    // query answers with both inclusions from the chain params
-    for (size_t i = firstTx(validationData), ie = block.Vtx.size(); i != ie; i++) {
-      const auto &tx = block.Vtx[i];
-
-      stream.reset();
-      CLogData *data = stream.reserve<CLogData>(1);
-      data->Height = ref.Index->Height;
-      data->Index = i;
-      BC::serialize(stream, tx);
-      BTC::serialize(stream, ref.LinkedOutputs->Tx[i]);
-      writer.putNew(validationData.TxIds[i], stream.data(), stream.sizeOf());
-    }
+  if (segmentBatch(batch) && SegmentRunner_) {
+    auto layers = buildSegmentLayer(batch, *SegmentRunner_);
+    commitSegment(*layers, batch.back().Index->Header.GetHash());
+    return;
   }
+
+  dbengine::CKvWriter<BC::Proto::TxHashTy> writer = liveWriter();
+  for (const CBlockRef &ref: batch)
+    walkBlock(ref, writer);
   commit(writer, batch.back().Index->Header.GetHash());
 }
 

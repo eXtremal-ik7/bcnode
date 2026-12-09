@@ -45,38 +45,54 @@ bool SpentDb::initializeImpl(config4cpp::Configuration*)
   return true;
 }
 
-void SpentDb::connect(CBlockBatch batch, BlockInMemoryIndex&, BlockDatabase&)
+template<dbengine::KvSink<COutpointKey> CSink>
+void SpentDb::walkBlock(const CBlockRef &ref, CSink &sink)
 {
-  dbengine::CKvWriter<COutpointKey> writer = liveWriter();
+  const BC::Proto::CBlock &block = *ref.Block;
+  const BC::Proto::CBlockValidationData &validationData = *ref.ValidationData;
+  assert(validationData.TxIds.size() == block.Vtx.size());
   COutpointKey key;
   CSpentValue value;
+  value.Height = ref.Index->Height;
 
-  for (const CBlockRef &ref: batch) {
-    const BC::Proto::CBlock &block = *ref.Block;
-    const BC::Proto::CBlockValidationData &validationData = *ref.ValidationData;
-    assert(validationData.TxIds.size() == block.Vtx.size());
-    value.Height = ref.Index->Height;
-
-    // vtx[0] is the coinbase and spends nothing. Same-block and same-run pairs
-    // get their mark like any other spend: the pair skip of the utxo db hides an
-    // output that was still created and still spent, and this database is the
-    // only place that says so
-    for (size_t i = 1, ie = block.Vtx.size(); i != ie; i++) {
-      const auto &tx = block.Vtx[i];
-      value.SpentBy = validationData.TxIds[i];
-      for (size_t j = 0, je = tx.TxIn.size(); j != je; j++) {
-        key.Tx = tx.TxIn[j].PreviousOutputHash;
-        key.Index = tx.TxIn[j].PreviousOutputIndex;
-        value.InputIndex = static_cast<uint32_t>(j);
-        // An outpoint is spent once on the chain this database follows, so
-        // nothing below can hold a mark for it. The exception is a BIP30 twin
-        // re-spent and reorged away inside one window, which would leave the
-        // stale mark of the first spend on disk: reachable only below the BIP30
-        // activation, and not worth a read on the write path
-        writer.putNew(key, &value, sizeof(value));
-      }
+  // vtx[0] is the coinbase and spends nothing. A pair inside one block or one segment gets its
+  // mark like any other spend: the utxo db ends up without the output, which was still created
+  // and still spent, and this database is the only place that says so
+  for (size_t i = 1, ie = block.Vtx.size(); i != ie; i++) {
+    const auto &tx = block.Vtx[i];
+    value.SpentBy = validationData.TxIds[i];
+    for (size_t j = 0, je = tx.TxIn.size(); j != je; j++) {
+      key.Tx = tx.TxIn[j].PreviousOutputHash;
+      key.Index = tx.TxIn[j].PreviousOutputIndex;
+      value.InputIndex = static_cast<uint32_t>(j);
+      // An outpoint is spent once on the chain this database follows, so
+      // nothing below can hold a mark for it. The exception is a BIP30 twin
+      // re-spent and reorged away inside one window, which would leave the
+      // stale mark of the first spend on disk: reachable only below the BIP30
+      // activation, and not worth a read on the write path
+      sink.putNew(key, &value, sizeof(value));
     }
   }
+}
+
+std::unique_ptr<dbengine::CKvSegmentLayers<COutpointKey>> SpentDb::buildSegmentLayer(CBlockBatch batch, CParallelRunner &runner)
+{
+  return SegmentWrites_.build(runner, batch.size(), engineShardsNum(), engineShardByPrefix(),
+                              [batch](size_t i) { return walkWeight(batch[i]); },
+                              [this, batch](size_t i, auto &sink) { walkBlock(batch[i], sink); });
+}
+
+void SpentDb::connect(CBlockBatch batch, BlockInMemoryIndex&, BlockDatabase&)
+{
+  if (segmentBatch(batch) && SegmentRunner_) {
+    auto layers = buildSegmentLayer(batch, *SegmentRunner_);
+    commitSegment(*layers, batch.back().Index->Header.GetHash());
+    return;
+  }
+
+  dbengine::CKvWriter<COutpointKey> writer = liveWriter();
+  for (const CBlockRef &ref: batch)
+    walkBlock(ref, writer);
   commit(writer, batch.back().Index->Header.GetHash());
 }
 

@@ -44,6 +44,7 @@ public:
                 std::vector<std::pair<BC::Script::CAddress, CAddrValue>> &result) final;
 
   uint32_t version() final { return 1; }
+  bool needsAddrTouches() const final { return true; }
 
   void connect(CBlockBatch batch,
                BlockInMemoryIndex &blockIndex,
@@ -55,6 +56,13 @@ public:
                   const BC::Proto::CBlockValidationData &validationData,
                   BlockInMemoryIndex &blockIndex,
                   BlockDatabase &blockDb) final;
+
+private:
+  // The deltas of one block, a delta per address touch; the sink is the live era or a segment
+  // layer under construction
+  template<dbengine::KvMergeSink<BC::Script::CAddress, CAddrValue> CSink> void walkBlock(const CBlockRef &ref, CSink &sink);
+  // The layer of a batch, built by a wave; the database is not touched
+  std::unique_ptr<dbengine::CKvSegmentLayers<BC::Script::CAddress>> buildSegmentLayer(CBlockBatch batch, CParallelRunner &runner);
 };
 
 }

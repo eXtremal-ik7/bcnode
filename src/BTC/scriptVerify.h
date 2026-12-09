@@ -66,8 +66,8 @@ bool verifyTransaction(const TxTy &tx,
   return true;
 }
 
-// Transactions [firstTx, lastTx) of a block under its flags but those skip names, each against the
-// linked outputs of its inputs: what a coin's checkBlockScripts does. The signatures of the fast
+// Transactions [firstTx, lastTx) of a block under its flags, each against the linked outputs of
+// its inputs: what a coin's checkBlockScripts does. The signatures of the fast
 // path are put off into a batch and verified together; Trust takes them as valid. The coinbase
 // spends nothing
 template<typename BlockTy>
@@ -77,7 +77,6 @@ bool verifyBlockScripts(const BlockTy &block,
                         size_t lastTx,
                         uint32_t flags,
                         ESigMode mode,
-                        const uint64_t *skip,
                         CScriptCheckResult &result)
 {
   // A batch no longer than the cache holds
@@ -103,8 +102,6 @@ bool verifyBlockScripts(const BlockTy &block,
   };
 
   for (size_t i = std::max<size_t>(firstTx, 1); i < lastTx && isValid; i++) {
-    if (scriptTxSkipped(skip, i))
-      continue;
     const auto &tx = block.Vtx[i];
     const auto &linked = linkedOutputs.Tx[i].TxIn;
     spent.resize(tx.TxIn.size());

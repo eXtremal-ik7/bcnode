@@ -56,9 +56,11 @@ public:
     return true;
   }
 
+  void setSegmentRunner(CParallelRunner *runner) final { TStore::setSegmentRunner(runner); }
   bool pipelineFull() const final { return TStore::pipelineFull(); }
   void flush() final { TStore::flush(); }
   void settle() final { TStore::settle(); }
+  void setAutoCompaction(bool enabled) final { TStore::setAutoCompaction(enabled); }
   bool finishInitialBuild() final { return TStore::finishInitialBuild(); }
   const std::string &name() const final { return TStore::name(); }
 };

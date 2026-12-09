@@ -448,16 +448,10 @@ struct CNetworkAddress {
   // that reaches a database connect/disconnect runs validationDataInitialize
   // first, so consumers assert on it instead of recomputing
   struct CBlockValidationData {
-    static constexpr uint32_t NoLocalTx = 0xFFFFFFFFu;
-
+    // The block has passed the checks it answers for itself (checkBlockStandalone). The
+    // preparation runs them for a block that comes without the mark
+    bool OwnChecksPassed = false;
     bool HasWitnessData = false;
-    bool InputsResolved = false;
-    // The run proved the block spends what it may not: no lookup afterwards can make it valid
-    bool InputsInvalid = false;
-    // Same-block topology found what only an invalid block has: two inputs taking one output of
-    // this block, or an input taking an output that does not exist. Found where the topology is
-    // built, so the linking of a segment needs no per block bookkeeping for it
-    bool LocalSpendInvalid = false;
     // This block repeats an earlier coinbase transaction: its outputs overwrite the twin's
     // coins, destroying them (ChainParams::BIP30Repeats). Set by the contextual check
     bool CoinbaseRepeat = false;
@@ -472,52 +466,11 @@ struct CNetworkAddress {
     // once because more than one database keeps positions instead of txids, and
     // walking the block again per database would parse it twice
     xvector<CDataSpan32> TxLayout;
-    // Same-block spend topology, derived from TxIds. InputLocalTx: for every
-    // input of vtx[1..] in block walk order, the index of the earlier tx of
-    // this block whose output it spends (NoLocalTx otherwise).
-    // OutputSpentLocally: bit per output of all txs in walk order, set when a
-    // later tx of the same block spends it - such a pair is invisible outside
-    // its block and never touches the utxo db or cache
-    xvector<uint32_t> InputLocalTx;
-    xvector<uint64_t> OutputSpentLocally;
-    // Outputs parsed once, off the connect thread: serialized CUnspentOutputInfo of every output
-    // in walk order, empty record for an OP_RETURN one. Databases copy these bytes
-    xvector<uint8_t> OutputData;
-    xvector<uint32_t> OutputDataOffset;
-    // Cross-block spend topology of one run: outputs of this block spent by a later block of the
-    // same run, and the inputs spending them. The utxo db skips both sides like a same-block pair.
-    // Honoured only while the two sides move together - the run connects as one operation, and a
-    // disconnect that splits the pair puts the output back and drops the marks
-    xvector<uint64_t> OutputSpentInBatch;
-    xvector<uint64_t> InputSpendsInBatch;
-
-    bool outputSpentLocally(size_t ordinal) const { return (OutputSpentLocally[ordinal >> 6] >> (ordinal & 63)) & 1u; }
-    bool outputSpentInBatch(size_t ordinal) const {
-      return !OutputSpentInBatch.empty() && ((OutputSpentInBatch[ordinal >> 6] >> (ordinal & 63)) & 1u);
-    }
-    bool inputSpendsInBatch(size_t ordinal) const {
-      return !InputSpendsInBatch.empty() && ((InputSpendsInBatch[ordinal >> 6] >> (ordinal & 63)) & 1u);
-    }
-    // The pair holds only while both blocks are on the chain: the disconnect
-    // that splits it puts the output back and drops the marks
-    void dropPairs() {
-      OutputSpentInBatch.resize(0);
-      InputSpendsInBatch.resize(0);
-    }
 
     // Built after the block is already in the block cache and outweighs it: the cache limit
     // means nothing unless this is charged to it too
     size_t memorySize() const {
-      return TxIds.memoryBytes() + TxLayout.memoryBytes() + InputLocalTx.memoryBytes() + OutputSpentLocally.memoryBytes() +
-             OutputData.memoryBytes() + OutputDataOffset.memoryBytes() +
-             OutputSpentInBatch.memoryBytes() + InputSpendsInBatch.memoryBytes();
-    }
-
-    // Parsed output record; size 0 means the output is not a utxo (OP_RETURN)
-    const void *outputData(size_t ordinal, size_t &size) const {
-      uint32_t begin = OutputDataOffset[ordinal];
-      size = OutputDataOffset[ordinal + 1] - begin;
-      return OutputData.begin() + begin;
+      return TxIds.memoryBytes() + TxLayout.memoryBytes();
     }
   };
 

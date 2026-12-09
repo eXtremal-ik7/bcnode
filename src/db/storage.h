@@ -10,6 +10,7 @@
 #include <tbb/concurrent_queue.h>
 #include <atomic>
 #include <functional>
+#include <semaphore>
 #include <thread>
 
 struct asyncBase;
@@ -24,7 +25,8 @@ class Archive;
 enum ActionTy {
   Connect = 0,
   Disconnect,
-  WriteData
+  WriteData,
+  Drain
 };
 
 struct Task {
@@ -53,9 +55,8 @@ public:
   // Both take utxodb here, on the caller's thread, and reach the archive databases
   // through the queue. A connect is a run - a block connected on its own is a batch
   // of one; a disconnect walks a fork down and comes a block at a time
-  // utxoLayer: the batch's utxo writes built by its preparation, nullptr to have utxodb walk it
-  void connect(CBlockBatch batch, BlockInMemoryIndex &blockIndex,
-               CUtxoSegmentLayer *utxoLayer = nullptr, CParallelRunner *runner = nullptr);
+  // utxoChanges: what the batch changes in the utxo database, found by its linking
+  void connect(CBlockBatch batch, const CUtxoSegmentRecords &utxoChanges, CParallelRunner &runner);
 
   void disconnect(BC::Common::BlockIndex *index,
                   const BC::Proto::CBlock &block,
@@ -65,6 +66,8 @@ public:
 
   // The storage thread takes what connect and disconnect have queued for the archive databases
   void wakeUp();
+  // Returns once the storage thread has applied everything queued before the call
+  void drain();
 
   // Activated on the caller's thread after every utxo connect and disconnect, once the new
   // revision is published: the mempool follows it. Set and cleared while the chain stands still
@@ -76,7 +79,12 @@ public:
   CAllocationInfo &cache() { return BlockCache; }
   void flush();
 
-  tbb::concurrent_queue<Task> &queue() { return Queue_; }
+  // Compaction in every database is off over a sync from the disk (reindex, startup catch-up):
+  // a file written then spans the whole key range, so merging files as they come rewrites a base
+  // over and over. A download from the network leaves it on: compaction keeps up with that
+  void holdCompaction();
+  // Starts it again and does not wait for it
+  void releaseCompaction();
 
 private:
   static void timerCb(aioUserEvent*, void *arg) { static_cast<Storage*>(arg)->onTimer(); }
@@ -100,6 +108,7 @@ private:
   std::thread Thread_;
   std::function<void()> ErrorHandler_;
   tbb::concurrent_queue<Task> Queue_;
+  std::binary_semaphore Drained_{0};
 
   // Storage thread only: the connect batch being collected off the queue. The objects hold the
   // parsed block data the refs point into, so both live exactly as long as the batch does

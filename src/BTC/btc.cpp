@@ -402,11 +402,10 @@ bool checkBlockScripts(const BlockIndex &index,
                        size_t firstTx,
                        size_t lastTx,
                        bool signatures,
-                       const uint64_t *skip,
                        CScriptCheckResult &result)
 {
   return BTC::verifyBlockScripts(block, linkedOutputs, firstTx, lastTx, blockScriptFlags(index, chainParams),
-                                 signatures ? BTC::ESigMode::Defer : BTC::ESigMode::Trust, skip, result);
+                                 signatures ? BTC::ESigMode::Defer : BTC::ESigMode::Trust, result);
 }
 
 EScriptRefusal checkPolicyScripts(const Proto::CTransaction &tx,

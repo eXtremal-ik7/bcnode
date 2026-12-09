@@ -35,8 +35,3 @@ struct CScriptCheckResult {
   std::string Error;
 };
 
-// A bitmap of a block's transactions the engine has checked already: bit i is transaction i
-inline bool scriptTxSkipped(const uint64_t *skip, size_t tx)
-{
-  return skip && (skip[tx >> 6] >> (tx & 63) & 1);
-}

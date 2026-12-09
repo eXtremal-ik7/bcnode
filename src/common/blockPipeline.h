@@ -10,7 +10,6 @@
 #include "common/inbox.h"
 #include "common/parallelRunner.h"
 #include "common/scriptCheck.h"
-#include "dbengine/rawvector.h"
 
 #include <atomic>
 #include <deque>
@@ -24,9 +23,13 @@ class BlockInMemoryIndex;
 namespace BC {
 namespace DB {
 class Storage;
-struct CUtxoSegmentLayer;
 }
 }
+
+// The inputs and outputs of a segment by link shards (utxoBatchValidation.h)
+struct CLinkLayout;
+struct CLinkLayoutDeleter { void operator()(CLinkLayout *layout) const; };
+using CLinkLayoutPtr = std::unique_ptr<CLinkLayout, CLinkLayoutDeleter>;
 
 // One continuous piece of a candidate chain. Deserialization happens before the pipeline; this
 // object carries only indexes and decoded blocks through validation, input linking and connect.
@@ -34,31 +37,15 @@ struct CSegment {
   struct CObject {
     BC::Common::BlockIndex *Index = nullptr;
     intrusive_ptr<BC::Common::CIndexCacheObject> Object;
-    // Passed its own checks: work, standalone and contextual
+    // Passed every check made so far: its own by the preparation, its spends by the connect
     bool Valid = true;
     // To be announced to peers once connected
     bool Relay = false;
-    // Every coin it spends exists; false is a verdict of the linking or of the lookup at connect
-    bool Completable = true;
-    // Transactions whose scripts the preparation checked, one bit each; empty when it checked none
-    std::vector<uint64_t> ScriptsChecked;
-  };
-
-  // An input spending a coin older than the segment. Only the state immediately before connect
-  // can answer it. The outpoint rides along: the connect asks the database for it without going
-  // back to the transaction, which is out of the processor's cache by then
-  struct CInput {
-    uint32_t Object; // position of its block in the segment
-    uint32_t TxIdx;
-    uint32_t InIdx;
-    uint32_t Ordinal; // block-wide, where its coin word goes
-    uint8_t Tx[32]; // the outpoint: transaction
-    uint32_t Index; // and output
   };
 
   std::vector<CObject> Blocks;
-  // In chain order: what the connect writes for them goes through a block's links in a row
-  CScratchVector<CInput> Inputs;
+  // Laid out by the preparation, linked by the connect
+  CLinkLayoutPtr Layout;
   size_t Size = 0;
   // The block the segment was cut after: the path starts over there if its preparation fails
   BC::Common::BlockIndex *Base = nullptr;
@@ -66,9 +53,6 @@ struct CSegment {
   // Blocks already in the chain, replayed at startup for the databases behind it: decoded and
   // validated, the segment takes its turn on the connect thread but does not alter the active chain
   bool Replay = false;
-
-  // Built by the preparation of a segment of several blocks, published whole by the connect
-  std::shared_ptr<BC::DB::CUtxoSegmentLayer> UtxoLayer;
 
   // A replay segment outlives the sink: every database reads it on its own thread, the poster
   // too. The last share released frees the blocks, which is what lets the cache fall while the
@@ -125,14 +109,15 @@ public:
     size_t PreparedSizeLimit = 4096*1048576ull;
     // 0 means hardware_concurrency().
     unsigned WaveThreads = 0;
-    bool Prefetch = true;
     EScriptCheck ScriptCheck = EScriptCheck::New;
   };
 
   // Starts the prepare and connect threads; the chain goes on from the best block of the index
+  // runner: the pool of the waves, the caller's - it outlives the pipeline
   void start(BlockInMemoryIndex &blockIndex,
              BC::Common::ChainParams &chainParams,
              BC::DB::Storage &storage,
+             CParallelRunner &runner,
              const CParams &params);
   // Contract: nobody adds blocks by now. Waits like waitAll(), then ends both threads
   void stop();
@@ -243,11 +228,13 @@ private:
   CRelayCallback RelayCallback_;
   CReplaySink ReplaySink_;
 
-  CParallelRunner Runner_;
+  CParallelRunner *Runner_ = nullptr;
   // One segment is prepared while another connects: the waves of two prepared together
   // only shared the same processors
   CWorker PrepareWorker_;
   CWorker ConnectWorker_;
+  // The layout of the segment connected last, for the next preparation to take
+  std::atomic<CLinkLayout*> SpareLayout_ = nullptr;
   // Events posted and not handled yet, plus one while anything is in work. Zero is what
   // waitAll() sleeps for
   std::atomic<uint32_t> Unfinished_ = 0;

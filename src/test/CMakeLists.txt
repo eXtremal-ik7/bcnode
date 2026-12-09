@@ -25,7 +25,6 @@ add_bc_unittest(BTC
   fastpathTest.cpp
   interpreterTest.cpp
   interpreterTxTest.cpp
-  localSpendTest.cpp
   outputInfoTest.cpp
   spendBuilder.cpp
   tapscriptTest.cpp

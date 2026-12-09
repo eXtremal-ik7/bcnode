@@ -23,6 +23,8 @@
 // CItem requirements: trivially copyable, fixed size, public Aggregate field
 // with the semantics above - additive, default state is the zero.
 
+#include "dbengine/keyfilter.h"
+#include "dbengine/kvsegment.h"
 #include "dbengine/kvstore.h"
 
 #include "thirdparty/ankerl/unordered_dense.h"
@@ -30,6 +32,10 @@
 #include <deque>
 
 namespace dbengine {
+
+// What the walk of an array database writes to: the elements of keys, in the order they are appended
+template<typename T, typename CKey, typename CItem>
+concept KvArraySink = requires(T &sink, const CKey &key, const CItem &item) { sink.append(key, item); };
 
 template<typename CKey, typename CItem>
 class CKvArrayBase : public CKvStore<CKey> {
@@ -102,12 +108,20 @@ private:
                               rocksdb::Logger*) const override {
       assert(left.size() >= 8);
       assert(right.size() >= 8);
-      [[maybe_unused]] uint64_t leftChunkOffset = *reinterpret_cast<const uint64_t*>(left.data());
-      [[maybe_unused]] uint64_t rightChunkOffset = *reinterpret_cast<const uint64_t*>(right.data());
-      assert(leftChunkOffset + left.size() - sizeof(uint64_t) == rightChunkOffset);
+      const uint64_t leftChunkOffset = *reinterpret_cast<const uint64_t*>(left.data());
+      const uint64_t rightChunkOffset = *reinterpret_cast<const uint64_t*>(right.data());
+      const size_t leftBytes = left.size() - sizeof(uint64_t);
+      const size_t rightBytes = right.size() - sizeof(uint64_t);
+      // The right one continues the left or, after a trim, starts inside it and overwrites its
+      // end: one operand then, the bytes FullMergeV2 would leave. Anything else stays stacked
+      if (rightChunkOffset < leftChunkOffset || rightChunkOffset > leftChunkOffset + leftBytes)
+        return false;
 
+      const size_t at = sizeof(uint64_t) + static_cast<size_t>(rightChunkOffset - leftChunkOffset);
       out->assign(left.data(), left.data() + left.size());
-      out->append(right.data() + sizeof(uint64_t), right.data() + right.size());
+      if (out->size() < at + rightBytes)
+        out->resize(at + rightBytes);
+      memcpy(out->data() + at, right.data() + sizeof(uint64_t), rightBytes);
       return true;
     }
 
@@ -129,7 +143,9 @@ public:
   rocksdb::MergeOperator *mergeOperator() final { return new MergeOperator(); }
 
   void configure(config4cpp::Configuration *cfg) final {
-    MetaCacheCapBytes_ = static_cast<size_t>(cfg->lookupInt(this->Name_.c_str(), "metaCacheMb", 4096)) << 20;
+    // A map per shard, as a flusher is: the cap is shared out evenly
+    MetaCaches_.resize(this->BaseCfg_.ShardsNum);
+    MetaCacheCapBytes_ = (static_cast<size_t>(cfg->lookupInt(this->Name_.c_str(), "metaCacheMb", 4096)) << 20) / this->BaseCfg_.ShardsNum;
   }
 
   // Fill cursor of a tail: elements arrive carrying their delta in Aggregate and
@@ -186,6 +202,46 @@ public:
         running = header->Items[prevCount - 1].Aggregate;
     });
     return CTailWriter(cursor, running);
+  }
+
+  // The segment side of allocTail(): a layer built by waves. A key's elements arrive one by one
+  // in chain order, each carrying its delta in Aggregate; its tail lies right after its descriptor
+  using CSegmentBuilder = CKvSegmentBuilder<CKey, CItem>;
+
+  class CSegmentSink {
+  public:
+    explicit CSegmentSink(typename CSegmentBuilder::CSink &sink) : Sink_(sink) {}
+    void append(const CKey &key, const CItem &item) { Sink_.add(key, item); }
+
+  private:
+    typename CSegmentBuilder::CSink &Sink_;
+  };
+
+  struct CSegmentFold {
+    using CRef = typename CSegmentBuilder::CRef;
+    static size_t size(const CRef*, size_t count) { return sizeof(CHeader) + count * sizeof(CItem); }
+    static uint32_t flags(const CRef*, size_t) { return 0; }
+    static void write(void *dst, const CRef *run, size_t count) {
+      CHeader *header = static_cast<CHeader*>(dst);
+      header->BaseTrim = 0;
+      header->Count = count;
+      header->Capacity = count;
+      header->Items = reinterpret_cast<CItem*>(header + 1);
+      CTailWriter tail(header->Items, CAggregate{});
+      for (size_t i = 0; i < count; i++)
+        tail.append(run[i].Entry->Op);
+    }
+  };
+
+  // walk(unit, sink): the elements of a unit; weight(unit): its share of the walk
+  template<std::invocable<size_t> CWeight, std::invocable<size_t, CSegmentSink&> CWalk>
+  std::unique_ptr<CKvSegmentLayers<CKey>> buildSegmentLayers(CParallelRunner &runner, size_t unitsNum, unsigned prefixSkipBits,
+                                                            CWeight &&weight, CWalk &&walk) {
+    return SegmentBuilder_.build(runner, unitsNum, this->engineShardsNum(), this->engineShardByPrefix(), prefixSkipBits, weight,
+                                 [&walk](size_t unit, typename CSegmentBuilder::CSink &raw) {
+      CSegmentSink sink(raw);
+      walk(unit, sink);
+    }, CSegmentFold());
   }
 
   // Drop the last count elements. The layer's tail goes first, only what is
@@ -347,36 +403,60 @@ public:
   }
 
 protected:
-  // One sealed layer, one batch: the newest descriptor of a key IS its
-  // composed trim-and-append, the buffers are read where they lie
   void writeLayer(rocksdb::DB *db, size_t shardIndex, const CLayer<CKey> *layer, const BaseBlob<256> &stamp) final {
-    layer->buildScattered();
+    flushLayers(db, shardIndex, &layer, 1, stamp);
+  }
 
+  void writeLayers(rocksdb::DB *db, size_t shardIndex, const CLayer<CKey> *const *layers, size_t count) final {
+    flushLayers(db, shardIndex, layers, count, layers[count - 1]->Stamp);
+  }
+
+private:
+  // Sealed layers, oldest first, as one flush: the descriptors of a key composed the way a read
+  // composes them. The key of one layer gives its buffer where it lies; the pieces of a key of
+  // several are poured into one tail, the running sums carried from piece to piece
+  void flushLayers(rocksdb::DB *db, size_t shardIndex, const CLayer<CKey> *const *layers, size_t count, const BaseBlob<256> &stamp) {
     std::vector<const CKey*> keys;
     std::vector<uint64_t> trims;
     std::vector<const CItem*> tails;
     std::vector<uint64_t> counts;
-    keys.reserve(layer->used());
-    trims.reserve(layer->used());
-    tails.reserve(layer->used());
-    counts.reserve(layer->used());
-    for (size_t b = 0; b < KvScatterBuckets && !layer->Scattered.empty(); b++) {
-      kvSortBucket(layer->Scattered, layer->Bounds, b);
-      for (uint32_t k = b ? layer->Bounds[b - 1] : 0, end = layer->Bounds[b]; k < end; k++) {
-        const CKvSortedRef<CKey> &ref = layer->Scattered[k];
-        const CHeader *header = static_cast<const CHeader*>(static_cast<const CGenRecord*>(ref.Entry)->payload());
-        keys.push_back(ref.Key);
-        trims.push_back(header->BaseTrim);
-        tails.push_back(header->Items);
-        counts.push_back(header->Count);
+    // The poured tails, and which keys they belong to: the buffer moves while it grows
+    std::vector<CItem> joined;
+    std::vector<std::pair<size_t, size_t>> joinedAt;
+    std::vector<CTailSegment> segments;
+    kvForEachKey(layers, count, [&](const CKey *key, const CGenRecord *const *recs, size_t n) {
+      uint64_t trim = 0;
+      segments.clear();
+      for (size_t i = 0; i < n; i++)
+        composeLayer(static_cast<const CHeader*>(recs[i]->payload()), trim, segments);
+      uint64_t tailCount = 0;
+      for (const CTailSegment &segment: segments)
+        tailCount += segment.Count;
+
+      keys.push_back(key);
+      trims.push_back(trim);
+      counts.push_back(tailCount);
+      if (segments.size() < 2) {
+        tails.push_back(segments.empty() ? nullptr : segments[0].Items);
+        return;
       }
-    }
+
+      joinedAt.emplace_back(tails.size(), joined.size());
+      tails.push_back(nullptr);
+      CAggregate base{};
+      for (const CTailSegment &segment: segments) {
+        const size_t at = joined.size();
+        joined.resize(at + segment.Count);
+        rebase(joined.data() + at, segment.Items, segment.Count, base);
+        base = joined.back().Aggregate;
+      }
+    });
+    for (const auto &[index, offset]: joinedAt)
+      tails[index] = joined.data() + offset;
 
     flushComposed(db, shardIndex, stamp, keys, trims, tails, counts);
   }
 
-
-private:
   // Disk half of the flush: one composed trim-and-append per key, in key order
   void flushComposed(rocksdb::DB *db,
                      size_t shardIndex,
@@ -385,21 +465,26 @@ private:
                      const std::vector<uint64_t> &allTrims,
                      const std::vector<const CItem*> &allTails,
                      const std::vector<uint64_t> &allTailCount) {
-    // The flusher is the only writer of the metadata rows, so on a database
-    // born empty the map is exact and a miss proves absence; {0,0} ≡ NotFound.
-    // Past the cap it freezes for good: misses return to the disk, the
-    // resident keys keep serving and taking updates in place
+    // The flusher is the only writer of the metadata rows, so what the map holds is exact. On a
+    // database born empty it starts as every key there is, and a miss proves absence; {0,0} ≡
+    // NotFound. Once full it keeps the keys written last, a filter of every key ever written
+    // answers for the new ones, and only the rest go to the disk
     const bool useCache = this->FreshAtOpen_;
     constexpr size_t metaEntryBytes = sizeof(std::pair<CKey, CMetadata>) + 16;
-    if (useCache && !MetaCacheFrozen_ &&
-        (MetaCache_.size() + allKeys.size()) * metaEntryBytes > MetaCacheCapBytes_) {
-      LOG_F(INFO, "%s: metadata map frozen at %zu keys", this->Name_.c_str(), MetaCache_.size());
-      MetaCacheFrozen_ = true;
+    CMetaCache &cache = MetaCaches_[shardIndex];
+    const size_t capKeys = MetaCacheCapBytes_ / metaEntryBytes;
+    if (useCache && cache.Complete && cache.Map.size() + allKeys.size() > capKeys) {
+      LOG_F(INFO, "%s: metadata map of shard %zu is full at %zu keys", this->Name_.c_str(), shardIndex, cache.Map.size());
+      cache.Complete = false;
+      // The map stops being every key of the shard; the filter takes the proof of absence over
+      for (const auto &entry: cache.Map)
+        cache.Known.insert(KeyHash()(entry.first));
     }
-    const bool complete = useCache && !MetaCacheFrozen_;
-    // No rehash mid-batch: the value pointers in durable survive the inserts
-    if (complete)
-      MetaCache_.reserve(MetaCache_.size() + allKeys.size());
+    const bool complete = useCache && cache.Complete;
+    // No rehash mid-batch: the value pointers in durable survive the inserts. In steps: a
+    // reserve to the exact size would move the whole map on every batch
+    if (complete && cache.Map.size() + allKeys.size() > cache.Map.values().capacity())
+      cache.Map.reserve(std::max(cache.Map.size() + allKeys.size(), std::min(capKeys, 2 * cache.Map.values().capacity())));
     std::vector<CMetadata*> durable(allKeys.size(), nullptr);
     std::vector<uint32_t> missIndex;
     std::vector<rocksdb::Slice> missSlices;
@@ -408,16 +493,28 @@ private:
     // the count open, and those keys - 0.5% - are asked about in a second round
     std::vector<CChunkKey> missChunkKeys;
     missChunkKeys.reserve(allKeys.size());
+    // Keys the filter has never been given are new: nothing to read, an empty array to append to
+    std::vector<CMetadata> absent;
+    absent.reserve(allKeys.size());
+    // Keys the full map does not hold: they enter it after the batch, in place of its oldest
+    std::vector<uint32_t> uncached;
     for (size_t i = 0; i < allKeys.size(); i++) {
       if (complete) {
-        auto [it, inserted] = MetaCache_.try_emplace(*allKeys[i], CMetadata{});
+        auto [it, inserted] = cache.Map.try_emplace(*allKeys[i], CMetadata{});
         durable[i] = &it->second;
         continue;
       }
       if (useCache) {
-        auto it = MetaCache_.find(*allKeys[i]);
-        if (it != MetaCache_.end()) {
+        auto it = cache.Map.find(*allKeys[i]);
+        if (it != cache.Map.end()) {
           durable[i] = &it->second;
+          continue;
+        }
+        uncached.push_back(static_cast<uint32_t>(i));
+        const uint64_t hash = KeyHash()(*allKeys[i]);
+        if (!cache.Known.mayContain(hash)) {
+          cache.Known.insert(hash);
+          durable[i] = &absent.emplace_back();
           continue;
         }
       }
@@ -437,9 +534,7 @@ private:
     rocksdb::ReadOptions readOptions;
     readOptions.snapshot = db->GetSnapshot();
     if (!missSlices.empty())
-      db->MultiGet(readOptions, db->DefaultColumnFamily(), missSlices.size(),
-                   missSlices.data(), chunkZero.data(), chunkZeroStatus.data(),
-                   /*sorted_input=*/true);
+      readCold(db, readOptions, missSlices.size(), missSlices.data(), chunkZero.data(), chunkZeroStatus.data());
 
     std::vector<CMetadata> scratchMeta(missIndex.size());
     std::vector<uint32_t> spilled;   // chunk 0 full: the count lives in a row after all
@@ -462,8 +557,7 @@ private:
         rowSlices.emplace_back((const char*)allKeys[missIndex[m]], sizeof(CKey));
       std::vector<rocksdb::PinnableSlice> rows(rowSlices.size());
       std::vector<rocksdb::Status> rowStatus(rowSlices.size());
-      db->MultiGet(readOptions, db->DefaultColumnFamily(), rowSlices.size(),
-                   rowSlices.data(), rows.data(), rowStatus.data(), /*sorted_input=*/true);
+      readCold(db, readOptions, rowSlices.size(), rowSlices.data(), rows.data(), rowStatus.data());
       for (size_t r = 0; r < spilled.size(); r++) {
         // No row means the array ends exactly at the chunk boundary
         if (rowStatus[r].ok() && rows[r].size() == sizeof(CMetadata))
@@ -479,8 +573,8 @@ private:
                   + allTailCount[i] * sizeof(CItem)
                   + (allTailCount[i] / ChunkSize_ + 2) * (sizeof(CChunkKey) + 24);
     }
-    rocksdb::WriteBatch batch(batchBound);
-    this->putStamp(batch, stamp);
+    // Rows leave the loop below in key order: the row of a key, then its chunks by index
+    typename CKvStore<CKey>::CSortedSink sink(*this, db, allKeys.size(), batchBound, stamp);
 
     // Absolute aggregates are built here and never written into a published
     // window: a query running concurrently keeps reading window-relative sums
@@ -534,9 +628,9 @@ private:
         cached.Count = newCount;
         cached.Aggregate = newCount ? newAggregate : CAggregate{};
         if (wantRow)
-          batch.Put(keySlice, rocksdb::Slice(reinterpret_cast<const char*>(&cached), sizeof(cached)));
+          sink.put(keySlice, rocksdb::Slice(reinterpret_cast<const char*>(&cached), sizeof(cached)));
         else if (hadRow)
-          batch.Delete(keySlice);
+          sink.del(keySlice);
       }
 
       // A trim leaves bytes past the end of the last chunk, harmless while a
@@ -560,7 +654,7 @@ private:
         }
         if (headerTailCount)
           rebase(scratch.data() + static_cast<size_t>(baseCount) * sizeof(CItem), tailItems, headerTailCount, baseAggregate);
-        batch.Put(slice(chunkKey), rocksdb::Slice(reinterpret_cast<const char*>(scratch.data()), scratch.size()));
+        sink.put(slice(chunkKey), rocksdb::Slice(reinterpret_cast<const char*>(scratch.data()), scratch.size()));
       } else if (headerTailCount) {
         size_t remaining = headerTailCount;
         size_t taken = 0;
@@ -579,7 +673,7 @@ private:
           CChunkKey chunkKey;
           chunkKey.Key = *allKeys[i];
           chunkKey.Index = xhtobe<uint64_t>(offset / ChunkSize_);
-          batch.Merge(slice(chunkKey), rocksdb::Slice(reinterpret_cast<const char*>(scratch.data()), scratch.size()));
+          sink.merge(slice(chunkKey), rocksdb::Slice(reinterpret_cast<const char*>(scratch.data()), scratch.size()));
 
           taken += writeSize;
           remaining -= writeSize;
@@ -594,7 +688,7 @@ private:
           CChunkKey chunkKey;
           chunkKey.Key = *allKeys[i];
           chunkKey.Index = xhtobe<uint64_t>(offset / ChunkSize_);
-          batch.Put(slice(chunkKey), rocksdb::Slice(reinterpret_cast<const char*>(scratch.data()), scratch.size()));
+          sink.put(slice(chunkKey), rocksdb::Slice(reinterpret_cast<const char*>(scratch.data()), scratch.size()));
 
           taken += writeSize;
           remaining -= writeSize;
@@ -609,20 +703,65 @@ private:
         CChunkKey chunkKey;
         chunkKey.Key = *allKeys[i];
         chunkKey.Index = xhtobe<uint64_t>(chunkIdx);
-        batch.Delete(slice(chunkKey));
+        sink.del(slice(chunkKey));
       }
     }
 
     db->ReleaseSnapshot(readOptions.snapshot);
-    this->writeBatch(db, batch);
+    sink.finish();
+
+    for (uint32_t i: uncached) {
+      if (cache.Map.size() >= capKeys && !cache.Map.empty()) {
+        if (cache.EvictAt >= cache.Map.size())
+          cache.EvictAt = 0;
+        cache.Map.erase(cache.Map.begin() + static_cast<std::ptrdiff_t>(cache.EvictAt++));
+      }
+      if (capKeys)
+        cache.Map.emplace(*allKeys[i], *durable[i]);
+    }
     LOG_F(1, "%s: shard %zu flushed %zu keys (%zu disk reads, %zu resident)",
-          this->Name_.c_str(), shardIndex, allKeys.size(), missSlices.size(), MetaCache_.size());
+          this->Name_.c_str(), shardIndex, allKeys.size(), missSlices.size(), cache.Map.size());
   }
+
+  // Keys the map does not hold, in key order. Each read is a wait for the disk, so the waits
+  // go side by side
+  static void readCold(rocksdb::DB *db, const rocksdb::ReadOptions &options, size_t count,
+                       const rocksdb::Slice *keys, rocksdb::PinnableSlice *values, rocksdb::Status *statuses) {
+    constexpr size_t MinKeysPerThread = 256;
+    constexpr size_t MaxThreads = 8;
+    auto read = [&](size_t begin, size_t end) {
+      db->MultiGet(options, db->DefaultColumnFamily(), end - begin, keys + begin, values + begin, statuses + begin,
+                   /*sorted_input=*/true);
+    };
+    const size_t threadsNum = std::clamp<size_t>(count / MinKeysPerThread, 1, MaxThreads);
+    std::vector<std::thread> threads;
+    for (size_t i = 1; i < threadsNum; i++)
+      threads.emplace_back(read, count * i / threadsNum, count * (i + 1) / threadsNum);
+    read(0, count / threadsNum);
+    for (std::thread &thread: threads)
+      thread.join();
+  }
+
+  // One more layer over what the layers below it composed into: its trim eats the accumulated
+  // segments from the back first, the leftover reaches past the layers into the disk
+  static void composeLayer(const CHeader *header, uint64_t &baseTrim, std::vector<CTailSegment> &segments) {
+    uint64_t trim = header->BaseTrim;
+    while (trim && !segments.empty()) {
+      CTailSegment &back = segments.back();
+      const uint64_t cut = std::min<uint64_t>(trim, back.Count);
+      back.Count -= cut;
+      trim -= cut;
+      if (back.Count == 0)
+        segments.pop_back();
+    }
+    baseTrim += trim;
+    if (header->Count)
+      segments.push_back({header->Items, header->Count});
+  }
+
   // The revision's layers for one key, oldest first, the last one - the live
-  // era - cut at the revision's watermark. Each layer contributes its newest
-  // descriptor: its trim eats the accumulated segments from the back first,
-  // the leftover reaches past the layers into the disk. Returns the composed
-  // tail length
+  // era - cut at the revision's watermark, each contributing its newest
+  // descriptor. Returns the composed tail length
   static uint64_t compose(const typename CKvView<CKey>::CShardView &shard,
                           const CKey &key,
                           size_t hash,
@@ -633,19 +772,7 @@ private:
       const CGenRecord *rec = shard.Layers[j].get()->find(key, hash, watermark);
       if (!rec)
         continue;
-      const CHeader *header = static_cast<const CHeader*>(rec->payload());
-      uint64_t trim = header->BaseTrim;
-      while (trim && !segments.empty()) {
-        CTailSegment &back = segments.back();
-        const uint64_t cut = std::min<uint64_t>(trim, back.Count);
-        back.Count -= cut;
-        trim -= cut;
-        if (back.Count == 0)
-          segments.pop_back();
-      }
-      baseTrim += trim;
-      if (header->Count)
-        segments.push_back({header->Items, header->Count});
+      composeLayer(static_cast<const CHeader*>(rec->payload()), baseTrim, segments);
     }
 
     uint64_t tailCount = 0;
@@ -685,9 +812,19 @@ private:
 private:
   size_t ChunkSize_ = 0;
   // Resident metadata rows, flusher-private; exactness argument in flushComposed
-  ankerl::unordered_dense::map<CKey, CMetadata> MetaCache_;
-  size_t MetaCacheCapBytes_ = 0;   // metaCacheMb; crossing it freezes the map
-  bool MetaCacheFrozen_ = false;
+  using KeyHash = ankerl::unordered_dense::hash<CKey>;
+  struct CMetaCache {
+    ankerl::unordered_dense::map<CKey, CMetadata> Map;
+    // Every key of the shard is in the map, so a miss proves absence. Over once the map is full:
+    // from then on it holds the keys written last, and absence is the filter's to prove
+    bool Complete = true;
+    CKeyFilter Known;
+    // The next resident to give its place up; an erase moves the newest one into it
+    size_t EvictAt = 0;
+  };
+  std::vector<CMetaCache> MetaCaches_;
+  size_t MetaCacheCapBytes_ = 0;   // a shard's part of metaCacheMb
+  CSegmentBuilder SegmentBuilder_;
 };
 
 }

@@ -274,11 +274,10 @@ bool DOGE::Common::checkBlockScripts(const BlockIndex &index,
                                      size_t firstTx,
                                      size_t lastTx,
                                      bool signatures,
-                                     const uint64_t *skip,
                                      CScriptCheckResult &result)
 {
   return BTC::verifyBlockScripts(block, linkedOutputs, firstTx, lastTx, blockScriptFlags(index, chainParams),
-                                 signatures ? BTC::ESigMode::Defer : BTC::ESigMode::Trust, skip, result);
+                                 signatures ? BTC::ESigMode::Defer : BTC::ESigMode::Trust, result);
 }
 
 BTC::EScriptRefusal DOGE::Common::checkPolicyScripts(const Proto::CTransaction &tx,

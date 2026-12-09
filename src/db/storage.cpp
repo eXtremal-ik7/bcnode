@@ -58,15 +58,12 @@ bool Storage::run(std::function<void()> errorHandler)
   return true;
 }
 
-void Storage::connect(CBlockBatch batch, BlockInMemoryIndex &blockIndex, CUtxoSegmentLayer *utxoLayer, CParallelRunner *runner)
+void Storage::connect(CBlockBatch batch, const CUtxoSegmentRecords &utxoChanges, CParallelRunner &runner)
 {
   if (batch.empty())
     return;
 
-  if (utxoLayer)
-    UTXODb_.connectSegmentLayer(batch, *utxoLayer, *runner);
-  else
-    UTXODb_.connect(batch, blockIndex, *BlockDb_);
+  UTXODb_.connectSegment(batch, utxoChanges, runner);
   if (UtxoEvent_)
     userEventActivate(UtxoEvent_);
 
@@ -95,6 +92,13 @@ void Storage::wakeUp()
     userEventActivate(NewTaskEvent_);
 }
 
+void Storage::drain()
+{
+  Queue_.emplace(Drain, nullptr);
+  wakeUp();
+  Drained_.acquire();
+}
+
 void Storage::onTimer()
 {
   // Flush all data to disk if no new block within minute; a full cache is
@@ -113,7 +117,9 @@ void Storage::applyBatch()
   if (Batch_.empty())
     return;
 
-  Archive_->connect(Batch_, *BlockIndex_, *BlockDb_);
+  // The archive databases chew the batch on their own threads while this one serializes its
+  // block data and puts it on the disk: both only read the batch
+  Archive_->submit(Batch_, *BlockIndex_, *BlockDb_);
 
   // A thread strings the blocks it serializes into one stream of its own, emptied when it meets
   // a new batch; the bytes stay put until the loop below has written them
@@ -170,6 +176,7 @@ void Storage::applyBatch()
 
     if (!BatchRuns_.empty() && !BlockDb_->writeLinkedRuns(BatchRuns_.data(), BatchRuns_.size(), &WriteRunner_))
       ErrorHandler_();
+    Archive_->wait();
     for (size_t i = 0; i < Batch_.size(); i++) {
       const CLinkedBytes &linked = BatchLinked_[i];
       if (linked.Size) {
@@ -182,6 +189,7 @@ void Storage::applyBatch()
     }
     needFlush = !BatchRuns_.empty();
   } else {
+    Archive_->wait();
     for (size_t i = 0; i < Batch_.size(); i++) {
       const CBlockRef &ref = Batch_[i];
       const CLinkedBytes &linked = BatchLinked_[i];
@@ -215,6 +223,8 @@ void Storage::onQueuePush()
         intrusive_ptr<BC::Common::CIndexCacheObject> object = objectByIndex(task.Index, *ChainParams_, *BlockDb_);
         assert(object.get());
         Archive_->disconnect(task.Index, *object.get()->block(), object.get()->linkedOutputs(), object.get()->validationDataConst(), *BlockIndex_, *BlockDb_);
+      } else if (task.Type == Drain) {
+        Drained_.release();
       } else {
         if (!BlockDb_->writeBlock(task.Index, &needFlush))
           ErrorHandler_();
@@ -245,6 +255,20 @@ void Storage::onQueuePush()
   // A full cache is released only by flush; the throttled loaders wait on it
   if (BlockCache.overflow())
     flush();
+}
+
+void Storage::holdCompaction()
+{
+  LOG_F(INFO, "Sync started: compaction is held in every database");
+  UTXODb_.setAutoCompaction(false);
+  Archive_->setAutoCompaction(false);
+}
+
+void Storage::releaseCompaction()
+{
+  LOG_F(INFO, "Sync is over: compaction runs again");
+  UTXODb_.setAutoCompaction(true);
+  Archive_->setAutoCompaction(true);
 }
 
 void Storage::flush()

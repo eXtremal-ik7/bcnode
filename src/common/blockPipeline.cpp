@@ -5,6 +5,7 @@
 
 #include "blockPipeline.h"
 #include "blockDataBase.h"
+#include "common/utxoBatchValidation.h"
 #include "db/archive.h"
 #include "db/storage.h"
 #include "loguru.hpp"
@@ -94,17 +95,17 @@ void CBlockPipeline::CWorker::stop()
 void CBlockPipeline::start(BlockInMemoryIndex &blockIndex,
                            BC::Common::ChainParams &chainParams,
                            BC::DB::Storage &storage,
+                           CParallelRunner &runner,
                            const CParams &params)
 {
   BlockIndex_ = &blockIndex;
   ChainParams_ = &chainParams;
   Storage_ = &storage;
+  Runner_ = &runner;
   Params_ = params;
   Path_.restart(blockIndex.best());
 
-  unsigned threadsNum = Params_.WaveThreads;
-  if (!threadsNum)
-    threadsNum = std::thread::hardware_concurrency() ? std::thread::hardware_concurrency() : 2;
+  const unsigned threadsNum = Runner_->threadsNum();
 
   LOG_F(INFO,
         "Block pipeline: %u wave threads, segment %.1lfMb (%zu blocks), "
@@ -116,8 +117,6 @@ void CBlockPipeline::start(BlockInMemoryIndex &blockIndex,
         Params_.ScriptCheck == EScriptCheck::Off ? "off" :
         Params_.ScriptCheck == EScriptCheck::All ? "all" : "new");
 
-  // The thread that starts a wave is one of its threads
-  Runner_.start(threadsNum > 1 ? threadsNum - 1 : 0);
   ConnectWorker_.Thread = std::thread([this]() { connectWorker(); });
   PrepareWorker_.Thread = std::thread([this]() { prepareWorker(); });
 }
@@ -132,7 +131,7 @@ void CBlockPipeline::stop()
   waitAll();
   PrepareWorker_.stop();
   ConnectWorker_.stop();
-  Runner_.stop();
+  CLinkLayoutPtr(SpareLayout_.exchange(nullptr, std::memory_order_acq_rel));
 }
 
 void CBlockPipeline::submit(BC::Common::BlockIndex *tip)
@@ -230,17 +229,16 @@ void CBlockPipeline::handle(std::unique_ptr<CEvent> event)
       break;
     case CEvent::EType::SegmentPrepared:
       PrepareWorker_.Busy = false;
-      if (event->Segment->Blocks.back().Index != Path_.Frontier) {
-        // The frontier has left the end of the segment: the path was restarted meanwhile, the
-        // segment continues a chain that will not be
-        discardSegment(*event->Segment);
-      } else if (!event->Ok) {
-        // A block of the segment failed its checks. What was cut before the segment goes on, the
-        // path starts over where it was cut from
-        discardSegment(*event->Segment);
-        restartPath(event->Segment->Base);
-      } else {
-        Prepared_ = std::move(event);
+      // A segment whose end the frontier has left is dropped: the path was restarted meanwhile,
+      // the segment continues a chain that will not be
+      if (event->Segment->Blocks.back().Index == Path_.Frontier) {
+        if (event->Ok) {
+          Prepared_ = std::move(event);
+        } else {
+          // A block of the segment failed its checks. What was cut before the segment goes on,
+          // the path starts over where it was cut from
+          restartPath(event->Segment->Base);
+        }
       }
       break;
     case CEvent::EType::SegmentConnected:
@@ -248,11 +246,7 @@ void CBlockPipeline::handle(std::unique_ptr<CEvent> event)
       if (!event->Ok) {
         // The segment cut after this one continues a chain that will not be: prepared, it is
         // dropped here; in preparation - when it comes back to a restarted path
-        discardSegment(*event->Segment);
-        if (Prepared_) {
-          discardSegment(*Prepared_->Segment);
-          Prepared_.reset();
-        }
+        Prepared_.reset();
         restartPath(BlockIndex_->best());
       }
       break;
@@ -317,14 +311,16 @@ void CBlockPipeline::restartPath(BC::Common::BlockIndex *from)
 void CBlockPipeline::prepareWorker()
 {
   loguru::set_thread_name("prepare");
-  CLinkScratchPtr linkScratch = makeLinkScratch();
   for (;;) {
     CEvent *event = PrepareWorker_.take();
     if (!event)
       return;
 
-    event->Ok = prepareSegment(*ChainParams_, *Storage_, Runner_, *linkScratch, *event->Segment,
-                               Params_.Prefetch, Params_.ScriptCheck);
+    // The buffers of a connected segment serve this one: the sizes repeat
+    event->Segment->Layout.reset(SpareLayout_.exchange(nullptr, std::memory_order_acq_rel));
+    if (!event->Segment->Layout)
+      event->Segment->Layout = makeLinkLayout();
+    event->Ok = prepareSegment(*ChainParams_, *Storage_, *Runner_, *event->Segment);
     post(event);
   }
 }
@@ -341,8 +337,10 @@ void CBlockPipeline::connectWorker()
       assert(ReplaySink_);
       ReplaySink_(std::move(event->Segment));
     } else {
-      event->Ok = connectSegment(*BlockIndex_, *ChainParams_, *Storage_, Runner_,
+      event->Ok = connectSegment(*BlockIndex_, *ChainParams_, *Storage_, *Runner_,
                                  *event->Segment, Params_.ScriptCheck);
+      // Its layout goes to the next preparation; an older spare is freed
+      CLinkLayoutPtr(SpareLayout_.exchange(event->Segment->Layout.release(), std::memory_order_acq_rel));
       // One wake-up per segment: the storage thread takes what the connect, and a branch switch
       // before it, have queued for the archive databases
       Storage_->wakeUp();

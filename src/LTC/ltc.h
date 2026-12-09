@@ -104,7 +104,7 @@ namespace Common {
                            ChainParams &chainParams,
                            bool *results);
 
-  static inline void initializeValidationContext(const Proto::CBlock &block, Proto::CBlockValidationData &ctx, bool isBatchPrepare = false) { BTC::validationDataInitialize(block, ctx, isBatchPrepare); }
+  static inline void initializeValidationContext(const Proto::CBlock &block, Proto::CBlockValidationData &ctx) { BTC::validationDataInitialize(block, ctx); }
 
   bool checkBlockStandalone(const Proto::CBlock &block,
                             Proto::CBlockValidationData &validation,
@@ -148,7 +148,6 @@ namespace Common {
                          size_t firstTx,
                          size_t lastTx,
                          bool signatures,
-                         const uint64_t *skip,
                          CScriptCheckResult &result);
   BTC::EScriptRefusal checkPolicyScripts(const Proto::CTransaction &tx,
                                          std::span<const Script::CUnspentOutputInfo* const> spent,

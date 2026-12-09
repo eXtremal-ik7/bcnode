@@ -252,6 +252,17 @@ public:
   // Returns the type of the record, CUnspentOutputInfo::EType
   static uint8_t parseTransactionOutput(const BC::Proto::CTxOut &out, xmstream &unspentOutputInfo);
 
+  // Appends the data of an output that is a coin. An output that is not (OP_RETURN) appends
+  // nothing and gives false: "not a utxo" to a database that knows nothing of types
+  template<typename TxTy>
+  static bool appendOutputData(const TxTy &tx, size_t outIndex, xmstream &data) {
+    const size_t begin = data.offsetOf();
+    if (parseTransactionOutput(tx, outIndex, data) != CUnspentOutputInfo::EOpReturn)
+      return true;
+    data.seekSet(begin);
+    return false;
+  }
+
 };
 
 }

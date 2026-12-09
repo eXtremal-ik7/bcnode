@@ -24,14 +24,18 @@
 #include <rocksdb/filter_policy.h>
 #include <rocksdb/merge_operator.h>
 #include <rocksdb/slice_transform.h>
+#include <rocksdb/sst_file_writer.h>
 #include <rocksdb/table.h>
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <map>
 #include <string>
 #include <thread>
 #include <vector>
+
+class CParallelRunner;
 
 namespace dbengine {
 
@@ -102,6 +106,9 @@ public:
   bool open(const std::filesystem::path &dbPath, config4cpp::Configuration *cfg, COpenResult &result) {
     BaseCfg_.ShardsNum = static_cast<unsigned>(cfg->lookupInt(Name_.c_str(), "shardsNum", 1));
     BaseCfg_.Version = version();
+    // A segment's layer is a flush of hundreds of thousands of records: files beat the memtable
+    // there, a live block's few records stay in it
+    DirectSstMinRecords_ = static_cast<size_t>(std::max(cfg->lookupInt(Name_.c_str(), "directSstMinRecords", 65536), 0));
 
     OnDiskStorage_.resize(BaseCfg_.ShardsNum);
     ColumnFamilies_.resize(BaseCfg_.ShardsNum);
@@ -112,6 +119,7 @@ public:
     for (size_t i = 0; i < BaseCfg_.ShardsNum; i++) {
       auto shardPath = dbPath / std::to_string(i);
       std::filesystem::create_directories(shardPath);
+      removeUningestedFiles(shardPath);
 
       rocksdb::DB *db;
       rocksdb::Options options;
@@ -329,7 +337,28 @@ public:
   // is better off building from the finished data than maintaining unit by unit
   virtual bool finishInitialBuild() { return true; }
 
+  // Every family there is, and the ones created later
+  void setAutoCompaction(bool enabled) {
+    BaseCfOptions_.disable_auto_compactions = !enabled;
+    for (size_t i = 0; i < OnDiskStorage_.size(); i++) {
+      std::vector<rocksdb::ColumnFamilyHandle*> handles;
+      for (const auto &entry: ColumnFamilies_[i])
+        handles.push_back(entry.second);
+      if (enabled) {
+        OnDiskStorage_[i]->EnableAutoCompaction(handles);
+      } else {
+        for (rocksdb::ColumnFamilyHandle *handle: handles)
+          OnDiskStorage_[i]->SetOptions(handle, {{"disable_auto_compactions", "true"}});
+      }
+    }
+  }
+
+  // The pool a database builds its segment layers on; without one every connect fills the live era
+  void setSegmentRunner(CParallelRunner *runner) { SegmentRunner_ = runner; }
+
 protected:
+  CParallelRunner *SegmentRunner_ = nullptr;
+
   // A write set over the active eras. Ends at commit() or it never happened -
   // an uncommitted writer discards its records on destruction
   CKvWriter<CKey> liveWriter() { return Engine_.liveWriter(); }
@@ -362,6 +391,136 @@ protected:
     writeOptions.disableWAL = true;
     db->Write(writeOptions, &batch);
   }
+
+  // A flush of at least this many records goes to the disk as files of its own, ingested, instead
+  // of through the memtable; zero keeps every flush in the memtable
+  size_t DirectSstMinRecords_ = 0;
+
+  // Where the rows of a flush go: a write batch into the memtable, or - for a flush big enough to
+  // be worth it - an SST per column family written beside the shard, all of them ingested at
+  // once. That skips the skiplist inserts, the flusher's biggest cost, and leaves the merge to the
+  // compaction, which runs on the background pool. A file takes the rows of its family in key
+  // order and a key once, so that is how they are given here, the families in any order
+  class CSortedSink {
+  public:
+    CSortedSink(CKvStore &store, rocksdb::DB *db, size_t records, size_t bytesBound, const BaseBlob<256> &stamp) :
+        Store_(store), Db_(db), Default_(db->DefaultColumnFamily()), Stamp_(&stamp) {
+      if (!store.DirectSstMinRecords_ || records < store.DirectSstMinRecords_) {
+        Batch_.reset(new rocksdb::WriteBatch(bytesBound));
+        putStamp(*Batch_, stamp);
+      }
+    }
+
+    // Files that leave the stamp where it is: rows derived from what the disk already holds.
+    // A build writes a family's worth of them at once, so they are compressed like its bottom
+    CSortedSink(CKvStore &store, rocksdb::DB *db) :
+        Store_(store), Db_(db), Default_(db->DefaultColumnFamily()), Compressed_(true), StampWritten_(true) {}
+
+    void put(const rocksdb::Slice &key, const rocksdb::Slice &value) { put(Default_, key, value); }
+    void merge(const rocksdb::Slice &key, const rocksdb::Slice &operand) { merge(Default_, key, operand); }
+    void del(const rocksdb::Slice &key) { del(Default_, key); }
+
+    void put(rocksdb::ColumnFamilyHandle *cf, const rocksdb::Slice &key, const rocksdb::Slice &value) {
+      if (Batch_)
+        Batch_->Put(cf, key, value);
+      else
+        check(file(cf, key).Put(key, value));
+    }
+
+    void merge(rocksdb::ColumnFamilyHandle *cf, const rocksdb::Slice &key, const rocksdb::Slice &operand) {
+      if (Batch_)
+        Batch_->Merge(cf, key, operand);
+      else
+        check(file(cf, key).Merge(key, operand));
+    }
+
+    void del(rocksdb::ColumnFamilyHandle *cf, const rocksdb::Slice &key) {
+      if (Batch_)
+        Batch_->Delete(cf, key);
+      else
+        check(file(cf, key).Delete(key));
+    }
+
+    void finish() {
+      if (Batch_) {
+        writeBatch(Db_, *Batch_);
+        return;
+      }
+
+      // The stamp is a row of a file, so data and position land as one ingestion
+      if (!StampWritten_)
+        writeStamp();
+      std::vector<rocksdb::IngestExternalFileArg> args;
+      for (CFile &file: Files_) {
+        check(file.Writer->Finish());
+        rocksdb::IngestExternalFileArg &arg = args.emplace_back();
+        arg.column_family = file.Cf;
+        arg.external_files.push_back(file.Path);
+        arg.options.move_files = true;
+      }
+      check(Db_->IngestExternalFiles(args));
+    }
+
+  private:
+    struct CFile {
+      rocksdb::ColumnFamilyHandle *Cf;
+      std::unique_ptr<rocksdb::SstFileWriter> Writer;
+      std::string Path;
+    };
+
+    // The file of a family for a row with this key. The stamp is a row like any other of the
+    // default family: it goes where its key sorts
+    rocksdb::SstFileWriter &file(rocksdb::ColumnFamilyHandle *cf, const rocksdb::Slice &key) {
+      if (cf == Default_ && !StampWritten_ && rocksdb::Slice(StampKey).compare(key) < 0)
+        writeStamp();
+      return file(cf);
+    }
+
+    // Opened at the first row of the family
+    rocksdb::SstFileWriter &file(rocksdb::ColumnFamilyHandle *cf) {
+      for (CFile &file: Files_) {
+        if (file.Cf == cf)
+          return *file.Writer;
+      }
+
+      // An ingested file goes to the top of the tree and lives until the first compaction, like
+      // a flushed memtable: not compressed, the same as level 0
+      rocksdb::Options options = Db_->GetOptions(cf);
+      if (!Compressed_) {
+        options.compression = rocksdb::kNoCompression;
+        options.compression_per_level.clear();
+        options.bottommost_compression = rocksdb::kDisableCompressionOption;
+      }
+      CFile &file = Files_.emplace_back();
+      file.Cf = cf;
+      // The pages stay in the cache of the OS: the compaction that takes the file reads them back
+      file.Writer.reset(new rocksdb::SstFileWriter(rocksdb::EnvOptions(), options, cf, /*invalidate_page_cache=*/false));
+      file.Path = Db_->GetName() + "/" + UningestedFilePrefix +
+                  std::to_string(Store_.SstSeq_.fetch_add(1, std::memory_order_relaxed)) + ".sst";
+      check(file.Writer->Open(file.Path));
+      return *file.Writer;
+    }
+
+    void writeStamp() {
+      StampWritten_ = true;
+      check(file(Default_).Put(rocksdb::Slice(StampKey), rocksdb::Slice(reinterpret_cast<const char*>(Stamp_->begin()), sizeof(BaseBlob<256>))));
+    }
+
+    void check(const rocksdb::Status &status) {
+      if (!status.ok())
+        LOG_F(FATAL, "%s: direct SST write failed: %s", Store_.Name_.c_str(), status.ToString().c_str());
+    }
+
+    static constexpr const char *StampKey = "stamp";
+    CKvStore &Store_;
+    rocksdb::DB *Db_;
+    rocksdb::ColumnFamilyHandle *Default_;
+    const BaseBlob<256> *Stamp_ = nullptr;
+    std::unique_ptr<rocksdb::WriteBatch> Batch_;
+    std::vector<CFile> Files_;
+    bool Compressed_ = false;
+    bool StampWritten_ = false;
+  };
 
   // Named families of a shard: what exists, what has to appear, what is gone.
   // Names alone are the on-disk inventory - a family that is there and a family
@@ -412,6 +571,18 @@ protected:
   }
 
 private:
+  // The files of a flush the process died over before ingesting them
+  static void removeUningestedFiles(const std::filesystem::path &shardPath) {
+    std::vector<std::filesystem::path> files;
+    std::error_code ec;
+    for (const auto &entry: std::filesystem::directory_iterator(shardPath, ec)) {
+      if (entry.path().filename().string().rfind(UningestedFilePrefix, 0) == 0)
+        files.push_back(entry.path());
+    }
+    for (const auto &file: files)
+      std::filesystem::remove(file, ec);
+  }
+
   rocksdb::ColumnFamilyOptions columnFamilyOptionsFor(const std::string &name) {
     rocksdb::ColumnFamilyOptions cfOptions = BaseCfOptions_;
     columnFamilyOptions(name, cfOptions, BlockCache_);
@@ -440,6 +611,10 @@ protected:
   std::vector<std::map<std::string, rocksdb::ColumnFamilyHandle*>> ColumnFamilies_;
   rocksdb::ColumnFamilyOptions BaseCfOptions_;
   std::shared_ptr<rocksdb::Cache> BlockCache_;
+
+  // Names the files of a flush until rocksdb takes them over under names of its own
+  static constexpr const char *UningestedFilePrefix = "ingest-";
+  std::atomic<uint64_t> SstSeq_{0};
 
   CKvEngine<CKey> Engine_;
 };

@@ -132,32 +132,33 @@ class CLayer {
 public:
   CLayer(size_t arenaBytes, size_t mapCapacity) : Arena_(arenaBytes), Map_(mapCapacity) {}
 
-  // A layer built whole and in key order elsewhere - a segment's utxo writes. No map and no
-  // records chained by generation: keys and records lie in one blob, entry by entry, and the
-  // flush-side scatter is the build's own. Filled with sortedEntry() from any threads, an entry
-  // each, then sealSorted()
+  // A layer built whole and in key order elsewhere - the writes of a segment. No map and no
+  // records chained by generation: keys and records lie in blobs, entry by entry, and the
+  // flush-side scatter is the build's own. Every builder of a key range writes its entries into a
+  // blob of its own with sortedEntryAt(); the layer takes the blobs over, the refs go into
+  // Scattered in key order, then sealSorted()
   static constexpr size_t SortedKeyBytes = (sizeof(CKey) + 7) & ~size_t(7);
   static size_t sortedEntryBytes(size_t size) { return SortedKeyBytes + sizeof(CGenRecord) + ((size + 7) & ~size_t(7)); }
 
-  static CLayer *makeSorted(size_t count, size_t bytes) {
+  static CLayer *makeSorted(size_t count) {
     CLayer *layer = new CLayer(0, 4);
     layer->Sorted_ = true;
-    layer->SortedBlob_.reset(new uint64_t[(bytes + 7) / 8]);
-    layer->SortedBytes_ = bytes;
     layer->Scattered.resize(count);
     return layer;
   }
 
-  // Entry index at byte offset; the payload of size bytes is the caller's to write after the
-  // returned header
-  CGenRecord *sortedEntry(size_t index, size_t offset, const CKey &key, uint32_t flags, size_t size) {
-    uint8_t *base = reinterpret_cast<uint8_t*>(SortedBlob_.get()) + offset;
+  static CGenRecord *sortedEntryAt(void *dst, const CKey &key, uint32_t flags, size_t size) {
+    uint8_t *base = static_cast<uint8_t*>(dst);
     memcpy(base, &key, sizeof(CKey));
     CGenRecord *rec = reinterpret_cast<CGenRecord*>(base + SortedKeyBytes);
     rec->Gen = 0;
     rec->SizeAndFlags = static_cast<uint32_t>(size) | flags;
-    Scattered[index] = {keyPrefix(key), reinterpret_cast<const CKey*>(base), rec};
     return rec;
+  }
+
+  void adoptSortedBlob(std::unique_ptr<uint64_t[]> blob, size_t bytes) {
+    SortedBlobs_.push_back(std::move(blob));
+    SortedBytes_ += bytes;
   }
 
   void sealSorted() {
@@ -282,6 +283,12 @@ public:
   // watermark the caller can hold, so the answer is exact for W
   template<typename F>
   void forEachAt(uint32_t watermark, F &&fn) const {
+    // A sorted layer holds one record per key and is visible whole
+    if (Sorted_) {
+      for (const CKvSortedRef<CKey> &ref: Scattered)
+        fn(*ref.Key, *static_cast<const CGenRecord*>(ref.Entry));
+      return;
+    }
     Map_.forEachConcurrent([this, watermark, &fn](const CKey &key, CArena::CRef ref) {
       const CGenRecord *rec = record(ref);
       while (rec && rec->Gen > watermark)
@@ -447,7 +454,7 @@ private:
   CArena Arena_;
   CSwmrHashMap<CKey> Map_;
   bool Sorted_ = false;
-  std::unique_ptr<uint64_t[]> SortedBlob_;
+  std::vector<std::unique_ptr<uint64_t[]>> SortedBlobs_;
   size_t SortedBytes_ = 0;
 
   // The mutator's own copy of "the generation being filled": the watermark is
@@ -455,5 +462,63 @@ private:
   uint32_t Gen_ = 1;
   std::atomic<uint32_t> Watermark_{0};
 };
+
+// The keys of sealed layers in memcmp order: fn(key, recs, n) once per key, recs being its record
+// in every layer that holds it, the oldest layer first. Bucket by bucket, a merge of the layers'
+// sorted runs
+template<typename CKey, typename F>
+void kvForEachKey(const CLayer<CKey> *const *layers, size_t count, F &&fn) {
+  struct CRun {
+    const CKvSortedRef<CKey> *It;
+    const CKvSortedRef<CKey> *End;
+  };
+  std::vector<CRun> runs(count);
+  std::vector<const CGenRecord*> recs(count);
+  for (size_t k = 0; k < count; k++)
+    layers[k]->buildScattered();
+
+  for (size_t b = 0; b < KvScatterBuckets; b++) {
+    for (size_t k = 0; k < count; k++) {
+      const CLayer<CKey> *layer = layers[k];
+      if (layer->Scattered.empty()) {
+        runs[k] = CRun{nullptr, nullptr};
+        continue;
+      }
+      if (!layer->sorted()) // a sorted layer is in order already, and its readers search Scattered
+        kvSortBucket(layer->Scattered, layer->Bounds, b);
+      runs[k] = CRun{layer->Scattered.data() + (b ? layer->Bounds[b - 1] : 0), layer->Scattered.data() + layer->Bounds[b]};
+    }
+
+    for (;;) {
+      // The smallest key at the heads
+      const CKvSortedRef<CKey> *head = nullptr;
+      for (size_t k = 0; k < count; k++) {
+        if (runs[k].It == runs[k].End)
+          continue;
+        const CKvSortedRef<CKey> *ref = runs[k].It;
+        if (!head || ref->Prefix < head->Prefix || (ref->Prefix == head->Prefix && memcmp(ref->Key, head->Key, sizeof(CKey)) < 0))
+          head = ref;
+      }
+      if (!head)
+        break;
+
+      const CKey *key = head->Key;
+      const uint64_t prefix = head->Prefix;
+      size_t n = 0;
+      for (size_t k = 0; k < count; k++) {
+        const CKvSortedRef<CKey> *ref = runs[k].It;
+        if (ref == runs[k].End || ref->Prefix != prefix || memcmp(ref->Key, key, sizeof(CKey)) != 0)
+          continue;
+        recs[n++] = static_cast<const CGenRecord*>(ref->Entry);
+        runs[k].It++;
+        if (runs[k].It + KvPrefetchDistance < runs[k].End) {
+          kvPrefetch(runs[k].It[KvPrefetchDistance].Entry);
+          kvPrefetch(runs[k].It[KvPrefetchDistance].Key);
+        }
+      }
+      fn(key, recs.data(), n);
+    }
+  }
+}
 
 }

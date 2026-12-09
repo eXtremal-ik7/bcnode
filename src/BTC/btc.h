@@ -142,8 +142,8 @@ namespace Common {
       results[i] = checkConsensus(*headers[i], ctx, chainParams);
   }
 
-  static inline void initializeValidationContext(const Proto::CBlock &block, Proto::CBlockValidationData &ctx, bool isBatchPrepare = false) {
-    BTC::validationDataInitialize(block, ctx, isBatchPrepare);
+  static inline void initializeValidationContext(const Proto::CBlock &block, Proto::CBlockValidationData &ctx) {
+    BTC::validationDataInitialize(block, ctx);
   }
 
   bool checkBlockStandalone(const Proto::CBlock &block,
@@ -186,8 +186,7 @@ namespace Common {
   uint32_t blockScriptFlags(const BlockIndex &index, const ChainParams &chainParams);
   // What the engine asks of a block: transactions [firstTx, lastTx) against the linked outputs of
   // their inputs - a wave hands a block out in parts. signatures: verified, or taken on trust with
-  // the other rules checked; skip: transactions checked already (scriptTxSkipped), or nullptr.
-  // False at an invalid input, named in the result
+  // the other rules checked. False at an invalid input, named in the result
   bool checkBlockScripts(const BlockIndex &index,
                          const Proto::CBlock &block,
                          const Proto::CBlockLinkedOutputs &linkedOutputs,
@@ -195,7 +194,6 @@ namespace Common {
                          size_t firstTx,
                          size_t lastTx,
                          bool signatures,
-                         const uint64_t *skip,
                          CScriptCheckResult &result);
   // The mempool's: under this coin's standard flags, and its mandatory ones for the reason
   EScriptRefusal checkPolicyScripts(const Proto::CTransaction &tx,

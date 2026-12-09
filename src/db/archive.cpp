@@ -11,6 +11,9 @@
 #include "txdb.h"
 #include "storage.h"
 
+#include "common/parallelRunner.h"
+#include "thirdparty/ankerl/unordered_dense.h"
+
 namespace BC {
 namespace DB {
 
@@ -38,17 +41,144 @@ void Archive::connect(CBlockBatch batch, BlockInMemoryIndex &blockIndex, BlockDa
   if (batch.empty())
     return;
 
-  CConnectTask task;
+  submit(batch, blockIndex, blockDb);
+  wait();
+}
+
+void Archive::submit(CBlockBatch batch, BlockInMemoryIndex &blockIndex, BlockDatabase &blockDb)
+{
+  CConnectTask &task = ConnectTask_;
   task.Batch = batch;
   task.BlockIndex = &blockIndex;
   task.BlockDb = &blockDb;
   task.FirstHeight = batch.front().Index->Height;
   submit(task);
-  wait(task);
+}
+
+// The touches of one block, appended in transaction order. An address a transaction meets again
+// folds into the touch it already has: the databases count a transaction once per address
+static void blockAddrTouches(const CBlockRef &ref, std::vector<CAddrTouch> &touches)
+{
+  const BC::Proto::CBlock &block = *ref.Block;
+  const BC::Proto::CBlockLinkedOutputs &linkedOutputs = *ref.LinkedOutputs;
+  const BC::Proto::CBlockValidationData &validationData = *ref.ValidationData;
+  if (block.Vtx.empty())
+    return;
+  assert(linkedOutputs.Tx.size() == block.Vtx.size());
+
+  // The record of an output, made on the spot; none for an output that is not a utxo
+  xmstream outputRecord;
+  auto outputInfoOf = [&outputRecord](const auto &tx, size_t outIndex) -> const BC::Script::CUnspentOutputInfo* {
+    outputRecord.reset();
+    return BC::Script::appendOutputData(tx, outIndex, outputRecord) ? outputRecord.data<BC::Script::CUnspentOutputInfo>() : nullptr;
+  };
+
+  // A transaction of a few addresses looks its touches through; a big one keeps a map of them
+  constexpr size_t LookThrough = 8;
+  static thread_local ankerl::unordered_dense::map<BC::Script::CAddress, uint32_t> touchIndex;
+  size_t txFirstTouch = 0;
+  bool indexed = false;
+
+  auto touchOf = [&](const BC::Script::CAddress &address, uint32_t txIndex) -> CAddrTouch& {
+    if (!indexed) {
+      for (size_t i = txFirstTouch; i < touches.size(); i++) {
+        if (touches[i].Address == address)
+          return touches[i];
+      }
+      if (touches.size() - txFirstTouch == LookThrough) {
+        for (size_t i = txFirstTouch; i < touches.size(); i++)
+          touchIndex.emplace(touches[i].Address, static_cast<uint32_t>(i));
+        indexed = true;
+      }
+    }
+    if (indexed) {
+      auto [it, inserted] = touchIndex.try_emplace(address, static_cast<uint32_t>(touches.size()));
+      if (!inserted)
+        return touches[it->second];
+    }
+
+    CAddrTouch &touch = touches.emplace_back();
+    touch.Address = address;
+    touch.TxIndex = txIndex;
+    touch.InCount = 0;
+    touch.OutCount = 0;
+    touch.Received = BC::Proto::BalanceType{};
+    touch.Sent = BC::Proto::BalanceType{};
+    return touch;
+  };
+
+  auto endTx = [&]() {
+    if (indexed)
+      touchIndex.clear();
+    indexed = false;
+    txFirstTouch = touches.size();
+  };
+
+  txFirstTouch = touches.size();
+  BC::Script::CAddress address;
+  for (size_t i = 0; i < block.Vtx.size(); i++) {
+    const auto &tx = block.Vtx[i];
+    const bool coinbase = i == 0;
+
+    if (!coinbase) {
+      const auto &linkedTx = linkedOutputs.Tx[i];
+      assert(linkedTx.TxIn.size() == tx.TxIn.size());
+      for (size_t j = 0; j < tx.TxIn.size(); j++) {
+        const auto &linkedTxin = linkedTx.TxIn[j];
+        assert(linkedTxin.size() >= sizeof(BC::Script::CUnspentOutputInfo));
+        const BC::Script::CUnspentOutputInfo *outputInfo = (const BC::Script::CUnspentOutputInfo*)linkedTxin.data();
+        if (BC::Script::extractAddress(*outputInfo, address)) {
+          CAddrTouch &touch = touchOf(address, static_cast<uint32_t>(i));
+          touch.Sent += BC::Proto::BalanceType(unsignedAmount(outputInfo->Value));
+          touch.InCount++;
+        }
+      }
+    }
+
+    for (size_t j = 0; j < tx.TxOut.size(); j++) {
+      const BC::Script::CUnspentOutputInfo *outputInfo = outputInfoOf(tx, j);
+      if (outputInfo && BC::Script::extractAddress(*outputInfo, address)) {
+        CAddrTouch &touch = touchOf(address, static_cast<uint32_t>(i));
+        // A BIP30 repeat replaces the twin's coins with identical ones and only one of the two
+        // can ever be spent: the address is touched, the money and the outputs are not counted
+        if (!coinbase || !validationData.CoinbaseRepeat) {
+          touch.Received += BC::Proto::BalanceType(unsignedAmount(outputInfo->Value));
+          touch.OutCount++;
+        }
+      }
+    }
+
+    endTx();
+  }
+}
+
+void Archive::buildAddrTouches(CConnectTask &task)
+{
+  const size_t blocksNum = task.Batch.size();
+  task.Refs.assign(task.Batch.begin(), task.Batch.end());
+  if (task.AddrTouches.size() < blocksNum)
+    task.AddrTouches.resize(blocksNum);
+
+  auto build = [&task](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; i++) {
+      task.AddrTouches[i].clear();
+      blockAddrTouches(task.Refs[i], task.AddrTouches[i]);
+      task.Refs[i].AddrTouches = task.AddrTouches[i];
+    }
+  };
+
+  if (Runner_)
+    Runner_->run(blocksNum, build, false, 1);
+  else
+    build(0, blocksNum);
+  task.Batch = task.Refs;
 }
 
 void Archive::submit(CConnectTask &task)
 {
+  if (NeedAddrTouches_)
+    buildAddrTouches(task);
+
   // Before init() started them: same work, this thread doing all of it
   if (ConnectWorkers_.empty()) {
     for (size_t i = 0; i < AllDb_.size(); i++)
@@ -165,6 +295,7 @@ bool Archive::init(BlockInMemoryIndex &blockIndex,
                    BC::Common::ChainParams &chainParams,
                    BC::DB::Storage &storage,
                    CBlockPipeline &pipeline,
+                   CParallelRunner &runner,
                    const CBlockPipeline::CParams &params,
                    const std::filesystem::path &dataDir,
                    const std::filesystem::path &utxoPath,
@@ -202,6 +333,13 @@ bool Archive::init(BlockInMemoryIndex &blockIndex,
 
   // After the configured ones, which keep their indexes for the query routing
   addCoinDatabases(AllDb_);
+
+  // The waves of the archive: the common work here and the segment layers of the databases
+  Runner_ = &runner;
+  for (const auto &db: AllDb_) {
+    db->setSegmentRunner(Runner_);
+    NeedAddrTouches_ |= db->needsAddrTouches();
+  }
 
   // Sized before anything can connect; the workers themselves start below
   ConnectQueues_.resize(AllDb_.size());

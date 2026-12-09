@@ -19,13 +19,11 @@ static void buildBlockDelta(const BC::Proto::CBlock &block,
                             ankerl::unordered_dense::map<BC::Script::CAddress, CAddrValue> &deltaMap)
 {
   const bool coinbaseRepeat = validationData.CoinbaseRepeat;
-  // Outputs come from the records parsed once per block; an empty one is not a utxo.
-  // The ordinal runs over every output of the block in walk order, as it does in utxodb
-  size_t outOrdinal = 0;
-  auto outputInfoAt = [&validationData](size_t ordinal) -> const BC::Script::CUnspentOutputInfo* {
-    size_t size;
-    const void *data = validationData.outputData(ordinal, size);
-    return size ? static_cast<const BC::Script::CUnspentOutputInfo*>(data) : nullptr;
+  // The record of an output, made on the spot; none for an output that is not a utxo
+  xmstream outputRecord;
+  auto outputInfoOf = [&outputRecord](const auto &tx, size_t outIndex) -> const BC::Script::CUnspentOutputInfo* {
+    outputRecord.reset();
+    return BC::Script::appendOutputData(tx, outIndex, outputRecord) ? outputRecord.data<BC::Script::CUnspentOutputInfo>() : nullptr;
   };
 
   // Coinbase
@@ -33,8 +31,8 @@ static void buildBlockDelta(const BC::Proto::CBlock &block,
     const auto &coinbaseTx = block.Vtx[0];
     ankerl::unordered_dense::set<BC::Script::CAddress> affectedAddresses;
     BC::Script::CAddress address;
-    for (size_t j = 0; j < coinbaseTx.TxOut.size(); j++, outOrdinal++) {
-      const BC::Script::CUnspentOutputInfo *outputInfo = outputInfoAt(outOrdinal);
+    for (size_t j = 0; j < coinbaseTx.TxOut.size(); j++) {
+      const BC::Script::CUnspentOutputInfo *outputInfo = outputInfoOf(coinbaseTx, j);
       if (outputInfo && BC::Script::extractAddress(*outputInfo, address)) {
         CAddrValue &delta = deltaMap[address];
         // A BIP30 repeat pays no one twice: its outputs replace the twin's coins
@@ -80,8 +78,8 @@ static void buildBlockDelta(const BC::Proto::CBlock &block,
       }
     }
 
-    for (size_t j = 0; j < tx.TxOut.size(); j++, outOrdinal++) {
-      const BC::Script::CUnspentOutputInfo *outputInfo = outputInfoAt(outOrdinal);
+    for (size_t j = 0; j < tx.TxOut.size(); j++) {
+      const BC::Script::CUnspentOutputInfo *outputInfo = outputInfoOf(tx, j);
       if (outputInfo && BC::Script::extractAddress(*outputInfo, address)) {
         CAddrValue &delta = deltaMap[address];
         delta.Received += unsignedAmount(outputInfo->Value);
@@ -104,20 +102,53 @@ bool AddrDb::queryTop(const std::string &index, size_t offset, size_t limit,
   return this->top(index, offset, limit, result);
 }
 
+template<dbengine::KvMergeSink<BC::Script::CAddress, CAddrValue> CSink>
+void AddrDb::walkBlock(const CBlockRef &ref, CSink &sink)
+{
+  for (const CAddrTouch &touch: ref.AddrTouches) {
+    CAddrValue delta;
+    delta.Received += touch.Received;
+    delta.Sent += touch.Sent;
+    delta.TxCount = 1;
+    delta.TxInCount = touch.InCount;
+    delta.TxOutCount = touch.OutCount;
+    // The coinbase
+    if (touch.TxIndex == 0) {
+      delta.Mined += touch.Received;
+      delta.MinedTxCount = 1;
+    }
+    sink.merge(touch.Address, delta);
+  }
+}
+
+std::unique_ptr<dbengine::CKvSegmentLayers<BC::Script::CAddress>> AddrDb::buildSegmentLayer(CBlockBatch batch, CParallelRunner &runner)
+{
+  return this->buildSegmentLayers(runner, batch.size(), AddrPrefixSkipBits,
+                                  [batch](size_t i) { return batch[i].AddrTouches.size(); },
+                                  [this, batch](size_t i, auto &sink) { walkBlock(batch[i], sink); });
+}
+
+namespace {
+// merge() of the live era as a sink of the walk
+struct CAddrLiveSink {
+  AddrDb &Db;
+  dbengine::CKvWriter<BC::Script::CAddress> &Writer;
+  void merge(const BC::Script::CAddress &address, const CAddrValue &delta) { Db.merge(Writer, address, delta); }
+};
+}
+
 void AddrDb::connect(CBlockBatch batch, BlockInMemoryIndex&, BlockDatabase&)
 {
-  dbengine::CKvWriter<BC::Script::CAddress> writer = liveWriter();
-  ankerl::unordered_dense::map<BC::Script::CAddress, CAddrValue> deltaMap;
-  for (const CBlockRef &ref: batch) {
-    if (ref.Block->Vtx.empty())
-      continue;
-
-    deltaMap.clear();
-    buildBlockDelta(*ref.Block, *ref.LinkedOutputs, *ref.ValidationData, deltaMap);
-
-    for (const auto &addr: deltaMap)
-      this->merge(writer, addr.first, addr.second);
+  if (segmentBatch(batch) && SegmentRunner_) {
+    auto layers = buildSegmentLayer(batch, *SegmentRunner_);
+    commitSegment(*layers, batch.back().Index->Header.GetHash());
+    return;
   }
+
+  dbengine::CKvWriter<BC::Script::CAddress> writer = liveWriter();
+  CAddrLiveSink sink{*this, writer};
+  for (const CBlockRef &ref: batch)
+    walkBlock(ref, sink);
   commit(writer, batch.back().Index->Header.GetHash());
 }
 

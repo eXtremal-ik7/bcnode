@@ -43,30 +43,48 @@ bool TxDbRef::initializeImpl(config4cpp::Configuration*)
   return true;
 }
 
+template<dbengine::KvSink<BC::Proto::TxHashTy> CSink>
+void TxDbRef::walkBlock(const CBlockRef &ref, CSink &sink)
+{
+  const BC::Proto::CBlock &block = *ref.Block;
+  const BC::Proto::CBlockValidationData &validationData = *ref.ValidationData;
+  assert(validationData.TxIds.size() == block.Vtx.size());
+
+  if (!txLayoutMatchesStored(block, validationData.TxLayout, ref.Index->SerializedBlockSize)) {
+    LOG_F(ERROR,
+          "TxDbRef: transaction layout of block %s does not add up to its stored size",
+          ref.Index->Header.GetHash().getHexLE().c_str());
+    return;
+  }
+
+  // A BIP30 repeat brings a coinbase this database already holds; see firstTx
+  for (size_t i = firstTx(validationData), ie = block.Vtx.size(); i != ie; i++) {
+    CLogData data;
+    data.Height = ref.Index->Height;
+    data.Index = i;
+    data.TxSpan = validationData.TxLayout[i];
+    sink.putNew(validationData.TxIds[i], &data, sizeof(data));
+  }
+}
+
+std::unique_ptr<dbengine::CKvSegmentLayers<BC::Proto::TxHashTy>> TxDbRef::buildSegmentLayer(CBlockBatch batch, CParallelRunner &runner)
+{
+  return SegmentWrites_.build(runner, batch.size(), engineShardsNum(), engineShardByPrefix(),
+                              [batch](size_t i) { return walkWeight(batch[i]); },
+                              [this, batch](size_t i, auto &sink) { walkBlock(batch[i], sink); });
+}
+
 void TxDbRef::connect(CBlockBatch batch, BlockInMemoryIndex&, BlockDatabase&)
 {
-  dbengine::CKvWriter<BC::Proto::TxHashTy> writer = liveWriter();
-  for (const CBlockRef &ref: batch) {
-    const BC::Proto::CBlock &block = *ref.Block;
-    const BC::Proto::CBlockValidationData &validationData = *ref.ValidationData;
-    assert(validationData.TxIds.size() == block.Vtx.size());
-
-    if (!txLayoutMatchesStored(block, validationData.TxLayout, ref.Index->SerializedBlockSize)) {
-      LOG_F(ERROR,
-            "TxDbRef: transaction layout of block %s does not add up to its stored size",
-            ref.Index->Header.GetHash().getHexLE().c_str());
-      continue;
-    }
-
-    // A BIP30 repeat brings a coinbase this database already holds; see firstTx
-    for (size_t i = firstTx(validationData), ie = block.Vtx.size(); i != ie; i++) {
-      CLogData data;
-      data.Height = ref.Index->Height;
-      data.Index = i;
-      data.TxSpan = validationData.TxLayout[i];
-      writer.putNew(validationData.TxIds[i], &data, sizeof(data));
-    }
+  if (segmentBatch(batch) && SegmentRunner_) {
+    auto layers = buildSegmentLayer(batch, *SegmentRunner_);
+    commitSegment(*layers, batch.back().Index->Header.GetHash());
+    return;
   }
+
+  dbengine::CKvWriter<BC::Proto::TxHashTy> writer = liveWriter();
+  for (const CBlockRef &ref: batch)
+    walkBlock(ref, writer);
   commit(writer, batch.back().Index->Header.GetHash());
 }
 

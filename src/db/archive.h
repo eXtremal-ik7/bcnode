@@ -32,6 +32,10 @@ public:
     CSegment *Segment = nullptr;
     uint32_t FirstHeight = 0;
     size_t Pending = 0;   // ConnectMutex_
+    // Filled by submit() when a database reads address touches: the touches by block, and the
+    // refs that point at them - Batch is these from there on
+    std::vector<std::vector<CAddrTouch>> AddrTouches;
+    std::vector<CBlockRef> Refs;
   };
 
   ~Archive();
@@ -40,6 +44,7 @@ public:
             BC::Common::ChainParams &chainParams,
             BC::DB::Storage &storage,
             CBlockPipeline &pipeline,
+            CParallelRunner &runner,
             const CBlockPipeline::CParams &params,
             const std::filesystem::path &dataDir,
             const std::filesystem::path &utxoPath,
@@ -71,6 +76,9 @@ public:
   // chew - the catch-up prepares the next batch between these two calls
   void submit(CConnectTask &task);
   void wait(CConnectTask &task);
+  // The same pair over the archive's own task, for a feeder with one batch in flight
+  void submit(CBlockBatch batch, BlockInMemoryIndex &blockIndex, BlockDatabase &blockDb);
+  void wait() { wait(ConnectTask_); }
 
   // Where a database wakes up: everything below is already in it, so it gets
   // the tail of the batch and nothing else. UINT32_MAX skips it entirely, and
@@ -122,6 +130,11 @@ public:
       worker.join();
   }
 
+  void setAutoCompaction(bool enabled) {
+    for (auto &db: AllDb_)
+      db->setAutoCompaction(enabled);
+  }
+
   // Off by default: a node a few blocks behind must not compact its whole
   // archive at startup. Benchmarks and rescans turn it on to see honest numbers
   bool compactAfterSync() const { return CompactAfterSync_; }
@@ -140,6 +153,8 @@ private:
   void startConnectWorkers();
   void connectWorker(size_t slot);
   void connectSlot(size_t slot, CConnectTask &task);
+  // What the databases share is built once, before any of them takes the batch
+  void buildAddrTouches(CConnectTask &task);
 
 private:
   std::vector<std::unique_ptr<BC::DB::BaseInterface>> AllDb_;
@@ -156,6 +171,12 @@ private:
   std::condition_variable ConnectDoneCv_;
   bool ConnectStop_ = false;
   bool CompactAfterSync_ = false;
+
+  // The pool of the waves: the common work here and the segment layers of the databases
+  CParallelRunner *Runner_ = nullptr;
+  bool NeedAddrTouches_ = false;
+  // The task of connect(): kept, so the touches of a batch reuse the memory of the previous one
+  CConnectTask ConnectTask_;
 
 public:
   // Handlers

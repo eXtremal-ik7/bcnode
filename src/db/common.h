@@ -10,6 +10,7 @@
 // separate menu - queries.h - and nothing here knows about it
 
 #include "common/blockDataBase.h"
+#include "BC/script.h"
 
 #include "config4cpp/Configuration.h"
 #include <filesystem>
@@ -18,8 +19,23 @@
 #include <string>
 #include <vector>
 
+class CParallelRunner;
+
 namespace BC {
 namespace DB {
+
+// What one transaction did to one address, its inputs and outputs folded: the address
+// databases all start from this, so it is built once per block before any of them connects it.
+// A coinbase is TxIndex 0; one that repeats an earlier coinbase (BIP30) pays nobody twice and
+// comes with no money and no outputs
+struct CAddrTouch {
+  BC::Script::CAddress Address;
+  uint32_t TxIndex;
+  uint32_t InCount;
+  uint32_t OutCount;
+  BC::Proto::BalanceType Received;
+  BC::Proto::BalanceType Sent;
+};
 
 // One block as a database sees it: the index and the three parsed pieces the
 // walk reads. Pointers, because these live in an array. The index is not const
@@ -30,6 +46,8 @@ struct CBlockRef {
   const BC::Proto::CBlock *Block = nullptr;
   const BC::Proto::CBlockLinkedOutputs *LinkedOutputs = nullptr;
   const BC::Proto::CBlockValidationData *ValidationData = nullptr;
+  // In transaction order; filled by the archive when a database of it asks (needsAddrTouches)
+  std::span<const CAddrTouch> AddrTouches = {};
 };
 
 // The unit of a connect: blocks in chain order, applied as one operation, so
@@ -37,6 +55,17 @@ struct CBlockRef {
 // batch of one. A disconnect has no such unit and takes a single block: it
 // walks down a fork of unknown depth, a block at a time, off the hot path
 using CBlockBatch = std::span<const CBlockRef>;
+
+// A batch that becomes a layer of its own, built by a wave; a block connected on its own goes
+// to the live era
+static inline bool segmentBatch(CBlockBatch batch) { return batch.size() > 1; }
+
+// The type of an address is its first byte and takes the low bits of it: the high ones are
+// zero in every key and not worth a partition
+static constexpr unsigned AddrPrefixSkipBits = 4;
+
+// How much of a batch's walk a block is
+static inline uint64_t walkWeight(const CBlockRef &ref) { return ref.Index->SerializedBlockSize; }
 
 // What a database is to the chain: open it, tell it where the chain went, ask
 // it to write. How it holds the window in between - published views, see
@@ -64,6 +93,12 @@ public:
 
   virtual void *interface(int interface) = 0;
 
+  // The pool the database builds its segment layers on; none - every connect fills the live era
+  virtual void setSegmentRunner(CParallelRunner*) {}
+
+  // Whether connect reads CBlockRef::AddrTouches
+  virtual bool needsAddrTouches() const { return false; }
+
   // Windows attached but not flushed yet, over the admission limit: attach
   // cannot refuse, so whoever feeds connects must ask this before starting work
   virtual bool pipelineFull() const { return false; }
@@ -80,6 +115,9 @@ public:
   // Wait out the work the writes left owing: until the backend has worked it
   // off, a speed measured over them counts bytes nobody finished writing
   virtual void settle() = 0;
+
+  // Off over a sync from the disk, see Storage::holdCompaction
+  virtual void setAutoCompaction(bool) {}
 };
 
 // The value of an output in the form the balance accumulators take. Bitcoin's shape keeps a

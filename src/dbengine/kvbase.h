@@ -15,10 +15,10 @@
 //   static void pack(const void *data, size_t size, xmstream &out);
 //   static bool unpack(const void *data, size_t size, xvector<uint8_t> &out);
 
+#include "dbengine/kvsegment.h"
 #include "dbengine/kvstore.h"
 #include "common/xvector.h"
 #include "p2putils/xmstream.h"
-#include <rocksdb/sst_file_writer.h>
 #include <type_traits>
 
 namespace dbengine {
@@ -33,97 +33,7 @@ public:
   ~CKvBase() override { this->Engine_.shutdown(); }
 
 protected:
-  // A flush batch of at least this many records goes to the disk as an SST of its own, ingested,
-  // instead of through the memtable; zero keeps every batch in the memtable
-  size_t DirectSstMinRecords_ = 0;
-
-  // Where a fold's rows go, in memcmp order: a write batch into the memtable, or - for a batch
-  // big enough to be worth a file - an SST written beside the shard and ingested whole. That skips
-  // the skiplist inserts, the flusher's biggest cost, and leaves the merge to the compaction,
-  // which runs on the background pool
-  class CSortedSink {
-  public:
-    CSortedSink(CKvBase &base, rocksdb::DB *db, size_t records, size_t bytesBound, const BaseBlob<256> &stamp) :
-        Base_(base), Db_(db), Stamp_(stamp) {
-      if (!base.DirectSstMinRecords_ || records < base.DirectSstMinRecords_) {
-        Batch_.reset(new rocksdb::WriteBatch(bytesBound));
-        Base_.putStamp(*Batch_, stamp);
-        return;
-      }
-
-      // An ingested file goes to the top of the tree and lives until the first compaction, like
-      // a flushed memtable: not compressed, the same as level 0
-      rocksdb::Options options = db->GetOptions();
-      options.compression = rocksdb::kNoCompression;
-      options.compression_per_level.clear();
-      options.bottommost_compression = rocksdb::kDisableCompressionOption;
-      Sst_.reset(new rocksdb::SstFileWriter(rocksdb::EnvOptions(), options));
-      Path_ = db->GetName() + "/ingest-" + std::to_string(base.SstSeq_.fetch_add(1, std::memory_order_relaxed)) + ".sst";
-      check(Sst_->Open(Path_));
-    }
-
-    void put(const rocksdb::Slice &key, const rocksdb::Slice &value) {
-      if (Batch_) {
-        Batch_->Put(key, value);
-      } else {
-        stampBefore(key);
-        check(Sst_->Put(key, value));
-      }
-    }
-
-    void del(const rocksdb::Slice &key) {
-      if (Batch_) {
-        Batch_->Delete(key);
-      } else {
-        stampBefore(key);
-        check(Sst_->Delete(key));
-      }
-    }
-
-    void finish() {
-      if (Batch_) {
-        Base_.writeBatch(Db_, *Batch_);
-        return;
-      }
-      if (!StampWritten_)
-        writeStamp();
-      check(Sst_->Finish());
-      // The file carries the stamp, so data and position land as one ingestion
-      rocksdb::IngestExternalFileOptions options;
-      options.move_files = true;
-      options.allow_global_seqno = true;
-      options.allow_blocking_flush = true;
-      check(Db_->IngestExternalFile({Path_}, options));
-    }
-
-  private:
-    // The stamp is a row like any other in a file: it goes where its key sorts
-    void stampBefore(const rocksdb::Slice &key) {
-      if (!StampWritten_ && rocksdb::Slice(StampKey).compare(key) < 0)
-        writeStamp();
-    }
-
-    void writeStamp() {
-      check(Sst_->Put(rocksdb::Slice(StampKey), rocksdb::Slice(reinterpret_cast<const char*>(Stamp_.begin()), sizeof(BaseBlob<256>))));
-      StampWritten_ = true;
-    }
-
-    void check(const rocksdb::Status &status) {
-      if (!status.ok())
-        LOG_F(FATAL, "%s: direct SST write failed: %s", Base_.Name_.c_str(), status.ToString().c_str());
-    }
-
-    static constexpr const char *StampKey = "stamp";
-    CKvBase &Base_;
-    rocksdb::DB *Db_;
-    const BaseBlob<256> &Stamp_;
-    std::unique_ptr<rocksdb::WriteBatch> Batch_;
-    std::unique_ptr<rocksdb::SstFileWriter> Sst_;
-    std::string Path_;
-    bool StampWritten_ = false;
-  };
-
-  std::atomic<uint64_t> SstSeq_{0};
+  using CSortedSink = typename CKvStore<CKey>::CSortedSink;
 
   // The published revision and nothing else. One guard per call for now: the
   // wave and the prefetch each holding one per pass is a pipeline change
@@ -142,150 +52,187 @@ protected:
     }
   }
 
-  // One sealed layer, one batch, in memcmp order of keys (what the memtable
-  // insert hint wants): the newest record per key goes as a Put, a tombstone
-  // that may exist below as a Delete, a pair born and died here not at all
   void writeLayer(rocksdb::DB *db, size_t shardIndex, const CLayer<CKey> *layer, const BaseBlob<256> &stamp) final {
-    layer->buildScattered();
-
-    CSortedSink sink(*this, db, layer->used(), layer->BatchBytesBound + 64, stamp);
-    xmstream packed;
-
-    size_t written = 0;
-    size_t annihilated = 0;
-    for (size_t b = 0; b < KvScatterBuckets && !layer->Scattered.empty(); b++) {
-      if (!layer->sorted()) // a sorted layer is in order already, and its readers search Scattered
-        kvSortBucket(layer->Scattered, layer->Bounds, b);
-      const uint32_t total = static_cast<uint32_t>(layer->Scattered.size());
-      for (uint32_t k = b ? layer->Bounds[b - 1] : 0, end = layer->Bounds[b]; k < end; k++) {
-        if (k + KvPrefetchDistance < total) {
-          const CKvSortedRef<CKey> &ahead = layer->Scattered[k + KvPrefetchDistance];
-          kvPrefetch(ahead.Entry);
-          kvPrefetch(ahead.Key);
-        }
-        const CKvSortedRef<CKey> &ref = layer->Scattered[k];
-        const CGenRecord *rec = static_cast<const CGenRecord*>(ref.Entry);
-
-        rocksdb::Slice keySlice(reinterpret_cast<const char*>(ref.Key), sizeof(CKey));
-        if (!rec->tombstone()) {
-          if constexpr (std::is_void_v<CValueCodec>) {
-            sink.put(keySlice, rocksdb::Slice(static_cast<const char*>(rec->payload()), rec->size()));
-          } else {
-            packed.reset();
-            CValueCodec::pack(rec->payload(), rec->size(), packed);
-            sink.put(keySlice, rocksdb::Slice(packed.data<const char>(), packed.sizeOf()));
-          }
-          written++;
-        } else if (rec->mayExistBelow()) {
-          sink.del(keySlice);
-          written++;
-        } else {
-          // born and died without the disk ever hearing about it
-          annihilated++;
-        }
-      }
-    }
-
-    sink.finish();
-    LOG_F(1, "%s: shard %zu flushed %zu records, %zu pairs annihilated, %zu MB",
-          this->Name_.c_str(), shardIndex, written, annihilated, layer->Bytes >> 20);
+    writeFolded(db, shardIndex, &layer, 1, stamp);
   }
 
-  // Several sealed layers, oldest first, as one batch: bucket by bucket, a merge of their sorted
-  // runs. The newest version of a key decides; a tombstone reaches the disk only when the oldest
-  // version in the window admits the key below it - the rule of one layer, stretched over the
-  // window, so a pair made in one layer and ended in a later one costs nothing
   void writeLayers(rocksdb::DB *db, size_t shardIndex, const CLayer<CKey> *const *layers, size_t count) final {
-    if (count == 1) {
-      writeLayer(db, shardIndex, layers[0], layers[0]->Stamp);
-      return;
-    }
+    writeFolded(db, shardIndex, layers, count, layers[count - 1]->Stamp);
+  }
 
+private:
+  // Sealed layers, oldest first, as one batch in memcmp order of keys - what the memtable insert
+  // hint and a file want. The newest version of a key decides: a Put, or for a tombstone a Delete
+  // - but only when the oldest version here admits the key below it, so a pair made in one layer
+  // and ended in a later one costs nothing
+  void writeFolded(rocksdb::DB *db, size_t shardIndex, const CLayer<CKey> *const *layers, size_t count, const BaseBlob<256> &stamp) {
+    size_t records = 0;
     size_t bound = 64;
     for (size_t k = 0; k < count; k++) {
       layers[k]->buildScattered();
+      records += layers[k]->used();
       bound += layers[k]->BatchBytesBound;
     }
-    size_t records = 0;
-    for (size_t k = 0; k < count; k++)
-      records += layers[k]->used();
-    CSortedSink sink(*this, db, records, bound, layers[count - 1]->Stamp);
+    CSortedSink sink(*this, db, records, bound, stamp);
     xmstream packed;
 
-    struct CRun {
-      const CKvSortedRef<CKey> *It;
-      const CKvSortedRef<CKey> *End;
-    };
-    std::vector<CRun> runs(count);
     size_t written = 0;
     size_t annihilated = 0;
-    for (size_t b = 0; b < KvScatterBuckets; b++) {
-      for (size_t k = 0; k < count; k++) {
-        const CLayer<CKey> *layer = layers[k];
-        if (layer->Scattered.empty()) {
-          runs[k] = CRun{nullptr, nullptr};
-          continue;
-        }
-        if (!layer->sorted())
-          kvSortBucket(layer->Scattered, layer->Bounds, b);
-        runs[k] = CRun{layer->Scattered.data() + (b ? layer->Bounds[b - 1] : 0), layer->Scattered.data() + layer->Bounds[b]};
-      }
-
-      for (;;) {
-        // The smallest key at the heads; the oldest and the newest layer holding it
-        const CKvSortedRef<CKey> *head = nullptr;
-        for (size_t k = 0; k < count; k++) {
-          if (runs[k].It == runs[k].End)
-            continue;
-          const CKvSortedRef<CKey> *ref = runs[k].It;
-          if (!head || ref->Prefix < head->Prefix || (ref->Prefix == head->Prefix && memcmp(ref->Key, head->Key, sizeof(CKey)) < 0))
-            head = ref;
-        }
-        if (!head)
-          break;
-
-        const CGenRecord *oldest = nullptr;
-        const CGenRecord *newest = nullptr;
-        const CKey *key = head->Key;
-        const uint64_t prefix = head->Prefix;
-        for (size_t k = 0; k < count; k++) {
-          const CKvSortedRef<CKey> *ref = runs[k].It;
-          if (ref == runs[k].End || ref->Prefix != prefix || memcmp(ref->Key, key, sizeof(CKey)) != 0)
-            continue;
-          const CGenRecord *rec = static_cast<const CGenRecord*>(ref->Entry);
-          if (!oldest)
-            oldest = rec;
-          newest = rec;
-          runs[k].It++;
-          if (runs[k].It + KvPrefetchDistance < runs[k].End) {
-            kvPrefetch(runs[k].It[KvPrefetchDistance].Entry);
-            kvPrefetch(runs[k].It[KvPrefetchDistance].Key);
-          }
-        }
-
-        rocksdb::Slice keySlice(reinterpret_cast<const char*>(key), sizeof(CKey));
-        if (!newest->tombstone()) {
-          if constexpr (std::is_void_v<CValueCodec>) {
-            sink.put(keySlice, rocksdb::Slice(static_cast<const char*>(newest->payload()), newest->size()));
-          } else {
-            packed.reset();
-            CValueCodec::pack(newest->payload(), newest->size(), packed);
-            sink.put(keySlice, rocksdb::Slice(packed.data<const char>(), packed.sizeOf()));
-          }
-          written++;
-        } else if (oldest->mayExistBelow()) {
-          sink.del(keySlice);
-          written++;
+    kvForEachKey(layers, count, [&](const CKey *key, const CGenRecord *const *recs, size_t n) {
+      const CGenRecord *oldest = recs[0];
+      const CGenRecord *newest = recs[n - 1];
+      rocksdb::Slice keySlice(reinterpret_cast<const char*>(key), sizeof(CKey));
+      if (!newest->tombstone()) {
+        if constexpr (std::is_void_v<CValueCodec>) {
+          sink.put(keySlice, rocksdb::Slice(static_cast<const char*>(newest->payload()), newest->size()));
         } else {
-          annihilated++;
+          packed.reset();
+          CValueCodec::pack(newest->payload(), newest->size(), packed);
+          sink.put(keySlice, rocksdb::Slice(packed.data<const char>(), packed.sizeOf()));
         }
+        written++;
+      } else if (oldest->mayExistBelow()) {
+        sink.del(keySlice);
+        written++;
+      } else {
+        // born and died without the disk ever hearing about it
+        annihilated++;
       }
-    }
+    });
 
     sink.finish();
     LOG_F(1, "%s: shard %zu flushed %zu layers, %zu records, %zu pairs annihilated",
           this->Name_.c_str(), shardIndex, count, written, annihilated);
   }
+};
+
+// The segment layers of a key-value store whose values are plain records of one size. The sink
+// has the verbs of CKvWriter, so one walk of a block fills either the live era or a segment
+template<typename CKey, typename CValue>
+class CKvSegmentWrites {
+public:
+  struct COp {
+    uint32_t Flags;
+    CValue Value;
+  };
+  using CBuilder = CKvSegmentBuilder<CKey, COp>;
+
+  class CSink {
+  public:
+    explicit CSink(typename CBuilder::CSink &sink) : Sink_(sink) {}
+    void putNew(const CKey &key, const void *data, size_t size) { put(key, data, size, 0); }
+    void putRestore(const CKey &key, const void *data, size_t size) { put(key, data, size, CGenRecord::MayExistBelowFlag); }
+    void erase(const CKey &key) {
+      COp op;
+      op.Flags = CGenRecord::TombstoneFlag;
+      memset(static_cast<void*>(&op.Value), 0, sizeof(CValue));
+      Sink_.add(key, op);
+    }
+
+  private:
+    void put(const CKey &key, const void *data, [[maybe_unused]] size_t size, uint32_t flags) {
+      assert(size == sizeof(CValue));
+      COp op;
+      op.Flags = flags;
+      memcpy(static_cast<void*>(&op.Value), data, sizeof(CValue));
+      Sink_.add(key, op);
+    }
+
+    typename CBuilder::CSink &Sink_;
+  };
+
+  // The last write of a key wins. May-exist-below as the live era keeps it: a tombstone with
+  // nothing before it here, or any write that admitted layers below
+  struct CFold {
+    using CRef = typename CBuilder::CRef;
+    static size_t size(const CRef *run, size_t count) {
+      return (run[count - 1].Entry->Op.Flags & CGenRecord::TombstoneFlag) ? 0 : sizeof(CValue);
+    }
+    static uint32_t flags(const CRef *run, size_t count) {
+      bool mayExistBelow = (run[0].Entry->Op.Flags & CGenRecord::TombstoneFlag) != 0;
+      for (size_t i = 0; i < count; i++)
+        mayExistBelow |= (run[i].Entry->Op.Flags & CGenRecord::MayExistBelowFlag) != 0;
+      return (run[count - 1].Entry->Op.Flags & CGenRecord::TombstoneFlag) | (mayExistBelow ? CGenRecord::MayExistBelowFlag : 0);
+    }
+    static void write(void *dst, const CRef *run, size_t count) {
+      const COp &last = run[count - 1].Entry->Op;
+      if (!(last.Flags & CGenRecord::TombstoneFlag))
+        memcpy(dst, &last.Value, sizeof(CValue));
+    }
+  };
+
+  // walk(unit, sink): the writes of a unit; weight(unit): its share of the walk
+  template<std::invocable<size_t> CWeight, std::invocable<size_t, CSink&> CWalk>
+  std::unique_ptr<CKvSegmentLayers<CKey>> build(CParallelRunner &runner, size_t unitsNum, size_t shardsNum, bool shardByPrefix,
+                                               CWeight &&weight, CWalk &&walk) {
+    return Builder_.build(runner, unitsNum, shardsNum, shardByPrefix, 0, weight,
+                          [&walk](size_t unit, typename CBuilder::CSink &raw) {
+      CSink sink(raw);
+      walk(unit, sink);
+    }, CFold());
+  }
+
+private:
+  CBuilder Builder_;
+};
+
+// The same for values of any size: the walk copies a value to the bytes of its chunk
+template<typename CKey>
+class CKvSegmentBlobWrites {
+public:
+  struct COp {
+    const void *Data;
+    uint32_t Size;
+    uint32_t Flags;
+  };
+  using CBuilder = CKvSegmentBuilder<CKey, COp>;
+
+  class CSink {
+  public:
+    explicit CSink(typename CBuilder::CSink &sink) : Sink_(sink) {}
+    void putNew(const CKey &key, const void *data, size_t size) { put(key, data, size, 0); }
+    void putRestore(const CKey &key, const void *data, size_t size) { put(key, data, size, CGenRecord::MayExistBelowFlag); }
+    void erase(const CKey &key) { Sink_.add(key, COp{nullptr, 0, CGenRecord::TombstoneFlag}); }
+
+  private:
+    void put(const CKey &key, const void *data, size_t size, uint32_t flags) {
+      void *copy = Sink_.alloc(size);
+      memcpy(copy, data, size);
+      Sink_.add(key, COp{copy, static_cast<uint32_t>(size), flags});
+    }
+
+    typename CBuilder::CSink &Sink_;
+  };
+
+  // As CKvSegmentWrites::CFold: the last write wins
+  struct CFold {
+    using CRef = typename CBuilder::CRef;
+    static size_t size(const CRef *run, size_t count) { return run[count - 1].Entry->Op.Size; }
+    static uint32_t flags(const CRef *run, size_t count) {
+      bool mayExistBelow = (run[0].Entry->Op.Flags & CGenRecord::TombstoneFlag) != 0;
+      for (size_t i = 0; i < count; i++)
+        mayExistBelow |= (run[i].Entry->Op.Flags & CGenRecord::MayExistBelowFlag) != 0;
+      return (run[count - 1].Entry->Op.Flags & CGenRecord::TombstoneFlag) | (mayExistBelow ? CGenRecord::MayExistBelowFlag : 0);
+    }
+    static void write(void *dst, const CRef *run, size_t count) {
+      const COp &last = run[count - 1].Entry->Op;
+      memcpy(dst, last.Data, last.Size);
+    }
+  };
+
+  // walk(unit, sink): the writes of a unit; weight(unit): its share of the walk
+  template<std::invocable<size_t> CWeight, std::invocable<size_t, CSink&> CWalk>
+  std::unique_ptr<CKvSegmentLayers<CKey>> build(CParallelRunner &runner, size_t unitsNum, size_t shardsNum, bool shardByPrefix,
+                                               CWeight &&weight, CWalk &&walk) {
+    return Builder_.build(runner, unitsNum, shardsNum, shardByPrefix, 0, weight,
+                          [&walk](size_t unit, typename CBuilder::CSink &raw) {
+      CSink sink(raw);
+      walk(unit, sink);
+    }, CFold());
+  }
+
+private:
+  CBuilder Builder_;
 };
 
 }

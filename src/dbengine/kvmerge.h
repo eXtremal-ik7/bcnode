@@ -30,13 +30,19 @@
 // merge() commutative/associative, negate() gives the inverse delta for
 // disconnect.
 
+#include "dbengine/kvsegment.h"
 #include "dbengine/kvstore.h"
 
 #include "thirdparty/ankerl/unordered_dense.h"
 
 #include <chrono>
+#include <limits>
 
 namespace dbengine {
+
+// What the walk of a merge database writes to: the deltas of keys, summed by whoever takes them
+template<typename T, typename CKey, typename CValue>
+concept KvMergeSink = requires(T &sink, const CKey &key, const CValue &delta) { sink.merge(key, delta); };
 
 template<typename CKey, typename CValue>
 class CKvMergeBase : public CKvStore<CKey> {
@@ -69,6 +75,15 @@ private:
   // scan answers top() without going back to the data family. The key is
   // built by buildIndexRowKey - its size varies with the index's Width
   static constexpr size_t IndexRowKeyMax = sizeof(UInt<128>) + sizeof(CKey);
+
+  // A row of an index on its way to the disk: put with the value of a key of the flush, or deleted
+  struct CIndexRow {
+    static constexpr uint32_t NoValue = std::numeric_limits<uint32_t>::max();
+    uint8_t Key[IndexRowKeyMax];
+    uint32_t KeySize;
+    uint32_t Value;
+    rocksdb::Slice key() const { return rocksdb::Slice(reinterpret_cast<const char*>(Key), KeySize); }
+  };
 
   // The metric at the index's width: bytes past it are zero, so in-memory
   // ordering and arithmetic agree with the stored key bytes exactly. A value
@@ -186,31 +201,47 @@ public:
     if (DeferredIndexes_.empty())
       return true;
 
+    // The scan below reads the data merged, not file by file: what the sync left is worked off first
     this->flush();
+    this->settle();
     std::vector<const CActiveIndex*> forBuild;
     for (const auto &index: DeferredIndexes_)
       forBuild.push_back(&index);
 
+    // A shard is a database of its own, so the scans share nothing and run side by side
+    std::atomic<bool> ok = true;
+    std::vector<std::thread> workers;
     for (size_t shardIndex = 0; shardIndex < this->BaseCfg_.ShardsNum; shardIndex++) {
-      rocksdb::DB *storage = this->OnDiskStorage_[shardIndex].get();
-      for (auto &index: DeferredIndexes_) {
-        index.Cf[shardIndex] = this->createColumnFamily(shardIndex, indexCfName(index.Def.Name));
-        if (!index.Cf[shardIndex])
-          return false;
-      }
-      if (!buildIndexes(shardIndex, forBuild))
-        return false;
-      // Same order as the transition above: the marker must not outlive the
-      // rows it vouches for, and both the scan and the write are idempotent
-      if (!this->flushColumnFamilies(shardIndex))
-        return false;
-      if (!storage->Put(rocksdb::WriteOptions(), rocksdb::Slice("xcfg"), rocksdb::Slice(DeferredCfg_)).ok())
-        return false;
+      workers.emplace_back([this, shardIndex, &forBuild, &ok]() {
+        if (!buildShardIndexes(shardIndex, forBuild))
+          ok = false;
+      });
     }
+    for (auto &worker: workers)
+      worker.join();
+    if (!ok)
+      return false;
 
     ActiveIndexes_.swap(DeferredIndexes_);
     DeferredIndexes_.clear();
     return true;
+  }
+
+  // The deferred indexes of one shard: families, rows, then the marker
+  bool buildShardIndexes(size_t shardIndex, const std::vector<const CActiveIndex*> &forBuild) {
+    rocksdb::DB *storage = this->OnDiskStorage_[shardIndex].get();
+    for (auto &index: DeferredIndexes_) {
+      index.Cf[shardIndex] = this->createColumnFamily(shardIndex, indexCfName(index.Def.Name));
+      if (!index.Cf[shardIndex])
+        return false;
+    }
+    if (!buildIndexes(shardIndex, forBuild))
+      return false;
+    // Same order as the transition below: the marker must not outlive the
+    // rows it vouches for, and both the scan and the write are idempotent
+    if (!this->flushColumnFamilies(shardIndex))
+      return false;
+    return storage->Put(rocksdb::WriteOptions(), rocksdb::Slice("xcfg"), rocksdb::Slice(DeferredCfg_)).ok();
   }
 
   bool initializeImpl(config4cpp::Configuration *cfg) final {
@@ -347,6 +378,42 @@ public:
     });
   }
 
+  // The segment side of merge(): a layer built by waves, the deltas of a key summed the way the
+  // live era folds them at insert
+  using CSegmentBuilder = CKvSegmentBuilder<CKey, CValue>;
+
+  class CSegmentSink {
+  public:
+    explicit CSegmentSink(typename CSegmentBuilder::CSink &sink) : Sink_(sink) {}
+    void merge(const CKey &key, const CValue &delta) { Sink_.add(key, delta); }
+
+  private:
+    typename CSegmentBuilder::CSink &Sink_;
+  };
+
+  struct CSegmentFold {
+    using CRef = typename CSegmentBuilder::CRef;
+    static size_t size(const CRef*, size_t) { return sizeof(CValue); }
+    static uint32_t flags(const CRef*, size_t) { return 0; }
+    static void write(void *dst, const CRef *run, size_t count) {
+      CValue value = run[0].Entry->Op;
+      for (size_t i = 1; i < count; i++)
+        value.merge(run[i].Entry->Op);
+      memcpy(dst, &value, sizeof(CValue));
+    }
+  };
+
+  // walk(unit, sink): the deltas of a unit; weight(unit): its share of the walk
+  template<std::invocable<size_t> CWeight, std::invocable<size_t, CSegmentSink&> CWalk>
+  std::unique_ptr<CKvSegmentLayers<CKey>> buildSegmentLayers(CParallelRunner &runner, size_t unitsNum, unsigned prefixSkipBits,
+                                                            CWeight &&weight, CWalk &&walk) {
+    return SegmentBuilder_.build(runner, unitsNum, this->engineShardsNum(), this->engineShardByPrefix(), prefixSkipBits, weight,
+                                 [&walk](size_t unit, typename CSegmentBuilder::CSink &raw) {
+      CSegmentSink sink(raw);
+      walk(unit, sink);
+    }, CSegmentFold());
+  }
+
   // Disk row plus every layer of the revision, in any order - that is what
   // commutativity buys. A null result means the key has no row at all
   bool find(const CKey &key, CValue &value) const {
@@ -428,43 +495,48 @@ protected:
     RegisteredIndexes_.push_back(CIndexDef{name, width, extract});
   }
 
-  // One sealed layer, one batch in memcmp order of keys: the newest record
-  // per key is the cumulative delta of the whole layer - one operand per key,
-  // the fold is just dropping the identities
   void writeLayer(rocksdb::DB *db, size_t shardIndex, const CLayer<CKey> *layer, const BaseBlob<256> &stamp) final {
-    layer->buildScattered();
-
-    std::vector<std::pair<const CKey*, CValue>> folded;
-    folded.reserve(layer->used());
-    for (size_t b = 0; b < KvScatterBuckets && !layer->Scattered.empty(); b++) {
-      kvSortBucket(layer->Scattered, layer->Bounds, b);
-      for (uint32_t k = b ? layer->Bounds[b - 1] : 0, end = layer->Bounds[b]; k < end; k++) {
-        const CKvSortedRef<CKey> &ref = layer->Scattered[k];
-        const CValue &value = *static_cast<const CValue*>(static_cast<const CGenRecord*>(ref.Entry)->payload());
-        // a delta that cancelled out is the identity operand: not written
-        if (!value.isNull())
-          folded.emplace_back(ref.Key, value);
-      }
-    }
-
-    flushFolded(db, shardIndex, folded, stamp);
+    flushFolded(db, shardIndex, foldLayers(&layer, 1), stamp);
   }
 
+  void writeLayers(rocksdb::DB *db, size_t shardIndex, const CLayer<CKey> *const *layers, size_t count) final {
+    flushFolded(db, shardIndex, foldLayers(layers, count), layers[count - 1]->Stamp);
+  }
 
 private:
+  using CFolded = std::vector<std::pair<const CKey*, CValue>>;
+
+  // The deltas of sealed layers in memcmp order of keys, those of one key summed. A sum that
+  // cancelled out is the identity operand: not written
+  static CFolded foldLayers(const CLayer<CKey> *const *layers, size_t count) {
+    size_t records = 0;
+    for (size_t k = 0; k < count; k++)
+      records += layers[k]->used();
+    CFolded folded;
+    folded.reserve(records);
+    kvForEachKey(layers, count, [&folded](const CKey *key, const CGenRecord *const *recs, size_t n) {
+      CValue value = *static_cast<const CValue*>(recs[0]->payload());
+      for (size_t i = 1; i < n; i++)
+        value.merge(*static_cast<const CValue*>(recs[i]->payload()));
+      if (!value.isNull())
+        folded.emplace_back(key, value);
+    });
+    return folded;
+  }
+
   // Disk half of the flush: folded deltas in key order become a merge operand
   // each - or a materialized RMW when an index needs the old value
   void flushFolded(rocksdb::DB *db,
                    size_t shardIndex,
-                   const std::vector<std::pair<const CKey*, CValue>> &folded,
+                   const CFolded &folded,
                    const BaseBlob<256> &stamp) {
     rocksdb::ColumnFamilyHandle *dataCf = DataCf_[shardIndex];
 
     // Reserved once: without it the batch string of a whole layer doubles
     // its way up through a few hundred MB of memcpy
-    rocksdb::WriteBatch batch(64 + folded.size() * (sizeof(CKey) + sizeof(CValue) + 16
-                              + ActiveIndexes_.size() * 2 * (IndexRowKeyMax + sizeof(CValue) + 16)));
-    this->putStamp(batch, stamp);
+    typename CKvStore<CKey>::CSortedSink sink(*this, db, folded.size(),
+                                              64 + folded.size() * (sizeof(CKey) + sizeof(CValue) + 16
+                                              + ActiveIndexes_.size() * 2 * (IndexRowKeyMax + sizeof(CValue) + 16)), stamp);
 
     // The key of the layer is the key of the row: no prefix to prepend, so the
     // slices point straight into the layer
@@ -477,7 +549,7 @@ private:
       // No indexes: the folded delta goes to the backend as a merge operand,
       // no reads at all
       for (size_t i = 0; i < folded.size(); i++)
-        batch.Merge(dataCf, keySlices[i], rocksdb::Slice(reinterpret_cast<const char*>(&folded[i].second), sizeof(CValue)));
+        sink.merge(dataCf, keySlices[i], rocksdb::Slice(reinterpret_cast<const char*>(&folded[i].second), sizeof(CValue)));
     } else if (!folded.empty()) {
       // RMW: index row replacement needs the old value anyway, so the base row
       // is written materialized too (and deleted when it folds to the identity).
@@ -488,6 +560,11 @@ private:
       db->MultiGet(rocksdb::ReadOptions(), dataCf, keySlices.size(),
                    keySlices.data(), oldValues.data(), readResult.data(),
                    /*sorted_input=*/true);
+
+      // The rows of an index come out in the order of the data keys, and its family wants them
+      // in its own: gathered here, sorted below
+      std::vector<CValue> newValues(folded.size());
+      std::vector<std::vector<CIndexRow>> indexRows(ActiveIndexes_.size());
       for (size_t i = 0; i < folded.size(); i++) {
         CValue oldValue;
         bool hadValue = readResult[i].ok() && oldValues[i].size() == sizeof(CValue);
@@ -496,16 +573,18 @@ private:
         // Merge-era operands can fold to a zero row, it has no index rows
         bool hadRow = hadValue && !oldValue.isNull();
 
-        CValue newValue = oldValue;
+        CValue &newValue = newValues[i];
+        newValue = oldValue;
         newValue.merge(folded[i].second);
         bool hasRow = !newValue.isNull();
 
         if (hasRow)
-          batch.Put(dataCf, keySlices[i], rocksdb::Slice(reinterpret_cast<const char*>(&newValue), sizeof(CValue)));
+          sink.put(dataCf, keySlices[i], rocksdb::Slice(reinterpret_cast<const char*>(&newValue), sizeof(CValue)));
         else
-          batch.Delete(dataCf, keySlices[i]);
+          sink.del(dataCf, keySlices[i]);
 
-        for (const auto &index: ActiveIndexes_) {
+        for (size_t n = 0; n < ActiveIndexes_.size(); n++) {
+          const CActiveIndex &index = ActiveIndexes_[n];
           UInt<128> oldMetric = metricOf(index.Def, oldValue);
           UInt<128> newMetric = metricOf(index.Def, newValue);
           // A zero metric is not in the index, so a data row and its index row
@@ -517,21 +596,34 @@ private:
           // Same metric means same key though - rewrite it in place
           bool sameKey = hadIndexRow && hasIndexRow && oldMetric == newMetric;
 
-          uint8_t rowKey[IndexRowKeyMax];
           if (hadIndexRow && !sameKey) {
-            size_t size = buildIndexRowKey(rowKey, index, oldMetric, *folded[i].first);
-            batch.Delete(index.Cf[shardIndex], rocksdb::Slice(reinterpret_cast<const char*>(rowKey), size));
+            CIndexRow &row = indexRows[n].emplace_back();
+            row.KeySize = static_cast<uint32_t>(buildIndexRowKey(row.Key, index, oldMetric, *folded[i].first));
+            row.Value = CIndexRow::NoValue;
           }
           if (hasIndexRow) {
-            size_t size = buildIndexRowKey(rowKey, index, newMetric, *folded[i].first);
-            batch.Put(index.Cf[shardIndex], rocksdb::Slice(reinterpret_cast<const char*>(rowKey), size),
-                      rocksdb::Slice(reinterpret_cast<const char*>(&newValue), sizeof(CValue)));
+            CIndexRow &row = indexRows[n].emplace_back();
+            row.KeySize = static_cast<uint32_t>(buildIndexRowKey(row.Key, index, newMetric, *folded[i].first));
+            row.Value = static_cast<uint32_t>(i);
           }
+        }
+      }
+
+      for (size_t n = 0; n < ActiveIndexes_.size(); n++) {
+        rocksdb::ColumnFamilyHandle *indexCf = ActiveIndexes_[n].Cf[shardIndex];
+        std::sort(indexRows[n].begin(), indexRows[n].end(), [](const CIndexRow &l, const CIndexRow &r) {
+          return l.key().compare(r.key()) < 0;
+        });
+        for (const CIndexRow &row: indexRows[n]) {
+          if (row.Value == CIndexRow::NoValue)
+            sink.del(indexCf, row.key());
+          else
+            sink.put(indexCf, row.key(), rocksdb::Slice(reinterpret_cast<const char*>(&newValues[row.Value]), sizeof(CValue)));
         }
       }
     }
 
-    this->writeBatch(db, batch);
+    sink.finish();
     LOG_F(1, "%s: shard %zu flushed %zu keys", this->Name_.c_str(), shardIndex, folded.size());
   }
 
@@ -714,74 +806,113 @@ private:
       tails.push_back(tail);
   }
 
-  // The index transition writes the way the flush does - no journal. What
-  // makes it durable is the memtable flush before "xcfg"
-  static rocksdb::WriteOptions transitionWriteOptions() {
-    rocksdb::WriteOptions writeOptions;
-    writeOptions.disableWAL = true;
-    return writeOptions;
-  }
-
-  // Build the rows of the given indexes by a single scan of the data family.
-  // A crash in the middle repeats the build on restart: "xcfg" is written only
-  // after success, and re-putting an existing row is legal (last write wins)
+  // Build the rows of the given indexes by one pass over the data family, a chunk of it at a
+  // time. A crash in the middle repeats the build on restart: "xcfg" is written only after
+  // success, and a row written twice is the same row
   bool buildIndexes(size_t shardIndex, const std::vector<const CActiveIndex*> &indexes) {
     rocksdb::DB *storage = this->OnDiskStorage_[shardIndex].get();
     LOG_F(INFO, "%s: building %zu indexes for shard %zu...", this->Name_.c_str(), indexes.size(), shardIndex);
     auto startTime = std::chrono::steady_clock::now();
-    size_t rows = 0;
+    std::atomic<size_t> rows = 0;
+    std::atomic<bool> ok = true;
 
-    rocksdb::ReadOptions scanOptions;
-    scanOptions.fill_cache = false;
-    rocksdb::WriteBatch batch;
-    size_t batchSize = 0;
-    auto flushBatch = [&]() {
-      if (!storage->Write(transitionWriteOptions(), &batch).ok())
-        return false;
-      batch.Clear();
-      batchSize = 0;
-      return true;
+    // The key space in pieces by the top bits of the key, handed out in key order: whatever
+    // pieces a scanner got, its chunk is in key order - what writeIndexChunk wants
+    std::atomic<uint32_t> nextPiece = 0;
+    auto scan = [&]() {
+      std::vector<std::pair<CKey, CValue>> chunk;
+      chunk.reserve(IndexBuildChunkRows);
+      auto writeChunk = [&]() {
+        for (const CActiveIndex *index: indexes)
+          rows.fetch_add(writeIndexChunk(storage, shardIndex, *index, chunk), std::memory_order_relaxed);
+        chunk.clear();
+      };
+
+      rocksdb::ReadOptions scanOptions;
+      scanOptions.fill_cache = false;
+      scanOptions.readahead_size = 2u << 20;
+      std::unique_ptr<rocksdb::Iterator> It(storage->NewIterator(scanOptions, DataCf_[shardIndex]));
+      for (;;) {
+        const uint32_t piece = nextPiece.fetch_add(1, std::memory_order_relaxed);
+        if (piece >= IndexBuildPieces)
+          break;
+        // 12 bits: the first byte and half of the second
+        const char first[2] = {static_cast<char>(piece >> 4), static_cast<char>(piece << 4)};
+        for (It->Seek(rocksdb::Slice(first, sizeof(first))); It->Valid(); It->Next()) {
+          rocksdb::Slice key = It->key();
+          if (key.size() < 2 || key[0] != first[0] || ((key[1] ^ first[1]) & 0xF0))
+            break;
+          if (key.size() != sizeof(CKey))
+            continue;
+          rocksdb::Slice value = It->value();
+          if (value.size() != sizeof(CValue))
+            continue;
+          auto &row = chunk.emplace_back();
+          memcpy(static_cast<void*>(&row.first), key.data(), sizeof(CKey));
+          memcpy(&row.second, value.data(), sizeof(CValue));
+          if (row.second.isNull())
+            chunk.pop_back();
+          else if (chunk.size() == IndexBuildChunkRows)
+            writeChunk();
+        }
+        if (!It->status().ok()) {
+          ok = false;
+          return;
+        }
+      }
+      if (!chunk.empty())
+        writeChunk();
     };
 
-    bool writeOk = true;
-    std::unique_ptr<rocksdb::Iterator> It(storage->NewIterator(scanOptions, DataCf_[shardIndex]));
-    for (It->SeekToFirst(); It->Valid() && writeOk; It->Next()) {
-      rocksdb::Slice key = It->key();
-      if (key.size() != sizeof(CKey))
-        continue;
-      rocksdb::Slice value = It->value();
-      if (value.size() != sizeof(CValue))
-        continue;
-      CValue baseValue;
-      memcpy(&baseValue, value.data(), sizeof(CValue));
-      if (baseValue.isNull())
-        continue;
-      CKey baseKey;
-      memcpy(static_cast<void*>(&baseKey), key.data(), sizeof(CKey));
-      for (const CActiveIndex *index: indexes) {
-        UInt<128> metric = metricOf(index->Def, baseValue);
-        if (metric.isZero())
-          continue;
-        uint8_t rowKey[IndexRowKeyMax];
-        size_t size = buildIndexRowKey(rowKey, *index, metric, baseKey);
-        batch.Put(index->Cf[shardIndex], rocksdb::Slice(reinterpret_cast<const char*>(rowKey), size),
-                  rocksdb::Slice(reinterpret_cast<const char*>(&baseValue), sizeof(CValue)));
-        batchSize++;
-        rows++;
-      }
-      if (batchSize >= 65536)
-        writeOk = flushBatch();
-    }
+    // The scan waits for the disk more than it computes, and the rest of the machine is idle
+    const unsigned scannersNum = std::clamp<unsigned>(std::thread::hardware_concurrency() / (2 * this->BaseCfg_.ShardsNum), 1, 8);
+    std::vector<std::thread> scanners;
+    for (unsigned i = 1; i < scannersNum; i++)
+      scanners.emplace_back(scan);
+    scan();
+    for (std::thread &scanner: scanners)
+      scanner.join();
 
-    if (!writeOk || !It->status().ok() || !flushBatch()) {
+    if (!ok) {
       LOG_F(ERROR, "%s: index build failed for shard %zu", this->Name_.c_str(), shardIndex);
       return false;
     }
 
-    LOG_F(INFO, "%s: %zu index rows built for shard %zu (%.1lf seconds)", this->Name_.c_str(), rows, shardIndex,
+    LOG_F(INFO, "%s: %zu index rows built for shard %zu (%.1lf seconds)", this->Name_.c_str(), rows.load(), shardIndex,
           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count() / 1000.0);
     return true;
   }
+
+  // The rows of one index for a chunk of the data family, as a file of the index family. The
+  // chunk is in key order and an index row sorts by the metric, then by the key - so a stable
+  // sort by the metric alone is the order of the family, and the rows skip the memtable
+  size_t writeIndexChunk(rocksdb::DB *storage, size_t shardIndex, const CActiveIndex &index,
+                         const std::vector<std::pair<CKey, CValue>> &chunk) {
+    std::vector<std::pair<UInt<128>, uint32_t>> order;
+    order.reserve(chunk.size());
+    for (size_t i = 0; i < chunk.size(); i++) {
+      UInt<128> metric = metricOf(index.Def, chunk[i].second);
+      if (metric.nonZero())
+        order.emplace_back(metric, static_cast<uint32_t>(i));
+    }
+    if (order.empty())
+      return 0;
+
+    std::stable_sort(order.begin(), order.end(), [](const auto &l, const auto &r) { return l.first > r.first; });
+
+    typename CKvStore<CKey>::CSortedSink sink(*this, storage);
+    for (const auto &[metric, row]: order) {
+      uint8_t rowKey[IndexRowKeyMax];
+      size_t size = buildIndexRowKey(rowKey, index, metric, chunk[row].first);
+      sink.put(index.Cf[shardIndex], rocksdb::Slice(reinterpret_cast<const char*>(rowKey), size),
+               rocksdb::Slice(reinterpret_cast<const char*>(&chunk[row].second), sizeof(CValue)));
+    }
+    sink.finish();
+    return order.size();
+  }
+
+  static constexpr size_t IndexBuildChunkRows = size_t(1) << 21;
+  static constexpr uint32_t IndexBuildPieces = 1u << 12;
 
 private:
   std::vector<CIndexDef> RegisteredIndexes_;
@@ -791,6 +922,7 @@ private:
   // Configured but not maintained yet: the initial catch-up runs without them
   std::vector<CActiveIndex> DeferredIndexes_;
   std::string DeferredCfg_;
+  CSegmentBuilder SegmentBuilder_;
 };
 
 }

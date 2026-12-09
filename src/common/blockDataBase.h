@@ -8,6 +8,7 @@
 #include "BC/bc.h"
 #include "common/blockPipeline.h"
 #include "common/linearDataStorage.h"
+#include "common/loadedFile.h"
 #include "dbengine/swmrarray.h"
 #include <tbb/concurrent_unordered_map.h>
 #include <filesystem>
@@ -62,31 +63,29 @@ EBlockDataResult addBlock(BlockInMemoryIndex &blockIndex,
 // invalid ancestor.
 BC::Common::BlockIndex *bestReadyBlock(BlockInMemoryIndex &blockIndex);
 
-// The segment linker's buffers, kept by the preparation thread from one segment to the next: the sizes
-// repeat, and fresh memory of that size is paid for in page faults
-struct CLinkScratch;
-struct CLinkScratchDeleter { void operator()(CLinkScratch *scratch) const; };
-using CLinkScratchPtr = std::unique_ptr<CLinkScratch, CLinkScratchDeleter>;
-CLinkScratchPtr makeLinkScratch();
+// Shared by the preparation of a segment (utxoBatchValidation.h) and its connect
 
-// Everything a segment needs before the chain state matters: proof of work, standalone and
-// contextual checks in parallel waves, then the linking of its inputs - what a block of the
-// segment answers for itself, what an earlier block of the segment answers, and what only the
-// state right before the segment can answer (the residual list, tried in the utxo cache). Then
-// the scripts of every transaction whose spent outputs are all known. A block that fails is
-// marked invalid with the blocks of the segment above it, and the segment fails whole
-bool prepareSegment(BC::Common::ChainParams &chainParams,
-                    BC::DB::Storage &storage,
-                    CParallelRunner &runner,
-                    CLinkScratch &linkScratch,
-                    CSegment &segment,
-                    bool prefetch,
-                    EScriptCheck scriptCheck);
+// Aborts when the block the index names cannot be loaded
+intrusive_ptr<BC::Common::CIndexCacheObject> objectByIndexChecked(BC::Common::BlockIndex *index,
+                                                                 BC::Common::ChainParams &chainParams,
+                                                                 BlockDatabase &blockDb);
 
-// Connect of a prepared segment: rebase if needed, the existence wave over the residual inputs,
-// the script wave over the transactions the preparation left, then apply block by block. Every
-// verdict is made before the first block lands - a segment reaches the chain whole or not at
-// all. On failure the block the chain stops at is marked invalid, as in the preparation
+// The block that failed and the blocks of the segment above it, its descendants, become invalid
+void markInvalidFrom(CSegment &segment, size_t failed, const char *reason);
+
+// One script wave over every transaction of the segment, on the connect thread. False with
+// *failedAt the first block that has an invalid input
+bool checkSegmentScripts(const CSegment &segment,
+                         const BC::Common::ChainParams &chainParams,
+                         CParallelRunner &runner,
+                         EScriptCheck scriptCheck,
+                         size_t *failedAt);
+
+// Connect of a prepared segment: the chain comes down to where the segment's path leaves it, the
+// blocks between connect as a segment of their own, then the linking against the state it lands
+// on (linkSegment), then apply as one batch. Every verdict is made before the first block lands - a
+// segment reaches the chain whole or not at all. On failure the block the chain stops at is
+// marked invalid, as in the preparation
 bool connectSegment(BlockInMemoryIndex &blockIndex,
                     BC::Common::ChainParams &chainParams,
                     BC::DB::Storage &storage,
@@ -94,18 +93,11 @@ bool connectSegment(BlockInMemoryIndex &blockIndex,
                     CSegment &segment,
                     EScriptCheck scriptCheck);
 
-// A segment that will not connect: what its preparation left in the blocks holds only for this
-// segment connecting whole, so a later connect of them starts clean
-void discardSegment(CSegment &segment);
-
 // What the script checks of blocks went through since the start; relaxed counters
 struct CScriptCheckStats {
   std::atomic<uint64_t> Inputs = 0;
   std::atomic<uint64_t> Signatures = 0;
   std::atomic<uint64_t> Unchecked = 0;
-  // Inputs whose scripts waited for the connect: the preparation did not know every output their
-  // transaction spends
-  std::atomic<uint64_t> AtConnect = 0;
 };
 
 const CScriptCheckStats &scriptCheckStats();
@@ -235,13 +227,14 @@ intrusive_ptr<BC::Common::CIndexCacheObject> objectFromStoredBytes(BC::Common::B
                                                                    size_t linkedOutputsSize,
                                                                    CAllocationInfo *info);
 
-// Reads blocks back in chain order for a database that is behind, a batch at a time: a block
-// and its linked outputs come from one combined read, then a persistent worker pool decodes the
-// whole wave before the batch enters the ordered pipeline stage.
+// Reads blocks back in chain order for a database that is behind, a batch at a time: the files a
+// batch lies in are taken into memory the way the reindex takes a block file, then a persistent
+// worker pool decodes the whole wave out of them before the batch enters the ordered pipeline
+// stage.
 class CReplayReader {
 public:
   // batchSizeLimit/batchBlocksLimit cut the batch, same meaning as the segment limits of the
-  // pipeline; the disk read stays combined across whatever piece of it is contiguous
+  // pipeline
   CReplayReader(BlockDatabase &blockDb,
                  BC::Common::ChainParams &chainParams,
                  CAllocationInfo &allocationInfo,
@@ -256,14 +249,33 @@ public:
   bool failed() const { return Failed_; }
 
 private:
-  // One stored record with its prefix: what a single read covers
-  struct CRecord {
-    uint32_t FileNo;
-    uint32_t Offset;
-    uint32_t Size;
+  struct CStoredFile {
+    uint32_t FileNo = 0;
+    // The batch being read lies in it
+    bool Needed = false;
+    bool Loaded = false;
+    std::filesystem::path Path;
+    CLoadedFile Bytes;
   };
 
-  static bool readRecords(LinearDataStorage &storage, const std::vector<CRecord> &records, void *destination);
+  // The files of one storage that a batch reads, in memory. A batch ends in the middle of a
+  // file as a rule, so that file is here already when the next batch asks for it
+  class CStoredFiles {
+  public:
+    explicit CStoredFiles(LinearDataStorage &storage) : Storage_(storage) {}
+    void startBatch();
+    void need(uint32_t fileNo);
+    // The needed files that are not in memory, to be loaded by the caller. They take the place
+    // of the files the batch does not read
+    void collect(std::vector<CStoredFile*> &toLoad);
+    // Null for a record that does not lie within its file
+    const uint8_t *record(uint32_t fileNo, uint32_t offset, uint32_t size) const;
+
+  private:
+    LinearDataStorage &Storage_;
+    std::vector<std::unique_ptr<CStoredFile>> Files_;
+    std::vector<uint32_t> Wanted_;
+  };
 
 private:
   BlockDatabase &BlockDb_;
@@ -276,6 +288,7 @@ private:
   bool Failed_ = false;
 
   std::vector<BC::Common::BlockIndex*> Indexes_;
-  std::vector<CRecord> BlockRecords_;
-  std::vector<CRecord> LinkedOutputsRecords_;
+  CStoredFiles BlockFiles_;
+  CStoredFiles LinkedOutputsFiles_;
+  std::vector<CStoredFile*> ToLoad_;
 };

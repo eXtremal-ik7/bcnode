@@ -53,6 +53,12 @@ private:
 
   uint32_t version() final { return 1; }
   bool initializeImpl(config4cpp::Configuration *cfg);
+
+  // The records of a block, to the live era or to a segment layer
+  template<dbengine::KvSink<BC::Proto::TxHashTy> CSink> void walkBlock(const CBlockRef &ref, CSink &sink);
+  std::unique_ptr<dbengine::CKvSegmentLayers<BC::Proto::TxHashTy>> buildSegmentLayer(CBlockBatch batch, CParallelRunner &runner);
+
+  dbengine::CKvSegmentBlobWrites<BC::Proto::TxHashTy> SegmentWrites_;
 };
 
 }

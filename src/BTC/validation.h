@@ -13,128 +13,23 @@
 #include <memory>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace BTC {
 
-// Same-block spend topology. The map mirrors the input resolvers: a tx
-// becomes visible after its own inputs, so only spends of earlier txs
-// match. An out-of-range vout still marks the input (the block dies in
-// the resolver before any connect) but has no output bit to set.
-// A txid match is trusted to be the spend target (BIP30 uniqueness): an
-// input spending an older on-disk duplicate would be paired with the local
-// twin instead, and the utxodb pair skip would leave the older coin alive.
-// Safe: a duplicate txid can only be a coinbase (an identical non-coinbase
-// would re-spend its own inputs), unspendable in its own block by maturity
-//
-// Nothing of a format is in here: the txids are already computed and the rest is the shape
-// of the input and output lists, so a coin that lays its block out differently still gets
-// its topology from here rather than restating it
 template<typename BlockTy>
-void fillLocalSpendTopology(const BlockTy &block, BTC::Proto::CBlockValidationData &validation)
-{
-  // The arrays come sized by validationDataInitialize
-  memset(validation.OutputSpentLocally.begin(), 0, validation.OutputSpentLocally.size() * sizeof(uint64_t));
-
-  // Value packs the tx index with the block-wide ordinal of its first output
-  std::unordered_map<Proto::TxHashTy, uint64_t> txIndexMap;
-  size_t inOrdinal = 0;
-  uint64_t outOrdinal = 0;
-  if (!block.Vtx.empty()) {
-    txIndexMap[validation.TxIds[0]] = 0;
-    outOrdinal = block.Vtx[0].TxOut.size();
-  }
-  for (size_t i = 1; i < block.Vtx.size(); i++) {
-    const auto &tx = block.Vtx[i];
-    for (size_t j = 0; j < tx.TxIn.size(); j++, inOrdinal++) {
-      const auto &txin = tx.TxIn[j];
-      auto It = txIndexMap.find(txin.PreviousOutputHash);
-      if (It == txIndexMap.end()) {
-        validation.InputLocalTx[inOrdinal] = Proto::CBlockValidationData::NoLocalTx;
-        continue;
-      }
-      uint32_t localTxIdx = static_cast<uint32_t>(It->second);
-      validation.InputLocalTx[inOrdinal] = localTxIdx;
-      if (txin.PreviousOutputIndex < block.Vtx[localTxIdx].TxOut.size()) {
-        uint64_t bit = (It->second >> 32) + txin.PreviousOutputIndex;
-        uint64_t mask = 1ull << (bit & 63);
-        // Already spent by an earlier input of this block: the block is invalid, and saying so
-        // here saves the linker a set per block
-        if (validation.OutputSpentLocally[bit >> 6] & mask)
-          validation.LocalSpendInvalid = true;
-        validation.OutputSpentLocally[bit >> 6] |= mask;
-      } else {
-        validation.LocalSpendInvalid = true;
-      }
-    }
-    txIndexMap[validation.TxIds[i]] = static_cast<uint64_t>(i) | (outOrdinal << 32);
-    outOrdinal += tx.TxOut.size();
-  }
-  assert(inOrdinal == validation.InputLocalTx.size());
-}
-
-// isBatchPrepare: the block goes through the batch preparation of the pipeline, whose segment
-// linker finds the spends inside the block along with those across blocks
-template<typename BlockTy>
-void validationDataInitialize(const BlockTy &block, BTC::Proto::CBlockValidationData &validation, bool isBatchPrepare = false)
+void validationDataInitialize(const BlockTy &block, BTC::Proto::CBlockValidationData &validation)
 {
   // Core's HasWitness of any transaction; a segwit block answers at its coinbase input
   validation.HasWitnessData = std::any_of(block.Vtx.begin(), block.Vtx.end(), [](const auto &tx) {
     return std::any_of(tx.TxIn.begin(), tx.TxIn.end(), [](const auto &in) { return !in.WitnessStack.empty(); });
   });
-  validation.InputsResolved = false;
-  validation.InputsInvalid = false;
-  validation.LocalSpendInvalid = false;
   validation.TxIds.resize(block.Vtx.size());
   // Calculate the txid of every transaction
   for (size_t i = 0; i < block.Vtx.size(); i++)
     validation.TxIds[i] = block.Vtx[i].getTxId();
   // Retrieve the offset and size of every transaction
   BTC::fillTxLayout(block, validation.TxLayout);
-
-  // What the spend topology and the parsed output blob are sized by
-  uint64_t outputsNum = 0;
-  size_t inputsNum = 0;
-  for (size_t i = 0; i < block.Vtx.size(); i++) {
-    outputsNum += block.Vtx[i].TxOut.size();
-    if (i)
-      inputsNum += block.Vtx[i].TxIn.size();
-  }
-
-  // Spends inside the block are looked up here only for a block that skips the batch preparation:
-  // one reloaded from storage for a replay or a disconnect, and the genesis
-  validation.InputLocalTx.resize(inputsNum);
-  validation.OutputSpentLocally.resize((outputsNum + 63) / 64);
-  if (!isBatchPrepare)
-    BTC::fillLocalSpendTopology(block, validation);
-
-  // Parsed here, where several blocks are parsed in parallel: the connect stage copies the
-  // record instead of walking the script. An OP_RETURN output is left empty - "not a utxo" to a
-  // database that knows nothing of types
-  {
-    xmstream outputData;
-    outputData.reserve(outputsNum * sizeof(Script::CUnspentOutputInfo));
-    outputData.reset();
-    validation.OutputDataOffset.resize(outputsNum + 1);
-
-    size_t ordinal = 0;
-    for (const auto &tx: block.Vtx) {
-      for (size_t j = 0; j < tx.TxOut.size(); j++, ordinal++) {
-        const size_t begin = outputData.offsetOf();
-        validation.OutputDataOffset[ordinal] = static_cast<uint32_t>(begin);
-        if (Script::parseTransactionOutput(tx, j, outputData) == Script::CUnspentOutputInfo::EOpReturn) {
-          outputData.seekSet(begin);
-          // No utxo, as in Core: a spend of it from this very block is of an output that is not there
-          if (!isBatchPrepare && validation.outputSpentLocally(ordinal))
-            validation.LocalSpendInvalid = true;
-        }
-      }
-    }
-
-    validation.OutputDataOffset[outputsNum] = static_cast<uint32_t>(outputData.offsetOf());
-    xvectorFromStream(std::move(outputData), validation.OutputData);
-  }
 }
 
 

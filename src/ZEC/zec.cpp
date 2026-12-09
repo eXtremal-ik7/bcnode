@@ -311,12 +311,9 @@ bool ZEC::Common::checkBlockScripts(const BlockIndex&,
                                     size_t firstTx,
                                     size_t lastTx,
                                     bool,
-                                    const uint64_t *skip,
                                     CScriptCheckResult &result)
 {
   for (size_t i = std::max<size_t>(firstTx, 1); i < lastTx; i++) {
-    if (scriptTxSkipped(skip, i))
-      continue;
     result.Inputs += block.Vtx[i].TxIn.size();
     result.Unchecked += block.Vtx[i].TxIn.size();
   }

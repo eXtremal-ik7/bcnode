@@ -39,8 +39,8 @@ private:
 #endif
 };
 
-// A file mapped for reading: the bytes are taken where the page cache holds them, without the
-// copy a read makes. data() is null when the file could not be mapped
+// A file mapped for reading: the bytes are taken where the cache of the system holds them,
+// without the copy a read makes. data() is null when the file could not be mapped
 class CFileMap {
 public:
   CFileMap(const std::filesystem::path &path, size_t size);
@@ -48,8 +48,34 @@ public:
   CFileMap(const CFileMap&) = delete;
   CFileMap &operator=(const CFileMap&) = delete;
   const uint8_t *data() const { return Data_; }
+  // The system holds the whole file in memory: reading the map takes nothing from the disk
+  bool cached() const;
 
 private:
   const uint8_t *Data_ = nullptr;
   size_t Size_ = 0;
+};
+
+// A whole file read from the disk, past the cache of the system where the file system allows
+// it. A file read once, in order, gains nothing from that cache and only pushes other pages out
+// of it; a map of such a file would take it from the disk page by page. The buffer is kept
+// between files: the next one of about the same size asks the system for no memory
+class CFileReader {
+public:
+  CFileReader() = default;
+  ~CFileReader();
+  CFileReader(const CFileReader&) = delete;
+  CFileReader &operator=(const CFileReader&) = delete;
+  // False when the file could not be read whole
+  bool read(const std::filesystem::path &path, size_t size);
+  const uint8_t *data() const { return Data_; }
+
+private:
+  // A read past the cache goes by whole blocks: the address, the offset, the size of a request
+  static constexpr size_t BlockSize = 4096;
+  // Room for size bytes in whole blocks; what the buffer held is gone
+  size_t reserve(size_t size);
+
+  uint8_t *Data_ = nullptr;
+  size_t Capacity_ = 0;
 };

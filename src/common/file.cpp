@@ -4,6 +4,9 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "file.h"
+#include <algorithm>
+#include <new>
+#include <vector>
 
 #ifndef _WIN32 // POSIX implementation
 #include <sys/types.h>
@@ -92,6 +95,38 @@ bool FileDescriptor::isOpened()
   return Fd_ > 0;
 }
 
+// The file through one way of opening it. The last request runs past the end of the file and
+// comes back short
+static bool readWhole(const std::filesystem::path &path, int flags, uint8_t *data, size_t size, size_t requestsSize)
+{
+  const int fd = ::open(path.c_str(), flags);
+  if (fd < 0)
+    return false;
+#ifdef F_NOCACHE
+  fcntl(fd, F_NOCACHE, 1);
+#endif
+  size_t offset = 0;
+  while (offset < size) {
+    const ssize_t result = pread(fd, data + offset, requestsSize - offset, offset);
+    if (result <= 0)
+      break;
+    offset += result;
+  }
+  ::close(fd);
+  return offset >= size;
+}
+
+bool CFileReader::read(const std::filesystem::path &path, size_t size)
+{
+  const size_t requestsSize = reserve(size);
+#ifdef O_DIRECT
+  // Not every file system reads past the cache
+  if (readWhole(path, O_RDONLY | O_DIRECT, Data_, size, requestsSize))
+    return true;
+#endif
+  return readWhole(path, O_RDONLY, Data_, size, requestsSize);
+}
+
 CFileMap::CFileMap(const std::filesystem::path &path, size_t size)
 {
   if (!size)
@@ -111,6 +146,22 @@ CFileMap::~CFileMap()
 {
   if (Data_)
     munmap(const_cast<uint8_t*>(Data_), Size_);
+}
+
+bool CFileMap::cached() const
+{
+  if (!Data_)
+    return false;
+  const size_t pageSize = sysconf(_SC_PAGESIZE);
+  // A byte per page, the low bit set for a page in memory
+#ifdef __APPLE__
+  std::vector<char> pages((Size_ + pageSize - 1) / pageSize);
+#else
+  std::vector<unsigned char> pages((Size_ + pageSize - 1) / pageSize);
+#endif
+  if (mincore(const_cast<uint8_t*>(Data_), Size_, pages.data()) != 0)
+    return false;
+  return std::all_of(pages.begin(), pages.end(), [](auto page) { return page & 1; });
 }
 
 #else // Win32 implementation
@@ -253,4 +304,49 @@ CFileMap::~CFileMap()
   if (Data_)
     UnmapViewOfFile(Data_);
 }
+
+// The system does not tell what its cache holds: a file is taken as it always was here
+bool CFileMap::cached() const
+{
+  return Data_ != nullptr;
+}
+
+bool CFileReader::read(const std::filesystem::path &path, size_t size)
+{
+  const size_t requestsSize = reserve(size);
+  // Shared for writing too: the block storage may hold the same file open
+  HANDLE file = CreateFileW(path.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                            FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+  if (file == INVALID_HANDLE_VALUE)
+    return false;
+
+  // The last request runs past the end of the file and comes back short
+  constexpr size_t MaxRequest = 64u << 20;
+  size_t offset = 0;
+  while (offset < size) {
+    const DWORD request = static_cast<DWORD>(requestsSize - offset < MaxRequest ? requestsSize - offset : MaxRequest);
+    DWORD done = 0;
+    if (!ReadFile(file, Data_ + offset, request, &done, NULL) || !done)
+      break;
+    offset += done;
+  }
+  CloseHandle(file);
+  return offset >= size;
+}
 #endif
+
+CFileReader::~CFileReader()
+{
+  ::operator delete(Data_, std::align_val_t(BlockSize));
+}
+
+size_t CFileReader::reserve(size_t size)
+{
+  const size_t blocksSize = (size + BlockSize - 1) / BlockSize * BlockSize;
+  if (Capacity_ < blocksSize) {
+    ::operator delete(Data_, std::align_val_t(BlockSize));
+    Data_ = static_cast<uint8_t*>(::operator new(blocksSize, std::align_val_t(BlockSize)));
+    Capacity_ = blocksSize;
+  }
+  return blocksSize;
+}

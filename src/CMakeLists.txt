@@ -136,6 +136,7 @@ set(BASE_SOURCES
   bcnode.cpp
   common/blockPipeline.cpp
   common/blockDataBase.cpp
+  common/utxoBatchValidation.cpp
   common/blockSource.cpp
   common/linearDataStorage.cpp
   BTC/merkleTree.cpp

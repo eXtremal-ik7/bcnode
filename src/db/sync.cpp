@@ -74,6 +74,32 @@ struct CInFlightBatch {
   BC::DB::Archive::CConnectTask Task;
 };
 
+bool dbFinishSync(BC::DB::Storage &storage)
+{
+  BC::DB::Archive &archive = storage.archive();
+
+  storage.releaseCompaction();
+
+  // Before the compaction wait, so the rows it writes are part of the same debt - and inside
+  // the caller's measure, because the archive is not caught up until what it put off is built
+  if (!archive.finishInitialBuild())
+    return false;
+
+  // The databases still owe the backend a compaction here, and until it is paid the caller's
+  // speed counts megabytes nobody has finished writing
+  if (archive.compactAfterSync()) {
+    auto compactStart = std::chrono::steady_clock::now();
+    BC::DB::UTXODb &utxoDb = storage.utxodb();
+    std::thread utxoWorker([&utxoDb]() { utxoDb.flush(); utxoDb.settle(); });
+    archive.settle();
+    utxoWorker.join();
+    LOG_F(INFO, "Compaction settled in %.1lf seconds",
+          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - compactStart).count() / 1000.0);
+  }
+
+  return true;
+}
+
 bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
                      BC::Common::BlockIndex *utxoFirstBlock,
                      const std::vector<BC::Common::BlockIndex*> &archiveFirstBlocks,
@@ -116,6 +142,7 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
   BC::Common::BlockIndex *best = blockIndex.best();
   const uint32_t count = best->Height - firstNeeded->Height + 1;
   LOG_F(INFO, "Update %s: connecting %u blocks", name, count);
+  storage.holdCompaction();
 
   // How many batches the databases hold at once: inside this window a fast database is free to
   // run ahead of a slow one
@@ -222,22 +249,8 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
 
   LOG_F(INFO, "100%% done");
 
-  // Before the compaction wait, so the rows it writes are part of the same
-  // debt - and inside the measure, because the archive is not caught up until
-  // what the replay put off has been built
-  if (archive && !archive->finishInitialBuild())
+  if (!dbFinishSync(storage))
     return false;
-
-  // The databases still owe the backend a compaction here, and until it is paid
-  // the speed below counts megabytes nobody has finished writing
-  if (archive && archive->compactAfterSync()) {
-    auto compactStart = std::chrono::steady_clock::now();
-    std::thread utxoWorker([&utxoDb]() { utxoDb.flush(); utxoDb.settle(); });
-    archive->settle();
-    utxoWorker.join();
-    LOG_F(INFO, "Update %s: compaction settled in %.1lf seconds", name,
-          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - compactStart).count() / 1000.0);
-  }
 
   // Same measure the reindex prints: block bytes over the wall time, final waits included
   double elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count() / 1000.0;

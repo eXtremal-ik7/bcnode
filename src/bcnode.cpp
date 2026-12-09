@@ -149,6 +149,10 @@ struct Context {
 
   BC::Common::ChainParams ChainParams;
 
+  // The pool of the waves: the pipeline and the databases run theirs on it, so it is the last
+  // of them to go
+  CParallelRunner Runner;
+
   // Databases
   BlockInMemoryIndex BlockIndex;
   BlockDatabase BlockDb;
@@ -243,7 +247,6 @@ int main(int argc, char **argv)
       genesisObject->linkedOutputs().build(context.ChainParams.GenesisBlock, sizeof(BC::Script::CUnspentOutputInfo));
 
       BC::Common::initializeValidationContext(*unpacked, genesisObject->validationData());
-      genesisObject->validationData().InputsResolved = true;
 
       genesisIndex->Serialized.reset(genesisObject);
     }
@@ -336,7 +339,6 @@ int main(int argc, char **argv)
       pipelineParams.SegmentMinSize = static_cast<size_t>(cfg->lookupInt("bcnode", "segmentMinSizeMb", static_cast<int>(pipelineParams.SegmentMinSize / 1048576))) * 1048576;
       pipelineParams.SegmentMinBlocks = static_cast<size_t>(cfg->lookupInt("bcnode", "segmentMinBlocks", static_cast<int>(pipelineParams.SegmentMinBlocks)));
       pipelineParams.PreparedSizeLimit = static_cast<size_t>(cfg->lookupInt("bcnode", "preparedMb", static_cast<int>(pipelineParams.PreparedSizeLimit / 1048576))) * 1048576;
-      pipelineParams.Prefetch = cfg->lookupBoolean("bcnode", "prefetch", pipelineParams.Prefetch);
       {
         // "new": a block from the network in full, one of our own files without its signatures;
         // "all": every block in full; "off": no script is checked
@@ -440,7 +442,14 @@ int main(int argc, char **argv)
 
   // Shared validation/connect pipeline. Database replay enters its ordered stage directly.
   pipelineParams.WaveThreads = waveThreadsNum;
-  context.Pipeline.start(context.BlockIndex, context.ChainParams, context.Storage, pipelineParams);
+  {
+    // The thread that starts a wave is one of its threads
+    unsigned threadsNum = waveThreadsNum;
+    if (!threadsNum)
+      threadsNum = std::thread::hardware_concurrency() ? std::thread::hardware_concurrency() : 2;
+    context.Runner.start(threadsNum > 1 ? threadsNum - 1 : 0);
+  }
+  context.Pipeline.start(context.BlockIndex, context.ChainParams, context.Storage, context.Runner, pipelineParams);
 
   // Initialize databases. The archive also holds the coin's own databases, which go whether it
   // is enabled or not
@@ -460,7 +469,7 @@ int main(int argc, char **argv)
   } else {
     // Initialize full archive, or the coin's own databases alone
     if (!context.Archive.init(context.BlockIndex, context.ChainParams, context.Storage,
-                              context.Pipeline, pipelineParams, context.DataDir, context.UtxoDir,
+                              context.Pipeline, context.Runner, pipelineParams, context.DataDir, context.UtxoDir,
                               archiveEnabled, cfg))
       return 1;
   }
@@ -484,7 +493,15 @@ int main(int argc, char **argv)
   }
 
   // Both ways in are behind us: the replay for the databases above, and the
-  // reindex that feeds them from the block files
+  // reindex that feeds them from the block files. A node that had nothing to
+  // catch up with went through neither, and its new databases still hold what
+  // they put off for one
+  if (!context.Archive.finishInitialBuild()) {
+    context.Pipeline.stop();
+    postQuitOperation(context.MainBase);
+    return 1;
+  }
+
   if (gExitAfterResync) {
     context.Pipeline.stop();
     LOG_F(INFO, "Resync done, exiting");

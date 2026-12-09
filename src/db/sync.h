@@ -30,5 +30,10 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
                      const CBlockPipeline::CParams &params,
                      const char *name);
 
+// How every way of bringing the databases up to date ends, the replay above and the reindex
+// alike: what the databases put off is built and, if the config asks for it, the compaction is
+// waited for - before the caller prints its speed
+bool dbFinishSync(BC::DB::Storage &storage);
+
 }
 }
