@@ -213,13 +213,6 @@ private:
     CPrecheck Precheck;
   };
 
-  struct CBlockStats {
-    size_t Txs = 0;
-    size_t InMempool = 0;
-    size_t Waiting = 0;
-    size_t Conflicts = 0;
-  };
-
   static void wakeCb(aioUserEvent*, void *arg) { static_cast<CMempool*>(arg)->onWake(); }
   // On IOCP a timer fires on a pool thread, even after stop(): it only wakes the writer, through a
   // reference to the wake event of its own, never through the mempool

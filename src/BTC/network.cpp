@@ -139,7 +139,8 @@ Peer::~Peer()
   if (!hashes.empty())
     ParentNode->Sync(hashes);
 
-  LOG_F(WARNING, "Peer %s is disconnected", Name.c_str());
+  if (IsConnected.load(std::memory_order_acquire))
+    LOG_F(WARNING, "Peer %s is disconnected", Name.c_str());
 }
 
 void Peer::start()
@@ -928,7 +929,9 @@ void Node::connectSeedAddresses(std::chrono::time_point<std::chrono::steady_cloc
 
     // 4, 8, 16, 32, 64 seconds: an address that never answers must not spin the connect path
     seed.NextAttempt = now + std::chrono::seconds(4 << std::min(seed.Attempts, 4u));
-    seed.Attempts++;
+    // A failed connect leaves no line of its own: this one stands for the whole series
+    if (seed.Attempts++ == 1)
+      LOG_F(WARNING, "No connection to %s, retrying without further notice", seed.Name.c_str());
     AddPeer(seed.Address, seed.Name.c_str(), nullptr);
   }
 }
@@ -936,7 +939,9 @@ void Node::connectSeedAddresses(std::chrono::time_point<std::chrono::steady_cloc
 void Node::RemovePeer(Peer *peer)
 {
   if (peer->Deleted_++ == 0) {
-    LOG_F(WARNING, "Peer %s: disconnecting...", peer->Name.c_str());
+    // Without a finished handshake there was no peer to lose: silent addresses are retried for good
+    if (peer->IsConnected.load(std::memory_order_acquire))
+      LOG_F(WARNING, "Peer %s: disconnecting...", peer->Name.c_str());
     // Slot is free again: without this the limit is a ratchet and reconnects die after
     // outgoingConnectionsLimit disconnects
     if (peer->Incoming)

@@ -1007,46 +1007,27 @@ void CMempool::connectBlock(BC::Common::BlockIndex *index)
 
   const BC::Proto::CBlock &block = *object.get()->block();
   const BC::Proto::CBlockValidationData &validation = object.get()->validationDataConst();
-  CBlockStats blockStats;
 
   std::vector<TxId> confirmed;
   for (size_t i = 1; i < block.Vtx.size(); i++) {
     const TxId &txid = validation.TxIds[i];
     confirmed.push_back(txid);
-    if (isHogEx(block.Vtx[i]))
-      continue;
-    blockStats.Txs++;
     if (Entries_.contains(txid)) {
-      blockStats.InMempool++;
       erase(txid);
       Stats_.Confirmed.fetch_add(1, std::memory_order_relaxed);
-    } else if (waiting(txid)) {
-      blockStats.Waiting++;
     }
   }
 
   // Whatever still spends an outpoint the block spent conflicts with it
+  size_t beforeConflicts = Entries_.size();
   for (size_t i = 1; i < block.Vtx.size(); i++) {
     for (const auto &in: block.Vtx[i].TxIn) {
       auto spender = Spent_.find(COutpoint{in.PreviousOutputHash, in.PreviousOutputIndex});
-      if (spender == Spent_.end())
-        continue;
-      size_t before = Entries_.size();
-      eraseWithDescendants(TxId(spender->second));
-      blockStats.Conflicts += before - Entries_.size();
+      if (spender != Spent_.end())
+        eraseWithDescendants(TxId(spender->second));
     }
   }
-  Stats_.Conflicted.fetch_add(blockStats.Conflicts, std::memory_order_relaxed);
-
-  LOG_F(INFO,
-        "mempool: block %u: %zu txs, in mempool %zu, waiting %zu, absent %zu; conflicts %zu; mempool %zu txs",
-        index->Height,
-        blockStats.Txs,
-        blockStats.InMempool,
-        blockStats.Waiting,
-        blockStats.Txs - blockStats.InMempool - blockStats.Waiting,
-        blockStats.Conflicts,
-        Entries_.size());
+  Stats_.Conflicted.fetch_add(beforeConflicts - Entries_.size(), std::memory_order_relaxed);
 
   if (Client_)
     Client_->blockConnected(index, block, confirmed);
