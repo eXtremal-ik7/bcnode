@@ -556,6 +556,19 @@ public:
     }
   }
 
+  // Rows written around the engine (the deferred index build) are outside every published
+  // snapshot: take the disk states again and publish them. Right after flushAll() only - the
+  // flusher is idle then, and the caller is the one mutator of the views
+  void refreshDisk() {
+    for (size_t i = 0; i < ShardsNum_; i++) {
+      intrusive_ptr<const CDiskState> disk(Disk_[i]);
+      Disk_[i].reset(new CDiskState(disk.get()->Db, disk.get()->DurableSeq));
+    }
+    Current_.reset(cloneView());
+    Published_.fetch_add(1, std::memory_order_release);
+    Published_.notify_all();
+  }
+
   // Reader side ---------------------------------------------------------
 
   // Null after shutdown: reads stop before it by contract, and the assert is

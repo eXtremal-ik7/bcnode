@@ -93,6 +93,10 @@ private:
   void processTask(TaskHP *task);
 
 public:
+  // A block not received in this time is asked for again. One value for the collector and for
+  // dequeue: stalled for the first and fresh for the second, a block is asked from no peer
+  static constexpr int64_t RetryIntervalInSeconds = 8;
+
   BlockSource(unsigned threadsNum) :
     ThreadsNum_(threadsNum),
     LastDequeued_(new BC::Common::BlockIndex* [threadsNum]) {
@@ -120,6 +124,7 @@ public:
                BC::Common::BlockIndex *prev, bool counted);
   void enqueueHighPriority(std::vector<BC::Common::BlockIndex*> &&indexes);
   void processStalledBlocks(BC::Common::BlockIndex *frontier);
+  // Blocks to ask a peer for, at most indexesNum; false when the queues hold none
   bool dequeue(std::vector<BC::Common::BlockIndex*> &indexes, size_t indexesNum, bool highPriorityOnly);
   BC::Common::BlockIndex *lastKnownIndex() { return LastKnownIndex_; }
 

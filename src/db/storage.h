@@ -79,9 +79,11 @@ public:
   CAllocationInfo &cache() { return BlockCache; }
   void flush();
 
-  // Compaction in every database is off over a sync from the disk (reindex, startup catch-up):
-  // a file written then spans the whole key range, so merging files as they come rewrites a base
-  // over and over. A download from the network leaves it on: compaction keeps up with that
+  // Compaction in the archive databases is off over a sync from the disk (reindex, startup
+  // catch-up): a file written then spans the whole key range, so merging files as they come
+  // rewrites a base over and over. A download from the network leaves it on: compaction keeps up
+  // with that. The utxo database is read all along the sync and keeps it on: over a pile of
+  // unmerged files every lookup of an old coin goes through all of them
   void holdCompaction();
   // Starts it again and does not wait for it
   void releaseCompaction();

@@ -4,6 +4,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "network.h"
+#include "validation.h"
 #include "common/blockDataBase.h"
 #include "common/smallStream.h"
 #include "db/storage.h"
@@ -57,12 +58,45 @@ constexpr const char *Peer::messageName(MessageTy type)
 
 std::atomic<unsigned> Peer::ActiveThreads_= 0;
 
+// The body is the one its header commits to. In the index the first body under a header is final:
+// an altered copy would make a valid block invalid for good, honest copies refused as duplicates
+template<typename BlockTy> static bool bodyMatchesHeader(const BlockTy &block)
+{
+  xvector<BC::Proto::TxHashTy> txIds;
+  txIds.resize(block.Vtx.size());
+  for (size_t i = 0; i < block.Vtx.size(); i++)
+    txIds[i] = block.Vtx[i].getTxId();
+
+  std::string error;
+  if (!BTC::validateMerkleRoot(block, txIds, error))
+    return false;
+
+  // The same two checks the coin's own block validation starts with; a coin whose transactions
+  // know no witness has no commitment to check
+  if constexpr (requires { block.Vtx[0].hasWitness(); }) {
+    if (BC::Common::hasWitness()) {
+      bool hasWitnessData = std::any_of(block.Vtx.begin(), block.Vtx.end(), [](const auto &tx) {
+        return std::any_of(tx.TxIn.begin(), tx.TxIn.end(), [](const auto &in) { return !in.WitnessStack.empty(); });
+      });
+      return BTC::validateWitnessCommitment(block, txIds, hasWitnessData, error);
+    }
+  }
+
+  return true;
+}
+
 tbb::concurrent_queue<Peer::InternalMessage*> Peer::MessageQueue_;
 
 void Peer::socketDestructorCb(aioObjectRoot*, void *arg) { delete static_cast<Peer*>(arg); }
 void Peer::eventDestructorCb(aioUserEvent*, void *arg) { objectDecrementReference(btcSocketHandle(static_cast<Peer*>(arg)->Socket), 1); }
 void Peer::blockDownloadCb(aioUserEvent*, void *arg) { static_cast<Peer*>(arg)->ParentNode->Sync(static_cast<Peer*>(arg)); }
 void Peer::pingEventCb(aioUserEvent*, void *arg) { static_cast<Peer*>(arg)->ping(); }
+
+void Peer::servedBlockSentCb(AsyncOpStatus, BTCSocket*, void *arg)
+{
+  std::unique_ptr<CServedBlock> served(static_cast<CServedBlock*>(arg));
+  served->Source->ServedQueuedBytes_.fetch_sub(served->Size, std::memory_order_relaxed);
+}
 
 
 Peer::Peer(BlockInMemoryIndex &blockIndex,
@@ -106,6 +140,10 @@ Peer::Peer(BlockInMemoryIndex &blockIndex,
     }
 
     peerSocket = newSocketIo(Base, socketFd);
+    if (!peerSocket) {
+      socketClose(socketFd);
+      return;
+    }
     Incoming = false;
   } else {
     peerSocket = object;
@@ -115,6 +153,17 @@ Peer::Peer(BlockInMemoryIndex &blockIndex,
   Socket = btcSocketNew(Base, peerSocket);
   blockDownloadEvent = newUserEvent(Base, 0, blockDownloadCb, this);
   pingEvent = newUserEvent(Base, 0, pingEventCb, this);
+  if (!blockDownloadEvent || !pingEvent) {
+    // Out of descriptors. Nothing refers to the peer yet: the socket goes without a destructor
+    // callback, and AddPeer deletes the object as it does one without a socket
+    if (blockDownloadEvent)
+      deleteUserEvent(blockDownloadEvent);
+    if (pingEvent)
+      deleteUserEvent(pingEvent);
+    btcSocketDelete(Socket);
+    Socket = nullptr;
+    return;
+  }
 
   btcSocketSetMagic(Socket, ChainParams_.magic);
   objectSetDestructorCb(btcSocketHandle(Socket), socketDestructorCb, this);
@@ -138,9 +187,6 @@ Peer::~Peer()
     ParentNode->setMode(EBlockPipelineMode::Live);
   if (!hashes.empty())
     ParentNode->Sync(hashes);
-
-  if (IsConnected.load(std::memory_order_acquire))
-    LOG_F(WARNING, "Peer %s is disconnected", Name.c_str());
 }
 
 void Peer::start()
@@ -151,9 +197,9 @@ void Peer::start()
     aioConnect(btcGetPlainSocket(Socket), &Address, 5*1000000, onConnectCb, this);
 }
 
-void Peer::sendMessage(MessageTy type, void *data, size_t size)
+void Peer::sendMessage(MessageTy type, void *data, size_t size, btcSendCb *callback, void *arg)
 {
-  aioBtcSend(Socket, messageName(type), data, size, afNone, 0, nullptr, nullptr);
+  aioBtcSend(Socket, messageName(type), data, size, afNone, 0, callback, arg);
   // The pipeline relay callback sends from the connect thread, whose default id aliases worker0's slot
   unsigned numberOfMessages = static_cast<unsigned>(MessageTy::last);
   unsigned commandId = static_cast<unsigned>(type);
@@ -212,22 +258,30 @@ void Peer::onMessage(AsyncOpStatus status)
   ReceivedCommands_[GetWorkerThreadId()*numberOfMessages + commandId]++;
   ReceivedBytes_[GetWorkerThreadId()] += ReceiveStream.sizeOf() + (4+12+4+4);
 
+  // Nothing but the handshake is taken from a peer that has not finished it. The two handshake
+  // messages are handled before the next one is read, so the state seen here is final
+  if (command != MessageTy::version && command != MessageTy::verack && !IsConnected.load(std::memory_order_acquire)) {
+    aioBtcRecv(Socket, Command, ReceiveStream, Limit, afNone, 0, onMessageCb, this);
+    return;
+  }
+
   switch (command) {
     // "real time" operations
     case MessageTy::addr :
-      result = callHandler<BC::Proto::CMessageAddr>("addr", &Peer::onAddr);
+      // Not parsed: peers come from the seeds only, the address book of the network is not kept
+      aioBtcRecv(Socket, Command, ReceiveStream, Limit, afNone, 0, onMessageCb, this);
       break;
     case MessageTy::getaddr :
       result = callHandlerEmpty(&Peer::onGetAddr);
       break;
     case MessageTy::getheaders :
-      result = callHandler<BC::Proto::CMessageGetHeaders>("getheaders", &Peer::onGetHeaders);
+      result = callHandlerUnpacked<BC::Proto::CMessageGetHeaders>("getheaders", &Peer::onGetHeaders);
       break;
     case MessageTy::inv :
-      result = callHandler<BC::Proto::CMessageInv>("inv", &Peer::onInv);
+      result = callHandlerUnpacked<BC::Proto::CMessageInv>("inv", &Peer::onInv);
       break;
     case MessageTy::notfound :
-      result = callHandler<BC::Proto::CMessageInv>("notfound", &Peer::onNotFound);
+      result = callHandlerUnpacked<BC::Proto::CMessageInv>("notfound", &Peer::onNotFound);
       break;
     case MessageTy::tx : {
       // No mempool to take it, or longer than its policy passes: dropped unparsed
@@ -259,22 +313,28 @@ void Peer::onMessage(AsyncOpStatus status)
     case MessageTy::reject :
       result = callHandler<BC::Proto::CMessageReject>("reject", &Peer::onReject);
       break;
+    // Both before the next message is read: handlers of one peer run side by side otherwise
     case MessageTy::verack :
-      result = callHandlerEmpty(&Peer::onVerAck);
+      onVerAck();
+      aioBtcRecv(Socket, Command, ReceiveStream, Limit, afNone, 0, onMessageCb, this);
       break;
-    case MessageTy::version :
-      result = callHandler<BC::Proto::CMessageVersion>("version", &Peer::onVersion);
+    case MessageTy::version : {
+      BC::Proto::CMessageVersion version;
+      result = unserializeAndCheck(ReceiveStream, version) && onVersion(version);
+      if (result)
+        aioBtcRecv(Socket, Command, ReceiveStream, Limit, afNone, 0, onMessageCb, this);
       break;
+    }
 
     // CPU bound operation
     case MessageTy::getblocks :
       result = startHeavyOperation(&heavyOperation, &heavyOperationStarted) ?
-        callHandler<BC::Proto::CMessageGetBlocks>("getblocks", &Peer::onGetBlocks) :
+        callHandlerUnpacked<BC::Proto::CMessageGetBlocks>("getblocks", &Peer::onGetBlocks) :
         pushInternalMessage<BC::Proto::CMessageGetBlocks>("getblocks", MessageTy::getblocks);
       break;
     case MessageTy::getdata :
       result = startHeavyOperation(&heavyOperation, &heavyOperationStarted) ?
-        callHandler<BC::Proto::CMessageGetData>("getdata", &Peer::onGetData) :
+        callHandlerUnpacked<BC::Proto::CMessageGetData>("getdata", &Peer::onGetData) :
         pushInternalMessage<BC::Proto::CMessageGetData>("getdata", MessageTy::getdata);
       break;
 
@@ -292,6 +352,10 @@ void Peer::onMessage(AsyncOpStatus status)
       } else {
         // Capture ReceiveStream buffer
         data = ReceiveStream.capture();
+        // Not left without a buffer: the next message, if it has no payload, would have nowhere
+        // to be received and would be taken for a failed read
+        ReceiveStream.reset();
+        ReceiveStream.reserve(64);
       }
 
       // (async) Receive next message
@@ -310,7 +374,7 @@ void Peer::onMessage(AsyncOpStatus status)
       bool inlineProcessing = startHeavyOperation(&heavyOperation, &heavyOperationStarted);
       size_t unpackedSize = 0;
       BC::Proto::CMessageHeaders *unpacked = BC::unpack2<BC::Proto::CMessageHeaders>(ReceiveStream, &unpackedSize);
-      bool accepted = unpacked && !ReceiveStream.remaining();
+      bool accepted = unpacked && !ReceiveStream.remaining() && unpacked->Headers.size() <= MaxHeadersSize;
 
       // Counted before the next message can be read: last point where messages of this peer are
       // still ordered, and the marker behind must not finish the source while this batch waits
@@ -320,6 +384,7 @@ void Peer::onMessage(AsyncOpStatus status)
       if (!accepted) {
         LOG_F(ERROR, "Peer %s: can't unserialize headers message", Name.c_str());
         operator delete(unpacked);
+        result = false;
       } else if (inlineProcessing) {
         onHeaders(*unpacked, std::move(token));
         operator delete(unpacked);
@@ -332,14 +397,14 @@ void Peer::onMessage(AsyncOpStatus status)
       break;
     }
 
-    // Unknown command
+    // Unknown command: every peer sends a few the node has no use for (sendheaders, sendcmpct,
+    // feefilter), they are counted and not reported
     default:
-      LOG_F(INFO, "Ignore command %.12s from %s", Command, Name.c_str());
       aioBtcRecv(Socket, Command, ReceiveStream, Limit, afNone, 0, onMessageCb, this);
       break;
   }
 
-  finishHeavyOperation(heavyOperation, heavyOperationStarted);
+  finishHeavyOperation(heavyOperation);
 
   if (!result)
     ParentNode->RemovePeer(this);
@@ -379,12 +444,16 @@ void Peer::processMessageQueue()
   }
 }
 
-void Peer::onVersion(BC::Proto::CMessageVersion &version)
+bool Peer::onVersion(BC::Proto::CMessageVersion &version)
 {
+  // Once, and with a name of Core's length: the fields below are read by other threads, and the
+  // name goes to the log
+  if (VersionReceived.load(std::memory_order_acquire) || version.UserAgent.size() > MaxUserAgentSize)
+    return false;
+
   if (version.Nonce == ParentNode->localHostNonce()) {
     LOG_F(INFO, "Connect to ourself detected");
-    ParentNode->RemovePeer(this);
-    return;
+    return false;
   }
 
   StartHeight = version.StartHeight;
@@ -393,11 +462,12 @@ void Peer::onVersion(BC::Proto::CMessageVersion &version)
   Relay_ = version.Relay;
   UserAgent_ = version.UserAgent;
 
+  LOG_F(INFO, "Received version message from %s; user agent: %s, protocol: %u, start height: %u, relay: %u", Name.c_str(), version.UserAgent.c_str(), version.Version, StartHeight.load(), static_cast<unsigned>(Relay_));
+  // Before the handshake can finish: whatever a connected peer is sent goes after the verack
+  sendMessage(MessageTy::verack, nullptr, 0);
   VersionReceived.store(true, std::memory_order_release);
   finishHandshake();
-
-  LOG_F(INFO, "Received version message from %s; user agent: %s, protocol: %u, start height: %u, relay: %u", Name.c_str(), version.UserAgent.c_str(), version.Version, StartHeight.load(), static_cast<unsigned>(Relay_));
-  sendMessage(MessageTy::verack, nullptr, 0);
+  return true;
 }
 
 void Peer::onVerAck()
@@ -421,11 +491,6 @@ void Peer::onGetAddr()
   ParentNode->OnGetAddr(this);
 }
 
-void Peer::onAddr(BC::Proto::CMessageAddr &addr)
-{
-  LOG_F(WARNING, "Ignore addr message with %zu elements", addr.AddrList.size());
-}
-
 void Peer::onHeaders(BC::Proto::CMessageHeaders &headers, HeadersMessageToken &&token)
 {
   if (!headerChainHeight.isNull() && !headers.Headers.empty() && headers.Headers[0].Header.HashPrevBlock != headerChainHeight) {
@@ -442,6 +507,11 @@ void Peer::onHeaders(BC::Proto::CMessageHeaders &headers, HeadersMessageToken &&
 
 void Peer::onGetHeaders(BC::Proto::CMessageGetHeaders &getheaders)
 {
+  if (getheaders.BlockLocatorHashes.size() > MaxLocatorSize) {
+    ParentNode->RemovePeer(this);
+    return;
+  }
+
   BC::Proto::CMessageHeaders headers;
   for (const auto &hash: getheaders.BlockLocatorHashes) {
     auto It = BlockIndex_.blockIndex().find(hash);
@@ -450,12 +520,14 @@ void Peer::onGetHeaders(BC::Proto::CMessageGetHeaders &getheaders)
       BC::Common::BlockIndex *index = It->second;
       index = index->Next;
       while (index && counter < 2000) {
-        if (index->Header.GetHash() == getheaders.HashStop)
-          break;
         BC::Proto::CBlockHeaderNet header;
         // TODO: don't copy header!
         header.Header = index->Header;
         headers.Headers.emplace_back(std::move(header));
+        // The stop header is the last one sent, as Core has it: a peer that asks up to the block
+        // announced to it must get that block's header
+        if (index->Header.GetHash() == getheaders.HashStop)
+          break;
         index = index->Next;
         counter++;
       }
@@ -472,8 +544,12 @@ void Peer::onGetHeaders(BC::Proto::CMessageGetHeaders &getheaders)
 
 void Peer::onGetBlocks(BC::Proto::CMessageGetBlocks &getblocks)
 {
+  if (getblocks.BlockLocatorHashes.size() > MaxLocatorSize) {
+    ParentNode->RemovePeer(this);
+    return;
+  }
+
   BC::Proto::CMessageInv inv;
-  BC::Proto::CMessageInv inv2;
   for (const auto &hash: getblocks.BlockLocatorHashes) {
     auto It = BlockIndex_.blockIndex().find(hash);
     if (It != BlockIndex_.blockIndex().end()) {
@@ -484,7 +560,7 @@ void Peer::onGetBlocks(BC::Proto::CMessageGetBlocks &getblocks)
         if (index->Header.GetHash() == getblocks.HashStop)
           break;
         BC::Proto::CInventoryVector iv;
-        iv.Type = BC::Common::hasWitness() ? BC::Proto::CInventoryVector::MSG_WITNESS_BLOCK : BC::Proto::CInventoryVector::MSG_BLOCK;
+        iv.Type = BC::Proto::CInventoryVector::MSG_BLOCK;
         iv.Hash = index->Header.GetHash();
         inv.Inventory.emplace_back(iv);
         index = index->Next;
@@ -501,13 +577,22 @@ void Peer::onGetBlocks(BC::Proto::CMessageGetBlocks &getblocks)
 
 void Peer::onGetData(BC::Proto::CMessageGetData &getdata)
 {
+  if (getdata.Inventory.size() > MaxInventorySize) {
+    ParentNode->RemovePeer(this);
+    return;
+  }
+
   auto handler = [this](void *data, size_t size) {
-    sendMessage(MessageTy::block, data, size);
+    ServedQueuedBytes_.fetch_add(size, std::memory_order_relaxed);
+    sendMessage(MessageTy::block, data, size, servedBlockSentCb, new CServedBlock{this, size});
   };
 
   {
     BlockSearcher searcher(Storage_.blockDb(), handler, [this](){ postQuitOperation(Base); });
     for (const auto &inv: getdata.Inventory) {
+      // The rest of the request is dropped: the peer does not read what it has asked for already
+      if (ServedQueuedBytes_.load(std::memory_order_relaxed) > MaxServedQueuedBytes)
+        break;
       if (inv.Type == BC::Proto::CInventoryVector::MSG_BLOCK || inv.Type == BC::Proto::CInventoryVector::MSG_WITNESS_BLOCK) {
         // TODO: don't send witness data on MSG_BLOCK request
         searcher.add(BlockIndex_, inv.Hash);
@@ -521,7 +606,7 @@ void Peer::onGetData(BC::Proto::CMessageGetData &getdata)
     SmallStream<16384> stream;
     BC::Proto::CMessageInv inv;
     inv.Inventory.resize(1);
-    inv.Inventory[0].Type = BC::Common::hasWitness() ? BC::Proto::CInventoryVector::MSG_WITNESS_BLOCK : BC::Proto::CInventoryVector::MSG_BLOCK;
+    inv.Inventory[0].Type = BC::Proto::CInventoryVector::MSG_BLOCK;
     inv.Inventory[0].Hash = BlockIndex_.best()->Header.GetHash();
     BC::serialize(stream, inv);
     sendMessage(MessageTy::inv, stream.data(), stream.sizeOf());
@@ -544,28 +629,34 @@ void Peer::onPong(BC::Proto::CMessagePong &pong)
     auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(now - PingStartTime_).count();
     PingStartTime_ = TimeUnknown;
     PingIteration_ = 0;
-    if (diff > 0) {
+    // Negative: the answer overtook the start time of its own ping, nothing to measure
+    if (diff >= 0)
       PingTimes_[PingTimesIdx_++ % PingTimes_.size()] = static_cast<unsigned>(diff);
 
-      if (enterEventScope()) {
-        if (BlockSource_.get())
-          userEventStartTimer(pingEvent, 3*1000000, 1);
-        else
-          userEventStartTimer(pingEvent, 60*1000000, 1);
-        leaveEventScope();
-      }
+    // After every answer, one within the same millisecond included: a peer that is never pinged
+    // again is never found dead
+    if (enterEventScope()) {
+      if (BlockSource_.get())
+        userEventStartTimer(pingEvent, 3*1000000, 1);
+      else
+        userEventStartTimer(pingEvent, 60*1000000, 1);
+      leaveEventScope();
     }
   }
 }
 
 void Peer::onInv(BC::Proto::CMessageInv &inv)
 {
+  if (inv.Inventory.size() > MaxInventorySize) {
+    ParentNode->RemovePeer(this);
+    return;
+  }
+
   BC::Proto::CMessageGetData getBlocks;
   xvector<BC::Proto::TxHashTy> txids;
   for (const auto &element: inv.Inventory) {
     switch (element.Type) {
       case BC::Proto::CInventoryVector::ERROR :
-        LOG_F(WARNING, "Peer %s send error: %s", Name.c_str(), element.Hash.getHexLE().c_str());
         break;
       case BC::Proto::CInventoryVector::MSG_TX :
       case BC::Proto::CInventoryVector::MSG_WITNESS_TX :
@@ -600,6 +691,11 @@ void Peer::onInv(BC::Proto::CMessageInv &inv)
 
 void Peer::onNotFound(BC::Proto::CMessageInv &notfound)
 {
+  if (notfound.Inventory.size() > MaxInventorySize) {
+    ParentNode->RemovePeer(this);
+    return;
+  }
+
   xvector<BC::Proto::TxHashTy> txids;
   for (const auto &element: notfound.Inventory) {
     if (element.Type == BC::Proto::CInventoryVector::MSG_TX || element.Type == BC::Proto::CInventoryVector::MSG_WITNESS_TX)
@@ -638,18 +734,23 @@ void Peer::requestTransactions(const xvector<BC::Proto::TxHashTy> &txids)
 
 void Peer::onBlockData(void *data, size_t size, size_t memorySize, std::chrono::time_point<std::chrono::steady_clock> receivedTime)
 {
-  // Header only: it is all the download bookkeeping needs and it names the index
-  BC::Proto::CBlockHeader header;
+  // Header only: it is all the download bookkeeping needs and it names the index. Measured
+  // before it gets its memory, as the lists of the other messages are
+  BC::Proto::BlockHashTy hash;
   {
     xmstream stream(data, size);
-    if (!unserializeAndCheck(stream, header)) {
+    size_t headerSize = 0;
+    BC::Proto::CBlockHeader *header = BC::unpack2<BC::Proto::CBlockHeader>(stream, &headerSize);
+    if (!header) {
       LOG_F(ERROR, "Peer %s: can't unserialize block", Name.c_str());
       operator delete(data);
+      ParentNode->RemovePeer(this);
       return;
     }
-  }
 
-  BC::Proto::BlockHashTy hash = header.GetHash();
+    hash = header->GetHash();
+    operator delete(header);
+  }
 
   uint32_t sub = 0x10;
   bool scheduledBlock = false;
@@ -679,7 +780,8 @@ void Peer::onBlockData(void *data, size_t size, size_t memorySize, std::chrono::
 
 void Peer::onReject(BC::Proto::CMessageReject &reject)
 {
-  LOG_F(WARNING, "Reject message: %s; reason: %s", reject.Message.c_str(), reject.Reason.c_str());
+  // The strings are the peer's and can be as long as a message
+  LOG_F(WARNING, "Peer %s: reject message: %.32s; reason: %.128s", Name.c_str(), reject.Message.c_str(), reject.Reason.c_str());
 }
 
 void Peer::downloadHeaders(xvector<BC::Proto::BlockHashTy> &&blockLocator, const BC::Proto::BlockHashTy &hashStop)
@@ -699,8 +801,10 @@ void Peer::downloadHeaders(xvector<BC::Proto::BlockHashTy> &&blockLocator, const
   else
     headerChainHeight.setNull();
 
-  sendMessage(MessageTy::getheaders, stream.data(), stream.sizeOf());
+  // Before the send: the answer of a near peer is handled on another thread, and clearing the
+  // time must not come first
   HeaderDownloadingStartTime_ = std::chrono::steady_clock::now();
+  sendMessage(MessageTy::getheaders, stream.data(), stream.sizeOf());
 }
 
 void Peer::getData(const BC::Proto::CMessageGetData &getdata)
@@ -712,10 +816,12 @@ void Peer::getData(const BC::Proto::CMessageGetData &getdata)
 
 void Peer::inv(const xvector<BC::Proto::BlockHashTy> &hashes)
 {
+  // The witness flag belongs to getdata only (BIP144): an announcement carrying it is no block
+  // announcement to the peer
   BC::Proto::CMessageInv inv;
   inv.Inventory.resize(hashes.size());
   for (size_t i = 0, ie = hashes.size(); i < ie; i++) {
-    inv.Inventory[i].Type = BC::Common::hasWitness() ? BC::Proto::CInventoryVector::MSG_WITNESS_BLOCK : BC::Proto::CInventoryVector::MSG_BLOCK;
+    inv.Inventory[i].Type = BC::Proto::CInventoryVector::MSG_BLOCK;
     inv.Inventory[i].Hash = hashes[i];
   }
 
@@ -783,7 +889,8 @@ void Peer::downloadBlocks(std::vector<BC::Proto::BlockHashTy> &hashes)
 
 void Peer::cancelDownloadBlocks()
 {
-  blockDownloading = 0;
+  // The loop flag only: block handlers in flight keep their counts, and take them back themselves
+  blockDownloading.fetch_and(~0xFu);
   ParentNode->setMode(EBlockPipelineMode::Live);
 }
 
@@ -796,13 +903,18 @@ void Peer::ping()
   outMsg.Nonce = PingLastNonce_;
   BC::serialize(stream, outMsg);
 
-  sendMessage(MessageTy::ping, stream.data(), stream.sizeOf());
   PingStartTime_ = std::chrono::steady_clock::now();
+  sendMessage(MessageTy::ping, stream.data(), stream.sizeOf());
 }
 
 bool Peer::isAlive()
 {
   auto now = std::chrono::steady_clock::now();
+  // Only the first message has a timeout on the socket: a peer that stops between its version and
+  // its verack would hold the slot, and for a seed the address, for good
+  if (!IsConnected.load(std::memory_order_acquire))
+    return std::chrono::duration_cast<std::chrono::seconds>(now - CreatedTime_).count() < HandshakeTimeoutInSeconds;
+
   auto pingTime = std::chrono::duration_cast<std::chrono::seconds>(now - PingStartTime_).count();
   auto headerTime = std::chrono::duration_cast<std::chrono::seconds>(now - HeaderDownloadingStartTime_).count();
   auto blockTime = std::chrono::duration_cast<std::chrono::seconds>(now - BlockDownloadingStartTime_).count();
@@ -839,8 +951,8 @@ void Peer::serializeJson(xmstream &stream) const
   ::serializeJson(stream, "userAgent", UserAgent_); stream.write(',');
   ::serializeJson(stream, "services", Services); stream.write(',');
   ::serializeJson(stream, "latency", averagePing()); stream.write(',');
-  ::serializeJson(stream, "sentBytes", receivedBytes()); stream.write(',');
-  ::serializeJson(stream, "receivedBytes", sentBytes()); stream.write(',');
+  ::serializeJson(stream, "sentBytes", sentBytes()); stream.write(',');
+  ::serializeJson(stream, "receivedBytes", receivedBytes()); stream.write(',');
   stream.write("\"receivedCommands\": [");
   for (unsigned i = 1; i < static_cast<unsigned>(MessageTy::last); i++) {
     if (i != 1)
@@ -886,9 +998,12 @@ void Node::AddPeer(const HostAddress &address, const char *name, aioObject *obje
 
   Peer *rawPeer = new Peer(*BlockIndex_, *ChainParams_, *Storage_, this, Base, ThreadsNum_, WorkerThreadsNum_, address, object, name);
   if (!rawPeer->Socket) {
-    // Only the outgoing path binds a local port; without a socket the peer has nothing to unwind
-    LOG_F(ERROR, "Can't create outgoing socket for %s", name);
-    --OutgoingConnections_;
+    // No local port or no descriptors; without a socket the peer has nothing to unwind
+    LOG_F(ERROR, "Can't create a socket for %s", name);
+    if (object)
+      --IncomingConnections_;
+    else
+      --OutgoingConnections_;
     delete rawPeer;
     return;
   }
@@ -908,30 +1023,31 @@ void Node::AddPeer(const HostAddress &address, const char *name, aioObject *obje
   peer.get()->start();
 }
 
-void Node::connectSeedAddresses(std::chrono::time_point<std::chrono::steady_clock> now)
+void Node::connectSeedAddresses(std::chrono::time_point<std::chrono::steady_clock> now, bool hasConnectedPeers)
 {
+  // The pause between attempts doubles from 4 seconds: up to 68 minutes while the node has peers,
+  // up to 64 seconds while it has none
+  unsigned maxDoublings = hasConnectedPeers ? 11 : 5;
   for (auto &seed: Seeds_) {
     auto It = Peers.find(seed.Address);
     if (It != Peers.end()) {
       PeerPtr peer(*It->second);
       if (peer.get()) {
-        // Only a finished handshake clears the count: a connect still in flight is a peer too, and
-        // clearing for it retries a silent address every other pass for good
-        if (peer.get()->IsConnected.load(std::memory_order_acquire))
+        // Ten minutes of a connection clear the count: a full node that takes us and drops us in
+        // seconds is retried as rarely as a silent address
+        if (peer.get()->IsConnected.load(std::memory_order_acquire) && now - seed.LastAttempt >= std::chrono::minutes(10))
           seed.Attempts = 0;
         continue;
       }
     }
 
     // No slot: the address waits with its attempt uncounted, AddPeer has only a warning for it
-    if (now < seed.NextAttempt || OutgoingConnections_ >= OutgoingConnectionsLimit_)
+    auto pause = std::chrono::seconds(2 << std::min(seed.Attempts, maxDoublings));
+    if (now - seed.LastAttempt < pause || OutgoingConnections_ >= OutgoingConnectionsLimit_)
       continue;
 
-    // 4, 8, 16, 32, 64 seconds: an address that never answers must not spin the connect path
-    seed.NextAttempt = now + std::chrono::seconds(4 << std::min(seed.Attempts, 4u));
-    // A failed connect leaves no line of its own: this one stands for the whole series
-    if (seed.Attempts++ == 1)
-      LOG_F(WARNING, "No connection to %s, retrying without further notice", seed.Name.c_str());
+    seed.LastAttempt = now;
+    seed.Attempts++;
     AddPeer(seed.Address, seed.Name.c_str(), nullptr);
   }
 }
@@ -941,7 +1057,7 @@ void Node::RemovePeer(Peer *peer)
   if (peer->Deleted_++ == 0) {
     // Without a finished handshake there was no peer to lose: silent addresses are retried for good
     if (peer->IsConnected.load(std::memory_order_acquire))
-      LOG_F(WARNING, "Peer %s: disconnecting...", peer->Name.c_str());
+      LOG_F(INFO, "Peer %s disconnected", peer->Name.c_str());
     // Slot is free again: without this the limit is a ratchet and reconnects die after
     // outgoingConnectionsLimit disconnects
     if (peer->Incoming)
@@ -952,6 +1068,10 @@ void Node::RemovePeer(Peer *peer)
     intrusive_ptr<BlockSource> blockSourcePtr(peer->BlockSource_);
     if (blockSourcePtr.get())
       disconnectPeerFromBlockSource(peer, blockSourcePtr);
+    // Its batch will not end. The destructor says the same after the last handler, but it runs
+    // when the last reference goes, and blocks held for the sync minimum should not wait for that
+    if ((peer->blockDownloading.load() & 0xF) == 2)
+      setMode(EBlockPipelineMode::Live);
 
     peer->deleteEvents();
     TxRelay_.peerGone(peer);
@@ -980,6 +1100,10 @@ void Node::OnGetAddr(Peer *peer)
   BC::Proto::CMessageAddr addr;
 
   enumeratePeers([&addr](Peer *connectedPeer) {
+    // Addresses this node has connected to and talked with: an incoming peer is known by a port
+    // nobody can connect to
+    if (connectedPeer->Incoming || !connectedPeer->IsConnected.load(std::memory_order_acquire))
+      return;
     BC::Proto::CNetworkAddress networkAddress;
     networkAddress.Addr.setIpv4(connectedPeer->Address.ipv4);
     networkAddress.Addr.Port = htons(connectedPeer->Address.port);
@@ -1003,6 +1127,10 @@ void Node::Start()
   // never carry the flag
   Pipeline_->setRelayCallback([this](const std::vector<BC::Common::BlockIndex*> &connected) {
     enumeratePeers([&connected](Peer *peer) {
+      // Before the handshake a message is a protocol violation, and to an address still being
+      // connected it would go out ahead of the version
+      if (!peer->IsConnected.load(std::memory_order_acquire))
+        return;
       for (const auto index: connected)
         peer->inv({index->Header.GetHash()});
     });
@@ -1023,7 +1151,7 @@ void Node::OnBCNodeConnection(HostAddress address, aioObject *object)
     snprintf(addressAsString, sizeof(addressAsString), "%s:%u", inet_ntoa(a), static_cast<unsigned>(address.port));
   }
 
-  LOG_F(INFO, "Incoming connection from %s", addressAsString);
+  // No line: an incoming connection is nobody until its handshake, and that one is reported
   AddPeer(address, addressAsString, object);
 }
 
@@ -1037,8 +1165,6 @@ void Node::Sync()
   uint32_t peersHeight = 0;
   std::vector<PeerPtr> candidatesForSync;
 
-  connectSeedAddresses(now);
-
   // Released before the peer walk on purpose: peers leave the stuck source and become candidates in
   // this same pass, so a new cycle of headers starts right away
   {
@@ -1047,6 +1173,9 @@ void Node::Sync()
     if (activeSource.get() && activeSource.get()->stalled(best->Height, now)) {
       LOG_F(WARNING, "Block source made no progress for a minute, restarting headers download");
       BlockSources_.releaseBlockSource(activeSource.get());
+      // Nothing is coming: blocks the pipeline holds for the sync minimum would wait for a batch
+      // whose end switches the mode, and such a batch may not exist anymore
+      setMode(EBlockPipelineMode::Live);
     }
   }
 
@@ -1056,15 +1185,12 @@ void Node::Sync()
       return;
     }
 
-    // Finished source must be released, not just dropped: unreleased it keeps
-    // hasActiveBlockSource() true forever. Done before the candidate check on purpose
+    // A finished source is released before the candidate check: unreleased it keeps
+    // hasActiveBlockSource() true forever. Only an idle peer has no loop of its own to move on
     intrusive_ptr<BlockSource> blockSourcePtr(peer->BlockSource_);
-    if (blockSourcePtr.get() && blockSourcePtr.get()->downloadFinished()) {
-      if (switchBlockSource(peer, blockSourcePtr.get()))
-        peer->scheduleBlocksDownload(100*1000);
-      else if (!peer->BlockSource_.get())
-        peer->cancelDownloadBlocks();
-    }
+    if (blockSourcePtr.get() && blockSourcePtr.get()->downloadFinished() &&
+        switchBlockSource(peer, blockSourcePtr.get()) && peer->startDownloadBlocks())
+      peer->scheduleBlocksDownload(100*1000);
 
     if (peer->IsConnected.load(std::memory_order_acquire)) {
       hasConnectedPeers = true;
@@ -1074,11 +1200,17 @@ void Node::Sync()
     }
   });
 
+  // After the walk: it frees the slots of dead peers and knows whether the node has any peer at all
+  connectSeedAddresses(now, hasConnectedPeers);
+  if (AcceptPaused_.exchange(false, std::memory_order_acq_rel))
+    aioAccept(bcNodeSocket, 0, bcnodeAcceptCb, this);
+
   if (!BlockSources_.hasActiveBlockSource() && !candidatesForSync.empty()) {
     // Select peer with longest chain
     auto sortPredicate = [](const PeerPtr &l, const PeerPtr &r) {
+      // The last one is taken: the highest chain, the lowest ping among equal ones
       if (l.get()->StartHeight == r.get()->StartHeight)
-        return l.get()->averagePing() < r.get()->averagePing();
+        return l.get()->averagePing() > r.get()->averagePing();
       else
         return l.get()->StartHeight < r.get()->StartHeight;
     };
@@ -1130,6 +1262,13 @@ void Node::Sync(Peer *currentPeer, const xvector<BC::Proto::CBlockHeaderNet> &he
     std::vector<BC::Common::BlockIndex*> indexes;
     if (headers.empty()) {
       LOG_F(INFO, "%s: headers downloading finished", currentPeer->Name.c_str());
+      // The peer has shown its whole chain: the height from its handshake is no evidence anymore,
+      // and a chain with no more work than ours is no reason for a sync, whatever its height
+      BC::Common::BlockIndex *best = BlockIndex_->best();
+      BC::Common::BlockIndex *tip = currentPeer->HeadersTip_;
+      uint32_t shown = tip && tip->hasFlags(BFHeaderReady) && tip->ChainWork > best->ChainWork ? tip->knownHeight() : best->Height;
+      if (shown < currentPeer->StartHeight.load(std::memory_order_relaxed))
+        currentPeer->StartHeight.store(shown, std::memory_order_relaxed);
       blockSource->setHeadersDownloadingFinished(token.consume(blockSource));
       return;
     }
@@ -1156,9 +1295,9 @@ void Node::Sync(Peer *currentPeer, const xvector<BC::Proto::CBlockHeaderNet> &he
     for (size_t i = 0, ie = headers.size(); i != ie; i++) {
       const BC::Proto::CBlockHeader &header = headers[i].Header;
       if (i && header.HashPrevBlock != prevHash) {
-        // TODO: stop downloading process using this peer
+        // Gone, not only off the source: with its height it would be the producer again at once
         LOG_F(INFO, "%s: invalid header sequence received", currentPeer->Name.c_str());
-        disconnectPeerFromBlockSource(currentPeer, blockSourcePtr);
+        RemovePeer(currentPeer);
         return;
       }
 
@@ -1189,7 +1328,7 @@ void Node::Sync(Peer *currentPeer, const xvector<BC::Proto::CBlockHeaderNet> &he
     for (size_t i = 0; i < headers.size(); i++) {
       if (!workValid[i]) {
         LOG_F(INFO, "%s: invalid header with hash %s received", currentPeer->Name.c_str(), headers[i].Header.GetHash().getHexLE().c_str());
-        disconnectPeerFromBlockSource(currentPeer, blockSourcePtr);
+        RemovePeer(currentPeer);
         return;
       }
 
@@ -1198,11 +1337,14 @@ void Node::Sync(Peer *currentPeer, const xvector<BC::Proto::CBlockHeaderNet> &he
     }
 
     currentPeer->noteHeight(index->knownHeight());
+    currentPeer->HeadersTip_ = index;
     // Use the received header: indexes.front()->Prev may still be under construction.
     auto *prev = BlockIndex_->indexByHash(headers.front().Header.HashPrevBlock);
     blockSource->enqueue(std::move(indexes), prev, token.consume(blockSource));
   } else {
-    if (headers.empty())
+    // Without a probe sent there is nothing to compare with: headers the peer was not asked for, or
+    // a late answer to a download it produced before
+    if (headers.empty() || !currentPeer->LastAskedBlock_)
       return;
 
     if (headers.front().Header.GetHash() == currentPeer->LastAskedBlock_->Header.GetHash()) {
@@ -1251,8 +1393,9 @@ void Node::Sync(Peer *peer,
   size_t unpackedSize = 0;
   xmstream stream(data, size);
   auto *block = BTC::unpack2<BC::Proto::CBlock>(stream, &unpackedSize);
+  const bool unpacked = block && stream.remaining() == 0;
   EBlockDataResult result = EBlockDataResult::Invalid;
-  if (block && stream.remaining() == 0) {
+  if (unpacked && bodyMatchesHeader(*block)) {
     intrusive_ptr<BC::Common::CIndexCacheObject> object(
       new BC::Common::CIndexCacheObject(&Storage_->cache(), data, size, memorySize,
                                        block, unpackedSize, !scheduledBlock));
@@ -1267,16 +1410,11 @@ void Node::Sync(Peer *peer,
     Pipeline_->setMode(EBlockPipelineMode::Live);
 
   if (result == EBlockDataResult::Invalid) {
-    // The header unserialized in onBlockData, the body did not: nothing of the block survived,
-    // and the stalled-block collector asks somebody else for it
-    LOG_F(ERROR, "%s: can't unserialize block %s, stop downloading blocks from this peer",
-          peer->Name.c_str(), hash.getHexLE().c_str());
-    intrusive_ptr<BlockSource> blockSourcePtr(peer->BlockSource_);
-    if (blockSourcePtr.get())
-      disconnectPeerFromBlockSource(peer, blockSourcePtr);
-    // Same reason as in scheduleBlocksDownload: a peer left without a source keeps the loop flag
-    // raised, and the next connect can't start downloading
-    peer->cancelDownloadBlocks();
+    // Nothing of the block survived and its index is as it was: the peer goes, and what it was
+    // asked for returns to the download
+    LOG_F(ERROR, "%s: block %s %s", peer->Name.c_str(), hash.getHexLE().c_str(),
+          unpacked ? "does not match its header" : "can't be unserialized");
+    RemovePeer(peer);
     return;
   }
 
@@ -1337,9 +1475,29 @@ void Node::Sync(Peer *peer,
     }
   }
 }
-void Node::Sync(std::vector<BC::Proto::BlockHashTy>&)
+void Node::Sync(std::vector<BC::Proto::BlockHashTy> &hashes)
 {
-  // TODO: check that hashes belongs to current block source
+  // What a removed peer was asked for and did not send goes back to the front of the download:
+  // left alone, the hole is looked for only when the cache has filled up above it
+  bool newSourceCreated;
+  intrusive_ptr<BlockSource> blockSource = BlockSources_.head(0, false, newSourceCreated);
+  if (!blockSource.get())
+    return;
+
+  std::vector<BC::Common::BlockIndex*> indexes;
+  for (const auto &hash: hashes) {
+    auto It = BlockIndex_->blockIndex().find(hash);
+    if (It != BlockIndex_->blockIndex().end() && !It->second->hasFlags(BFDataWriteStarted)) {
+      It->second->DownloadingStartTime = TimeUnknown;
+      indexes.push_back(It->second);
+    }
+  }
+
+  std::sort(indexes.begin(), indexes.end(), [](const BC::Common::BlockIndex *l, const BC::Common::BlockIndex *r) {
+    return l->knownHeight() < r->knownHeight();
+  });
+  if (!indexes.empty())
+    blockSource.get()->enqueueHighPriority(std::move(indexes));
 }
 
 bool Node::StartTcpServer(HostAddress address, const char *name, aioObject **socket, aioAcceptCb callback)
@@ -1392,10 +1550,22 @@ void Node::buildBlockLocator(xvector<BC::Proto::BlockHashTy> &hashes, BC::Common
 
 bool Node::connectPeerToBlockSource(Peer *peer, BlockSource *current, BlockSource *next, bool isProducer)
 {
+  // A peer without a finished handshake is asked for nothing
+  if (!peer->IsConnected.load(std::memory_order_acquire))
+    return false;
+
   if (peer->BlockSource_.compare_and_exchange(current, next)) {
-    LOG_F(INFO, "Begin downloading %s from %s", isProducer ? "headers & blocks" : "blocks", peer->Name.c_str());
     peer->IsProducerPeer_ = isProducer;
+    // Removed meanwhile: RemovePeer may have looked for the source before it was here, and
+    // nobody else would take it from a peer that is gone
+    if (peer->Deleted_.load(std::memory_order_acquire)) {
+      peer->BlockSource_.reset();
+      return false;
+    }
+
+    LOG_F(INFO, "Begin downloading %s from %s", isProducer ? "headers & blocks" : "blocks", peer->Name.c_str());
     if (isProducer) {
+      peer->HeadersTip_ = nullptr;
       xvector<BC::Proto::BlockHashTy> blockLocator;
       buildBlockLocator(blockLocator, BlockIndex_->best());
       peer->downloadHeaders(std::move(blockLocator), BC::Proto::BlockHashTy::zero());
@@ -1440,25 +1610,28 @@ void Node::disconnectPeerFromBlockSource(Peer *peer, intrusive_ptr<BlockSource> 
 bool Node::scheduleBlocksDownload(Peer *slave)
 {
   intrusive_ptr<BlockSource> blockSourcePtr(slave->BlockSource_);
+  if (blockSourcePtr.get() && blockSourcePtr.get()->downloadFinished()) {
+    // All blocks downloaded, switch to other block source or stop downloading blocks. Whoever
+    // makes the switch, the loop stays with this thread
+    switchBlockSource(slave, blockSourcePtr.get());
+    if (slave->BlockSource_.get()) {
+      slave->scheduleBlocksDownload(100*1000);
+      return false;
+    }
+    blockSourcePtr = nullptr;
+  }
+
   if (!blockSourcePtr.get()) {
     // Peer without a source is the normal state of a synced node, nothing to report. The loop flag
     // has to be dropped anyway, otherwise the next connect can't start downloading
     slave->cancelDownloadBlocks();
+    // A source connected between the check and the drop saw the flag raised and started no loop
+    if (slave->BlockSource_.get() && slave->startDownloadBlocks())
+      slave->scheduleBlocksDownload(100*1000);
     return false;
   }
 
   BlockSource &blockSource = *blockSourcePtr.get();
-
-  if (blockSource.downloadFinished()) {
-    // All blocks downloaded, switch to other block source or stop downloading blocks
-    if (switchBlockSource(slave, &blockSource))
-      slave->scheduleBlocksDownload(100*1000);
-    else if (!slave->BlockSource_.get())
-      // Lost the switch to a concurrent one: that thread owns the loop now, don't reset it
-      slave->cancelDownloadBlocks();
-
-    return false;
-  }
 
   // Calculate coefficient for adjusting batch size
   bool blockCacheOverflow = Storage_->cache().overflow();
@@ -1494,8 +1667,6 @@ bool Node::scheduleBlocksDownload(Peer *slave)
     }
   }
 
-  LOG_F(WARNING, "%s: download time: %u, last batch size: %zu, new batch size: %zu; ping: %u", slave->Name.c_str(), slave->averageDownloadTime(), slave->LastBatchSize_, batchSize, slave->averagePing());
-
   auto *lastKnown = blockSource.lastKnownIndex();
   if (!slave->IsProducerPeer_ && lastKnown && lastKnown->hasFlags(BFHeaderReady)) {
     // lastKnownIndex is null until the first headers batch lands: the retry queue can feed a
@@ -1511,23 +1682,12 @@ bool Node::scheduleBlocksDownload(Peer *slave)
     }
   }
 
-  auto now = std::chrono::steady_clock::now();
+  // dequeue gives only what is to be asked for
   std::vector<BC::Proto::BlockHashTy> hashes;
-  for (const auto &index: indexes) {
-    auto downloadTime = std::chrono::duration_cast<std::chrono::seconds>(now - index->DownloadingStartTime).count();
-    uint32_t flags = index->Flags.load(std::memory_order_acquire);
-    // HeaderDone makes the hash readable; DataWriteStarted only suppresses duplicate downloads.
-    if ((flags & (BFHeaderDone | BFDataWriteStarted | BFInvalid)) == BFHeaderDone &&
-        (index->DownloadingStartTime == TimeUnknown || downloadTime > 8)) {
-      index->DownloadingStartTime = now;
-      hashes.emplace_back(index->Header.GetHash());
-    }
-  }
-
-  if (!hashes.empty())
-    slave->downloadBlocks(hashes);
-  else
-    slave->scheduleBlocksDownload(1*1000000);
+  hashes.reserve(indexes.size());
+  for (const auto &index: indexes)
+    hashes.emplace_back(index->Header.GetHash());
+  slave->downloadBlocks(hashes);
 
 //  LOG_F(WARNING, "Requested %zu blocks from %s ([%s(%u), %s(%u)]", hashes.size(), slave->Name.c_str(), hashes.front().ToString().c_str(), indexes.front()->Height, hashes.back().ToString().c_str(), indexes.back()->Height);
   return true;

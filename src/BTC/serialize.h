@@ -231,7 +231,12 @@ template<> struct Io<std::string> {
   static inline void unserialize(xmstream &src, std::string &data) {
     uint64_t length;
     unserializeVarSize(src, length);
-    data.assign(src.seek<const char>(length), length);
+    // The length is the sender's: past the end of the data seek answers null, and the read
+    // fails as any other does
+    if (const char *chars = src.seek<const char>(length))
+      data.assign(chars, length);
+    else
+      data.clear();
   }
 };
 

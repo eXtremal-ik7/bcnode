@@ -103,10 +103,11 @@ void BlockSource::processTask(TaskHP *task)
     auto now = std::chrono::steady_clock::now();
     std::vector<BC::Common::BlockIndex*> stalledBlocks;
     while (index && !index->hasFlags(BFOnChain)) {
-      // Data being attached is not a stalled download, even before DataDone is published.
-      if (!index->hasFlags(BFDataWriteStarted) &&
+      // Data being attached is not a stalled download, even before DataDone is published; the
+      // same test as in dequeue, or a block passed over there is collected again and again
+      if ((index->Flags.load(std::memory_order_acquire) & (BFHeaderDone | BFDataWriteStarted | BFInvalid)) == BFHeaderDone &&
           (index->DownloadingStartTime == std::chrono::time_point<std::chrono::steady_clock>::max() ||
-           std::chrono::duration_cast<std::chrono::seconds>(now-index->DownloadingStartTime).count() >= 8))
+           std::chrono::duration_cast<std::chrono::seconds>(now-index->DownloadingStartTime).count() >= RetryIntervalInSeconds))
         stalledBlocks.push_back(index);
       index = index->Prev;
     }
@@ -199,30 +200,40 @@ void BlockSource::processStalledBlocks(BC::Common::BlockIndex *frontier)
 
 bool BlockSource::dequeue(std::vector<BC::Common::BlockIndex*> &indexes, size_t indexesNum, bool highPriorityOnly)
 {
-  for (size_t i = 0; i < indexesNum; i++) {
-    BC::Common::BlockIndex *index;
-    if (!HighPriorityDownloadQueue_.try_pop(index))
-      break;
+  // Taken: no data yet and not asked for a moment ago. Stamped right here: popped and not yet
+  // stamped, a block looks never asked for to the collector
+  auto now = std::chrono::steady_clock::now();
+  BC::Common::BlockIndex *last = nullptr;
+  auto take = [&indexes, &last, now](BC::Common::BlockIndex *index) {
+    last = index;
+    // HeaderDone makes the hash readable; DataWriteStarted only suppresses duplicate downloads
+    if ((index->Flags.load(std::memory_order_acquire) & (BFHeaderDone | BFDataWriteStarted | BFInvalid)) != BFHeaderDone)
+      return;
+    if (index->DownloadingStartTime != std::chrono::time_point<std::chrono::steady_clock>::max() &&
+        std::chrono::duration_cast<std::chrono::seconds>(now - index->DownloadingStartTime).count() < RetryIntervalInSeconds)
+      return;
+    index->DownloadingStartTime = now;
     indexes.push_back(index);
-  }
+  };
+
+  BC::Common::BlockIndex *index;
+  while (indexes.size() < indexesNum && HighPriorityDownloadQueue_.try_pop(index))
+    take(index);
 
   if (indexes.empty() && !highPriorityOnly) {
-    for (size_t i = 0; i < indexesNum; i++) {
-      BC::Common::BlockIndex *index;
-      if (!DownloadQueue_.try_pop(index))
-        break;
+    while (indexes.size() < indexesNum && DownloadQueue_.try_pop(index)) {
       // A competing header writer may still own this stub. Keep its download queued;
       // return to the event loop instead of waiting for that writer.
       if (!index->hasFlags(BFHeaderDone)) {
         DownloadQueue_.push(index);
         break;
       }
-      indexes.push_back(index);
+      take(index);
     }
   }
 
-  if (!indexes.empty())
-    LastDequeued_[GetWorkerThreadId()] = indexes.back();
+  if (last)
+    LastDequeued_[GetWorkerThreadId()] = last;
   return !indexes.empty();
 }
 

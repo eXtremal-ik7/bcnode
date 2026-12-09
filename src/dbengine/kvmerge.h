@@ -224,6 +224,9 @@ public:
 
     ActiveIndexes_.swap(DeferredIndexes_);
     DeferredIndexes_.clear();
+    // The rows went to the disk past the engine: without this top() reads the snapshot of the
+    // flush above and finds no index at all
+    this->Engine_.refreshDisk();
     return true;
   }
 

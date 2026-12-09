@@ -259,15 +259,13 @@ void Storage::onQueuePush()
 
 void Storage::holdCompaction()
 {
-  LOG_F(INFO, "Sync started: compaction is held in every database");
-  UTXODb_.setAutoCompaction(false);
+  LOG_F(INFO, "Sync started: compaction is held in the archive databases");
   Archive_->setAutoCompaction(false);
 }
 
 void Storage::releaseCompaction()
 {
   LOG_F(INFO, "Sync is over: compaction runs again");
-  UTXODb_.setAutoCompaction(true);
   Archive_->setAutoCompaction(true);
 }
 

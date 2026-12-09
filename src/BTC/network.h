@@ -11,6 +11,7 @@
 #include "../loguru.hpp"
 
 #include <asyncio/asyncio.h>
+#include <asyncio/socket.h>
 #include <asyncioextras/btc.h>
 
 #include <p2putils/xmstream.h>
@@ -106,7 +107,8 @@ private:
     // headers only: keeps the message accounted in its block source until handled
     HeadersMessageToken HeadersToken;
     InternalMessage() : Data(nullptr) {}
-    InternalMessage(Peer *peer, MessageTy type, void *data, size_t size, size_t memorySize) : Source(peer), Type(type), Data(data), Size(size), MemorySize(memorySize) {}
+    InternalMessage(Peer *peer, MessageTy type, void *data, size_t size, size_t memorySize) :
+      Source(peer), Type(type), Data(data), Size(size), MemorySize(memorySize), Time(std::chrono::steady_clock::now()) {}
     ~InternalMessage() {
       operator delete(Data);
     }
@@ -125,17 +127,27 @@ private:
     return *heavyOperationStarted;
   }
 
-  void finishHeavyOperation(bool heavyOperation, bool heavyOperationStarted) {
-    if (heavyOperationStarted)
+  void finishHeavyOperation(bool heavyOperation) {
+    if (!heavyOperation)
+      return;
+    ActiveThreads_--;
+    // After the slot is given back: a message queued by a thread that found every slot taken is
+    // seen either by this check or by that thread's own
+    while (!MessageQueue_.empty()) {
+      if (ActiveThreads_++ >= WorkerThreadsNum_) {
+        ActiveThreads_--;
+        break;
+      }
       processMessageQueue();
-    if (heavyOperation)
       ActiveThreads_--;
+    }
   }
 
   static void socketDestructorCb(aioObjectRoot*, void *arg);
   static void eventDestructorCb(aioUserEvent*, void *arg);
   static void blockDownloadCb(aioUserEvent*, void *arg);
   static void pingEventCb(aioUserEvent*, void *arg);
+  static void servedBlockSentCb(AsyncOpStatus, BTCSocket*, void *arg);
 
   static void onConnectCb(AsyncOpStatus status, aioObject*, void *arg) { static_cast<Peer*>(arg)->onConnect(status); }
   static void onMessageCb(AsyncOpStatus status, BTCSocket*, char*, xmstream*, void *arg) { static_cast<Peer*>(arg)->onMessage(status); }
@@ -144,10 +156,10 @@ private:
   void onMessage(AsyncOpStatus status);
   static void processMessageQueue();
 
-  void onVersion(BC::Proto::CMessageVersion &version);
+  // False drops the peer
+  bool onVersion(BC::Proto::CMessageVersion &version);
   void onVerAck();
   void onGetAddr();
-  void onAddr(BC::Proto::CMessageAddr &addr);
   void onHeaders(BC::Proto::CMessageHeaders &getheaders, HeadersMessageToken &&token);
   void onGetBlocks(BC::Proto::CMessageGetBlocks &getblocks);
   void onGetData(BC::Proto::CMessageGetData &getdata);
@@ -205,10 +217,18 @@ private:
 private:
   static constexpr unsigned AvgWindowSize = 8;
   static constexpr uint64_t ConnectTimeout = 60*1000000;
+  static constexpr int64_t HandshakeTimeoutInSeconds = 120;
   static constexpr int64_t PingResponseTimeoutInSeconds = 30;
   static constexpr int64_t HeadersResponseTimeoutInSeconds = 12;
   static constexpr int64_t BlockDownloadingTimeoutInSeconds = 60;
   static constexpr size_t Limit = 67108864; // 64Mb
+  // Entries in one message, as Core has them: a message of the size limit holds millions
+  static constexpr size_t MaxInventorySize = 50000;
+  static constexpr size_t MaxHeadersSize = 2000;
+  static constexpr size_t MaxLocatorSize = 101;
+  static constexpr size_t MaxUserAgentSize = 256;
+  // Blocks sent on the peer's request and not yet taken by its socket
+  static constexpr size_t MaxServedQueuedBytes = Limit;
 
   template<typename T, size_t size> T avg(const std::array<T, size> &data, unsigned currentIdx, T defaultValue) const {
     T sum = 0;
@@ -246,6 +266,7 @@ private:
   std::atomic<bool> VersionReceived = false;
   std::atomic<bool> VerackReceived = false;
   std::atomic<bool> IsConnected = false;
+  const std::chrono::time_point<std::chrono::steady_clock> CreatedTime_ = std::chrono::steady_clock::now();
 
   // Peer height: the version message gives the value at handshake, noteHeight keeps it current
   std::atomic<uint32_t> StartHeight = 0;
@@ -256,7 +277,9 @@ private:
   std::string UserAgent_;
 
   // Downloading area
-  bool IsProducerPeer_;
+  bool IsProducerPeer_ = false;
+  // Last header of the download this peer is the producer of, null before the first
+  BC::Common::BlockIndex *HeadersTip_ = nullptr;
   atomic_intrusive_ptr<BlockSource> BlockSource_;
   BC::Proto::BlockHashTy headerChainHeight;
   BC::Common::BlockIndex *LastKnownBlock_ = nullptr;
@@ -268,6 +291,13 @@ private:
   std::atomic<uint32_t> receivedBlocks = 0;
   std::set<BC::Proto::BlockHashTy> ScheduledToDownload_;
   size_t LastBatchSize_ = 1;
+
+  // What asyncio keeps for a peer that reads slower than it asks: the send queue has no bound
+  struct CServedBlock {
+    Peer *Source;
+    size_t Size;
+  };
+  std::atomic<size_t> ServedQueuedBytes_ = 0;
 
   // Statistics area
   unsigned DownloadTimesIdx_ = 0;
@@ -350,9 +380,25 @@ private:
         std::invoke(proc, *this, data);
         return true;
       } else {
-        LOG_F(INFO, "Can't unserialize message %s", cmd);
+        LOG_F(INFO, "Peer %s: can't unserialize message %s", Name.c_str(), cmd);
         return false;
       }
+  }
+
+  // For a message that carries a list: the list is measured against the data before it gets its
+  // memory, a count alone asks for none
+  template<typename Msg, typename Fn> inline bool callHandlerUnpacked(const char *cmd, Fn proc) {
+    size_t size = 0;
+    Msg *msg = BC::unpack2<Msg>(ReceiveStream, &size);
+    if (msg) {
+      aioBtcRecv(Socket, Command, ReceiveStream, Limit, afNone, 0, onMessageCb, this);
+      std::invoke(proc, *this, *msg);
+      operator delete(msg);
+      return true;
+    } else {
+      LOG_F(INFO, "Peer %s: can't unserialize message %s", Name.c_str(), cmd);
+      return false;
+    }
   }
 
   // The message and its vectors in one allocation, as for headers: InternalMessage frees it with
@@ -365,12 +411,12 @@ private:
       MessageQueue_.push(new InternalMessage(this, type, msg, size, 0));
       return true;
     } else {
-      LOG_F(INFO, "Can't unserialize message %s", cmd);
+      LOG_F(INFO, "Peer %s: can't unserialize message %s", Name.c_str(), cmd);
       return false;
     }
   }
 
-  void sendMessage(MessageTy type, void *data, size_t size);
+  void sendMessage(MessageTy type, void *data, size_t size, btcSendCb *callback = nullptr, void *arg = nullptr);
 
 private:
   friend class Node;
@@ -404,12 +450,16 @@ private:
 
   std::atomic<unsigned> OutgoingConnections_ = 0;
   std::atomic<unsigned> IncomingConnections_ = 0;
+  // The accept that failed is asked for again by Sync
+  std::atomic<bool> AcceptPaused_ = false;
 
   // Addresses to keep an outgoing connection to (DNS seeds, addnode, forceNode)
   struct SeedAddress {
     HostAddress Address;
     std::string Name;
-    std::chrono::time_point<std::chrono::steady_clock> NextAttempt;
+    // The clock's epoch for an address not tried yet: no pause before the first attempt
+    std::chrono::time_point<std::chrono::steady_clock> LastAttempt;
+    // In a row, without a connection that lasted
     unsigned Attempts = 0;
   };
 
@@ -430,10 +480,19 @@ private:
 
   static void SyncCb(aioUserEvent*, void *arg) { static_cast<Node*>(arg)->Sync(); }
   static void bcnodeAcceptCb(AsyncOpStatus status, aioObject *object, HostAddress address, socketTy socketFd, void *arg) {
-    if (status == aosSuccess)
-      static_cast<Network::Node*>(arg)->OnBCNodeConnection(address, newSocketIo(aioGetBase(object), socketFd));
-    else
+    Network::Node *node = static_cast<Network::Node*>(arg);
+    if (status != aosSuccess) {
+      // Out of descriptors, as a rule: the connection stays in the backlog, and an accept asked
+      // for again at once fails again at once. The next Sync pass asks
       LOG_F(ERROR, "BCNode accept connection failed");
+      node->AcceptPaused_.store(true, std::memory_order_release);
+      return;
+    }
+
+    if (aioObject *accepted = newSocketIo(aioGetBase(object), socketFd))
+      node->OnBCNodeConnection(address, accepted);
+    else
+      socketClose(socketFd);
     aioAccept(object, 0, bcnodeAcceptCb, arg);
   }
 
@@ -469,10 +528,15 @@ public:
     RAND_bytes(reinterpret_cast<unsigned char*>(&LocalHostNonce_), sizeof(LocalHostNonce_));
   }
 
-  size_t PeerCount() { return Peers.size(); }
+  // Peers with a finished handshake; the map keeps a slot for every address ever seen
+  size_t PeerCount() {
+    size_t count = 0;
+    enumeratePeers([&count](Peer *peer) { count += peer->IsConnected.load(std::memory_order_acquire); });
+    return count;
+  }
   size_t SeedCount() { return Seeds_.size(); }
   // Registered before Start(); connecting them is Sync's business, at start and after every drop
-  void AddSeedAddress(const HostAddress &address, const char *name) { Seeds_.push_back({address, name, std::chrono::steady_clock::now(), 0}); }
+  void AddSeedAddress(const HostAddress &address, const char *name) { Seeds_.push_back({address, name, {}, 0}); }
   void AddPeer(const HostAddress &address, const char *name, aioObject *object);
   void RemovePeer(Peer *peer);
   void OnPeerConnected(Peer *peer);
@@ -512,7 +576,7 @@ public:
 
 private:
   bool StartTcpServer(HostAddress, const char *name, aioObject **socket, aioAcceptCb callback);
-  void connectSeedAddresses(std::chrono::time_point<std::chrono::steady_clock> now);
+  void connectSeedAddresses(std::chrono::time_point<std::chrono::steady_clock> now, bool hasConnectedPeers);
   void buildBlockLocator(xvector<BC::Proto::BlockHashTy> &hashes, BC::Common::BlockIndex *start);
 
   bool connectPeerToBlockSource(Peer *peer, BlockSource *current, BlockSource *next, bool isProducer);
