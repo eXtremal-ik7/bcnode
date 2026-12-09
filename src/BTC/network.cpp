@@ -909,18 +909,21 @@ void Node::AddPeer(const HostAddress &address, const char *name, aioObject *obje
 
 void Node::connectSeedAddresses(std::chrono::time_point<std::chrono::steady_clock> now)
 {
-  // Nothing to fill and nothing to say: AddPeer would only warn about the limit, once per address
-  if (OutgoingConnections_ >= OutgoingConnectionsLimit_)
-    return;
-
   for (auto &seed: Seeds_) {
     auto It = Peers.find(seed.Address);
-    if (It != Peers.end() && PeerPtr(*It->second).get()) {
-      seed.Attempts = 0;
-      continue;
+    if (It != Peers.end()) {
+      PeerPtr peer(*It->second);
+      if (peer.get()) {
+        // Only a finished handshake clears the count: a connect still in flight is a peer too, and
+        // clearing for it retries a silent address every other pass for good
+        if (peer.get()->IsConnected.load(std::memory_order_acquire))
+          seed.Attempts = 0;
+        continue;
+      }
     }
 
-    if (now < seed.NextAttempt)
+    // No slot: the address waits with its attempt uncounted, AddPeer has only a warning for it
+    if (now < seed.NextAttempt || OutgoingConnections_ >= OutgoingConnectionsLimit_)
       continue;
 
     // 4, 8, 16, 32, 64 seconds: an address that never answers must not spin the connect path
