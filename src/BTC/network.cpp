@@ -228,7 +228,8 @@ void Peer::onConnect(AsyncOpStatus status)
   // Send version message
   BC::Proto::CMessageVersion msg;
   msg.Version = BC::Configuration::ProtocolVersion;
-  msg.Services = 1; // NODE
+  // With the witness bit where the coin has it: a peer asks only such a node for the witness form
+  msg.Services = BC::Configuration::ServicesEnabled;
   msg.Timestamp = static_cast<uint64_t>(time(nullptr));
   msg.AddrRecv.Services = 0;
   msg.AddrRecv.setIpv4(0);
@@ -843,6 +844,12 @@ void Peer::onBlockData(void *data, size_t size, size_t memorySize, std::chrono::
 
 void Peer::onReject(BC::Proto::CMessageReject &reject)
 {
+  // A relayed transaction that the peer's policy refuses: old nodes answer so to each one, counted
+  if (reject.Message == "tx") {
+    ParentNode->txRelay().rejectedByPeer();
+    return;
+  }
+
   // The strings are the peer's and can be as long as a message
   LOG_F(WARNING, "Peer %s: reject message: %.32s; reason: %.128s", Name.c_str(), reject.Message.c_str(), reject.Reason.c_str());
 }

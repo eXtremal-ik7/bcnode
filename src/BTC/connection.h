@@ -154,12 +154,13 @@ private:
     // Send version message
     BC::Proto::CMessageVersion msg;
     msg.Version = BC::Configuration::ProtocolVersion;
-    msg.Services = 1; // NODE
+    // As the node says it: the peer then treats the terminal the way it treats the node
+    msg.Services = BC::Configuration::ServicesEnabled;
     msg.Timestamp = static_cast<uint64_t>(time(nullptr));
     msg.AddrRecv.Services = 0;
     msg.AddrRecv.setIpv4(0);
     msg.AddrRecv.Port = 0;
-    msg.AddrFrom.Services = 0; // NODE
+    msg.AddrFrom.Services = BC::Configuration::ServicesEnabled;
     msg.AddrFrom.reset();
     msg.AddrFrom.Port = 0;
     msg.Nonce = rand();

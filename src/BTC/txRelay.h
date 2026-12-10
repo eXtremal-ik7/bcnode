@@ -46,6 +46,8 @@ public:
     // Asked of this node by getdata: given, and answered with notfound
     std::atomic<uint64_t> Served = 0;
     std::atomic<uint64_t> NotFound = 0;
+    // Reject messages of peers for transactions given to them
+    std::atomic<uint64_t> RejectedByPeers = 0;
   };
 
   CTxRelay(BC::Mempool::CMempool &mempool, Node &node);
@@ -66,6 +68,7 @@ public:
     Stats_.Served.fetch_add(transactions, std::memory_order_relaxed);
     Stats_.NotFound.fetch_add(notFound, std::memory_order_relaxed);
   }
+  void rejectedByPeer() { Stats_.RejectedByPeers.fetch_add(1, std::memory_order_relaxed); }
 
   const CStats &stats() const { return Stats_; }
 
