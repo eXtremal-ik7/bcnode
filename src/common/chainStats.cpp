@@ -1,0 +1,363 @@
+// Copyright (c) 2026 Ivan K.
+// Copyright (c) 2026 The BCNode developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include "common/chainStats.h"
+#include "common/blockDataBase.h"
+#include "common/jsonSerializer.h"
+#include "loguru.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <ctime>
+#include <vector>
+
+namespace {
+
+// The proofs of the blocks after `from` up to `to`; from null means from the genesis block on
+double workBetween(const BC::Common::BlockIndex *from, const BC::Common::BlockIndex *to)
+{
+  return from ? (to->ChainWork - from->ChainWork).getDouble() : to->ChainWork.getDouble();
+}
+
+// The time of a block: Time in a bitcoin-like header, Timestamp in Hathor's
+template<typename Header> uint32_t blockTime(const Header &header)
+{
+  if constexpr (requires { header.Time; })
+    return header.Time;
+  else
+    return header.Timestamp;
+}
+
+// A float for statistics: six significant digits, more than a chart or a tile shows. JSON has
+// no inf or nan, those go as null
+void formatNumber(char (&buffer)[32], double value)
+{
+  if (std::isfinite(value))
+    snprintf(buffer, sizeof(buffer), "%.6g", value);
+  else
+    snprintf(buffer, sizeof(buffer), "null");
+}
+
+void addNumber(JSON::Object &object, const char *name, double value)
+{
+  char buffer[32];
+  formatNumber(buffer, value);
+  object.addCustom(name, buffer);
+}
+
+void addNumber(JSON::Array &array, double value)
+{
+  char buffer[32];
+  formatNumber(buffer, value);
+  array.addCustom(buffer);
+}
+
+}
+
+const CChainStats::CHour &CChainStats::CSnapshot::hour(uint32_t index) const
+{
+  return index < Closed_ ? Store_.get()->get(index) : Open_;
+}
+
+CChainStats::CChainStats() = default;
+CChainStats::~CChainStats() = default;
+
+CChainStats::CSnapshotRef CChainStats::current(BlockInMemoryIndex &blockIndex, const BC::Common::ChainParams &chainParams)
+{
+  CSnapshotRef snapshot(Current_);
+  if (snapshot.get() && snapshot.get()->Tip_ == blockIndex.best())
+    return snapshot;
+  if (Updating_.exchange(true, std::memory_order_acquire))
+    return snapshot;
+
+  CSnapshot *fresh = new CSnapshot;
+  if (const CSnapshot *last = snapshot.get()) {
+    fresh->Store_ = last->Store_;
+    fresh->FirstHour_ = last->FirstHour_;
+    fresh->Closed_ = last->Closed_;
+    fresh->Open_ = last->Open_;
+    fresh->TimeMax_ = last->TimeMax_;
+    fresh->BeforeOpen_ = last->BeforeOpen_;
+    fresh->Tip_ = last->Tip_;
+    fresh->ChainBytes_ = last->ChainBytes_;
+  } else {
+    fresh->Store_ = intrusive_ptr<CHourStore>(new CHourStore);
+    fresh->FirstHour_ = blockTime(blockIndex.genesis()->Header) / HourSeconds;
+    fresh->TimeMax_ = fresh->FirstHour_ * HourSeconds - 1;
+  }
+
+  update(*fresh, blockIndex, chainParams);
+  CSnapshotRef result(fresh);
+  Current_.reset(fresh);
+  Updating_.store(false, std::memory_order_release);
+  return result;
+}
+
+void CChainStats::update(CSnapshot &snapshot, BlockInMemoryIndex &blockIndex, const BC::Common::ChainParams &chainParams)
+{
+  if (snapshot.Tip_ && blockIndex.indexByHeight(snapshot.Tip_->Height) != snapshot.Tip_) {
+    const BC::Common::BlockIndex *fork = snapshot.Tip_;
+    while (fork && blockIndex.indexByHeight(fork->Height) != fork)
+      fork = fork->Prev;
+    rewind(snapshot, fork);
+  }
+
+  const BC::Common::BlockIndex *best = blockIndex.best();
+  const BC::Common::BlockIndex *prev = snapshot.Tip_;
+  for (uint32_t height = prev ? prev->Height + 1 : 0; height <= best->Height; height++) {
+    const BC::Common::BlockIndex *block = blockIndex.indexByHeight(height);
+    // The chain is being reorganized under the scan: the rest is for the next update
+    if (!block || block->Prev != prev)
+      break;
+    const uint32_t time = std::max(snapshot.TimeMax_, blockTime(block->Header));
+    const uint32_t hour = time / HourSeconds - snapshot.FirstHour_;
+    if (hour >= CHourStore::Capacity)
+      break;
+    while (snapshot.Closed_ < hour)
+      closeHour(snapshot, prev, height);
+    snapshot.TimeMax_ = time;
+    snapshot.Open_.Blocks++;
+    snapshot.Open_.Bytes += block->SerializedBlockSize;
+    snapshot.Open_.Difficulty += BC::Common::GetDifficulty(block->Header, chainParams);
+    snapshot.ChainBytes_ += block->SerializedBlockSize;
+    prev = block;
+  }
+
+  snapshot.Tip_ = prev;
+  if (prev)
+    snapshot.Open_.Work = workBetween(snapshot.BeforeOpen_, prev);
+}
+
+void CChainStats::rewind(CSnapshot &snapshot, const BC::Common::BlockIndex *fork)
+{
+  const uint32_t height = fork ? fork->Height : 0;
+  if (!fork || height < snapshot.Open_.FirstHeight) {
+    // A past hour, the last one that starts at or below the fork (hour 0 starts at the genesis
+    // block, so there is one). The hours before it go to a store of their own: older snapshots
+    // still read the old one
+    uint32_t hour = 0;
+    if (fork) {
+      uint32_t low = 0, high = snapshot.Closed_;
+      while (low < high) {
+        const uint32_t middle = (low + high) / 2;
+        if (snapshot.Store_.get()->get(middle).FirstHeight <= height)
+          low = middle + 1;
+        else
+          high = middle;
+      }
+      hour = low - 1;
+    }
+
+    intrusive_ptr<CHourStore> store(new CHourStore);
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < hour; i++) {
+      const CHour &kept = snapshot.Store_.get()->get(i);
+      store.get()->set(i, kept);
+      bytes += kept.Bytes;
+    }
+    const uint32_t firstHeight = fork ? snapshot.Store_.get()->get(hour).FirstHeight : 0;
+    snapshot.Store_ = store;
+    snapshot.Closed_ = hour;
+    snapshot.ChainBytes_ = bytes;
+    snapshot.Open_ = CHour();
+    snapshot.Open_.FirstHeight = firstHeight;
+  } else {
+    const uint32_t firstHeight = snapshot.Open_.FirstHeight;
+    snapshot.ChainBytes_ -= snapshot.Open_.Bytes;
+    snapshot.Open_ = CHour();
+    snapshot.Open_.FirstHeight = firstHeight;
+  }
+
+  // Every block before the open hour has an earlier time made monotonic
+  snapshot.TimeMax_ = (snapshot.FirstHour_ + snapshot.Closed_) * HourSeconds - 1;
+  const BC::Common::BlockIndex *before = fork;
+  while (before && before->Height >= snapshot.Open_.FirstHeight)
+    before = before->Prev;
+  snapshot.BeforeOpen_ = before;
+  snapshot.Tip_ = before;
+}
+
+void CChainStats::closeHour(CSnapshot &snapshot, const BC::Common::BlockIndex *last, uint32_t nextHeight)
+{
+  snapshot.Open_.Work = workBetween(snapshot.BeforeOpen_, last);
+  snapshot.Store_.get()->set(snapshot.Closed_, snapshot.Open_);
+  snapshot.Closed_++;
+  snapshot.BeforeOpen_ = last;
+  snapshot.Open_ = CHour();
+  snapshot.Open_.FirstHeight = nextHeight;
+}
+
+CChainStats::CRecent CChainStats::recent(BlockInMemoryIndex &blockIndex, const BC::Common::BlockIndex *tip, uint32_t seconds)
+{
+  CRecent result;
+  if (!tip || tip->Height == 0)
+    return result;
+
+  // The first block after the start of the window. Block times go up but for a slack of hours,
+  // which a search by height tolerates
+  const uint32_t tipTime = blockTime(tip->Header);
+  const uint32_t since = tipTime > seconds ? tipTime - seconds : 0;
+  uint32_t low = 1, high = tip->Height;
+  while (low < high) {
+    const uint32_t middle = (low + high) / 2;
+    const BC::Common::BlockIndex *block = blockIndex.indexByHeight(middle);
+    if (block && blockTime(block->Header) > since)
+      high = middle;
+    else
+      low = middle + 1;
+  }
+
+  const BC::Common::BlockIndex *base = blockIndex.indexByHeight(low - 1);
+  if (!base)
+    return result;
+  result.Blocks = tip->Height - base->Height;
+  result.Work = workBetween(base, tip);
+  const uint32_t baseTime = blockTime(base->Header);
+  result.Seconds = tipTime > baseTime ? tipTime - baseTime : 0;
+  return result;
+}
+
+void CChainStats::build(BlockInMemoryIndex &blockIndex, const BC::Common::ChainParams &chainParams)
+{
+  auto started = std::chrono::steady_clock::now();
+  CSnapshotRef stats = current(blockIndex, chainParams);
+  const CSnapshot &table = *stats.get();
+  LOG_F(INFO, "Chain statistics: %u hours up to block %u in %.3f seconds",
+        table.hours(),
+        table.tip() ? table.tip()->Height : 0,
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+}
+
+std::string CChainStats::chainRange(const CSnapshot &table,
+                                    uint64_t step,
+                                    std::optional<uint64_t> span,
+                                    std::optional<uint64_t> from,
+                                    std::optional<uint64_t> to,
+                                    CRange &range)
+{
+  if (step < HourSeconds || step % HourSeconds != 0)
+    return "a multiple of " + std::to_string(HourSeconds) + " expected";
+
+  const uint64_t end = to ? *to : (table.tip() ? blockTime(table.tip()->Header) : 0) + 1;
+  uint64_t begin = static_cast<uint64_t>(table.firstHour()) * HourSeconds;
+  if (span)
+    begin = end > *span ? end - *span : 0;
+  else if (from)
+    begin = *from;
+  range.Step = step;
+  range.From = begin / step * step;
+  range.Count = end > range.From ? (end - range.From + step - 1) / step : 0;
+  if (range.Count > MaxPoints)
+    return "more than " + std::to_string(MaxPoints) + " points";
+  return std::string();
+}
+
+void CChainStats::writeChain(xmstream &stream, const CSnapshot &table, const CRange &range, const BC::Common::ChainParams &chainParams)
+{
+  // Hours of the table from the unix hour; the ones out of it have no blocks
+  const int64_t hours = table.hours();
+  const uint64_t hoursPerPoint = range.Step / HourSeconds;
+  const int64_t firstIndex = static_cast<int64_t>(range.From / HourSeconds) - static_cast<int64_t>(table.firstHour());
+  // The size before the range, summed over the shorter side of it: a recent range of a long
+  // chain reads only its own hours
+  const int64_t split = std::clamp<int64_t>(firstIndex, 0, hours);
+  uint64_t bytesBefore = 0;
+  if (split <= hours - split) {
+    for (int64_t i = 0; i < split; i++)
+      bytesBefore += table.hour(i).Bytes;
+  } else {
+    bytesBefore = table.chainBytes();
+    for (int64_t i = split; i < hours; i++)
+      bytesBefore -= table.hour(i).Bytes;
+  }
+  uint32_t firstHeight = 0;
+  if (firstIndex >= hours)
+    firstHeight = table.tip() ? table.tip()->Height + 1 : 0;
+  else if (firstIndex > 0)
+    firstHeight = table.hour(firstIndex).FirstHeight;
+
+  struct CPoint {
+    uint32_t Blocks = 0;
+    uint64_t Bytes = 0;
+    double Work = 0;
+    double Difficulty = 0;
+  };
+  std::vector<CPoint> points(range.Count);
+  for (uint64_t p = 0; p < range.Count; p++) {
+    CPoint &point = points[p];
+    const int64_t begin = firstIndex + static_cast<int64_t>(p * hoursPerPoint);
+    const int64_t end = begin + static_cast<int64_t>(hoursPerPoint);
+    for (int64_t i = std::max<int64_t>(begin, 0); i < std::min<int64_t>(end, hours); i++) {
+      const CHour &hour = table.hour(i);
+      point.Blocks += hour.Blocks;
+      point.Bytes += hour.Bytes;
+      point.Work += hour.Work;
+      point.Difficulty += hour.Difficulty;
+    }
+  }
+
+  JSON::Object reply(stream);
+  reply.addInt("from", range.From);
+  reply.addInt("step", range.Step);
+  reply.addInt("count", range.Count);
+  reply.addInt("now", time(nullptr));
+  reply.addInt("tip_height", table.tip() ? table.tip()->Height : 0);
+  reply.addInt("tip_time", table.tip() ? blockTime(table.tip()->Header) : 0);
+  reply.addInt("first_height", firstHeight);
+  reply.addInt("size_before", bytesBefore);
+  addNumber(reply, "hashrate_scale", BC::Common::hashrateScale(chainParams));
+  reply.addString("hashrate_unit", BC::Common::hashrateUnit());
+  reply.addField("blocks");
+  {
+    JSON::Array array(stream);
+    for (const CPoint &point: points)
+      array.addInt(point.Blocks);
+  }
+  reply.addField("bytes");
+  {
+    JSON::Array array(stream);
+    for (const CPoint &point: points)
+      array.addInt(point.Bytes);
+  }
+  reply.addField("work");
+  {
+    JSON::Array array(stream);
+    for (const CPoint &point: points)
+      addNumber(array, point.Work);
+  }
+  // The mean over the blocks of the point
+  reply.addField("difficulty");
+  {
+    JSON::Array array(stream);
+    for (const CPoint &point: points) {
+      if (point.Blocks)
+        addNumber(array, point.Difficulty / point.Blocks);
+      else
+        array.addNull();
+    }
+  }
+}
+
+void CChainStats::writeSummary(JSON::Object &object,
+                               BlockInMemoryIndex &blockIndex,
+                               const CSnapshot *table,
+                               const BC::Common::ChainParams &chainParams)
+{
+  const BC::Common::BlockIndex *best = blockIndex.best();
+  const CRecent day = recent(blockIndex, best, 86400);
+  addNumber(object, "difficulty", BC::Common::GetDifficulty(best->Header, chainParams));
+  // The day before the best block
+  if (day.Seconds)
+    addNumber(object, "hashrate", day.Work / day.Seconds * BC::Common::hashrateScale(chainParams));
+  else
+    object.addNull("hashrate");
+  object.addString("hashrate_unit", BC::Common::hashrateUnit());
+  object.addInt("blocks_24h", day.Blocks);
+  if (table)
+    object.addInt("chain_size_bytes", table->chainBytes());
+  else
+    object.addNull("chain_size_bytes");
+}
