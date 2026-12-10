@@ -22,6 +22,7 @@
 #include <asyncio/asyncio.h>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <thread>
@@ -159,14 +160,16 @@ public:
   CMempool();
   ~CMempool();
 
-  // The writer thread; the mempool stays empty and still until activate(). The chain must stand
-  // still: the storage gets the writer's wake event here. The client lives longer than the writer
+  // The writer thread; the mempool takes in mempool.dat of the last stop and stays still until
+  // activate(). The chain must stand still: the storage gets the writer's wake event here. The
+  // client lives longer than the writer
   bool start(BlockInMemoryIndex &blockIndex,
              BC::Common::ChainParams &chainParams,
              BC::DB::Storage &storage,
              config4cpp::Configuration *cfg,
              CMempoolClient *client);
-  // The chain must stand still, as for start()
+  // The chain must stand still, as for start(), and nobody reads the mempool any more. Saves
+  // mempool.dat: the only place the file is written
   void stop();
   bool started() const { return Loop_ != nullptr; }
 
@@ -222,6 +225,14 @@ private:
   // Any thread
   void send(CMessage *message);
 
+  // precheck() at a base; parent(txid): a transaction whose outputs are not in utxo yet
+  template<typename CParent>
+  CPrecheck precheckAt(const BC::Proto::CTransaction &tx, const BC::Common::BlockIndex *base, CParent &&parent) const;
+
+  // mempool.dat: start() loads it before the writer thread is there, stop() saves it after
+  void load();
+  void save();
+
   // The writer thread from here on
   void onWake();
   void onActivate();
@@ -234,8 +245,9 @@ private:
   bool chainPass(const BC::Proto::CTransaction &tx, uint32_t vsize) const;
   bool clusterPass(const BC::Proto::CTransaction &tx, uint32_t vsize) const;
   bool trucPass(const BC::Proto::CTransaction &tx, uint32_t vsize) const;
-  void apply(BC::Proto::CTransaction *tx, const TxId &txid, CDecision &decision, const CPrecheck &precheck, CReply &&reply);
-  void insert(BC::Proto::CTransaction *tx, const TxId &txid, int64_t fee, const BTC::CTxCost &cost, bool verified);
+  // receivedTime: of a transaction mempool.dat brought, 0 - now
+  void apply(BC::Proto::CTransaction *tx, const TxId &txid, CDecision &decision, const CPrecheck &precheck, CReply &&reply, int64_t receivedTime = 0);
+  void insert(BC::Proto::CTransaction *tx, const TxId &txid, int64_t fee, const BTC::CTxCost &cost, bool verified, int64_t receivedTime);
   void retryWaiting();
   bool waiting(const TxId &txid) const;
   const BC::Common::BlockIndex *baseAncestor(uint32_t height) const;
@@ -284,6 +296,7 @@ private:
   BC::DB::UTXODb *Utxo_ = nullptr;
   CMempoolClient *Client_ = nullptr;
   uint64_t MaxBytes_ = 0;
+  std::filesystem::path FilePath_;
 
   // Everything below is the writer thread's: plain structures, no atomics
   bool Active_ = false;

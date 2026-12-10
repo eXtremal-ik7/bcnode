@@ -50,6 +50,10 @@ public:
     Archive_ = &archive;
   }
 
+  // Where the node keeps what is no database: mempool.dat
+  void setDataDir(const std::filesystem::path &path) { DataDir_ = path; }
+  const std::filesystem::path &dataDir() const { return DataDir_; }
+
   bool run(std::function<void()> errorHandler);
 
   // Both take utxodb here, on the caller's thread, and reach the archive databases
@@ -98,6 +102,7 @@ private:
 
 private:
   bool Initialized_ = false;
+  std::filesystem::path DataDir_;
   BlockDatabase *BlockDb_ = nullptr;
   BlockInMemoryIndex *BlockIndex_ = nullptr;
   // A block reloaded from disk for a task learns its consensus exemptions from here

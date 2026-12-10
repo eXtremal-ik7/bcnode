@@ -300,7 +300,7 @@ void BC::Network::HttpApiConnection::onAddressesTxs(rapidjson::Document &request
         }
 
         itemsArray.addField();
-        serializeTx(stream, queryResult.Tx, queryResult.LinkedOutputs, index, queryResult.TxNum == 0, best->Height - index->Height, &item.Aggregate);
+        serializeTx(stream, queryResult.Tx, queryResult.LinkedOutputs, index, queryResult.TxNum == 0, best->Height - index->Height + 1, &item.Aggregate);
       }
     }
 
@@ -576,7 +576,7 @@ void BC::Network::HttpApiConnection::onBlocksTxs(rapidjson::Document &request)
         const BC::Proto::CTransaction &tx = block.Vtx[i];
         const BC::Proto::CTxLinkedOutputs &txOutputs = blockOutputs.Tx[i];
         itemsArray.addField();
-        serializeTx(stream, tx, txOutputs, index, i == 0, best->Height - index->Height);
+        serializeTx(stream, tx, txOutputs, index, i == 0, best->Height - index->Height + 1);
       }
     }
 
@@ -924,7 +924,7 @@ void BC::Network::HttpApiConnection::onTxsByTxid(rapidjson::Document &request)
   {
     JSON::Object reply(stream);
     reply.addField("tx");
-    serializeTx(stream, queryResult.Tx, queryResult.LinkedOutputs, index, queryResult.TxNum == 0, best->Height - index->Height);
+    serializeTx(stream, queryResult.Tx, queryResult.LinkedOutputs, index, queryResult.TxNum == 0, best->Height - index->Height + 1);
   }
 
   finishChunk(stream, offset);
@@ -1174,8 +1174,8 @@ void BC::Network::HttpApiConnection::serializeBlock(xmstream &stream,
   blockObject.addNull("weight");
   blockObject.addInt("tx_count", object->block()->Vtx.size());
   blockObject.addNull("difficulty");
-  // TODO: best block has 0 or 1 confirmations ?
-  blockObject.addInt("confirmations", BlockIndex_.best()->Height - index->Height);
+  // As in Core: the best block has one confirmation, a transaction of the mempool none
+  blockObject.addInt("confirmations", BlockIndex_.best()->Height - index->Height + 1);
 
   int64_t reward = 0;
   BC::Proto::CTransaction &coinbase = object->block()->Vtx[0];

@@ -8,6 +8,8 @@
 #include "BTC/policy.h"
 #include "BTC/scriptVerify.h"
 #include "common/blockDataBase.h"
+#include "common/file.h"
+#include "common/parallelRunner.h"
 #include "common/smallStream.h"
 #include "db/storage.h"
 #include "config4cpp/Configuration.h"
@@ -71,6 +73,22 @@ constexpr size_t MaxSubmitQueuedBytes = 16 << 20;
 // Transactions waiting for the base to catch up
 constexpr size_t MaxWaiting = 5000;
 constexpr uint64_t MaxWaitingBytes = 32 << 20;
+
+// mempool.dat: magic, version, the base's hash and height, the count; then a transaction after its
+// parents: the time it was received, its length, its bytes as the network carries them
+constexpr uint32_t FileMagic = 0x4C504D42;
+constexpr uint32_t FileVersion = 1;
+constexpr size_t SaveChunkBytes = 16 << 20;
+
+// A transaction of mempool.dat on its way in
+struct CLoaded {
+  int64_t Time = 0;
+  const uint8_t *Data = nullptr;
+  uint32_t Size = 0;
+  BC::Proto::CTransaction *Tx = nullptr;
+  TxId Id;
+  CPrecheck Precheck;
+};
 
 template<typename T> constexpr bool HasHogEx = requires(const T &tx) { tx.HogEx; };
 template<typename T> constexpr bool HasMweb = requires(const T &tx) { tx.MwebTx; };
@@ -236,7 +254,10 @@ bool CMempool::start(BlockInMemoryIndex &blockIndex,
   Utxo_ = &storage.utxodb();
   Client_ = client;
   MaxBytes_ = static_cast<uint64_t>(cfg->lookupInt("mempool", "maxSizeMb", 300)) << 20;
+  if (!storage.dataDir().empty())
+    FilePath_ = storage.dataDir() / "mempool.dat";
   Generation_ = new CGeneration(MinGenerationCapacity);
+  load();
 
   WakeEvent_ = newUserEvent(Loop_, 0, wakeCb, this);
   eventIncrementReference(WakeEvent_, 1);
@@ -271,6 +292,11 @@ void CMempool::stop()
     delete message;
     message = next;
   }
+
+  // The writer's structures are this thread's now. With a base the mempool is what the file
+  // brought or what came since; without one nothing was loaded and the file stays
+  if (BaseIndex_)
+    save();
 
   // The readers are gone by now: the last view comes back to be freed, then the generations go
   Current_.reset();
@@ -314,14 +340,13 @@ bool CMempool::submit(BC::Proto::CTransaction *tx, size_t size, CPrecheck preche
   return true;
 }
 
-// The receiving thread's part. Reads the published view, utxo and the block index, all of
-// them open to any thread; touches nothing of the writer's
-CPrecheck CMempool::precheck(const BC::Proto::CTransaction &tx) const
+// Reads utxo and the block index, open to any thread, and touches nothing of the writer's
+template<typename CParent>
+CPrecheck CMempool::precheckAt(const BC::Proto::CTransaction &tx, const BC::Common::BlockIndex *base, CParent &&parent) const
 {
   CPrecheck result;
-  CViewRef current = view();
-  // Not active, or what the writer refuses whole: it says why
-  if (!current.get() || BTC::isCoinbase(tx) || isHogEx(tx) || hasMweb(tx) || hasShielded(tx))
+  // What the writer refuses whole: it says why
+  if (BTC::isCoinbase(tx) || isHogEx(tx) || hasMweb(tx) || hasShielded(tx))
     return result;
 
   std::string error;
@@ -338,9 +363,8 @@ CPrecheck CMempool::precheck(const BC::Proto::CTransaction &tx) const
   }
   result.Standalone = true;
 
-  // The spent outputs: a parent in the published mempool, otherwise utxo as it is. Whether they
+  // The spent outputs: a parent not in the chain yet, otherwise utxo as it is. Whether they
   // are there to spend at the base is the writer's to say; what they hold is the outpoint's
-  const BC::Common::BlockIndex *base = BlockIndex_->indexByHash(current.get()->BaseHash);
   if (!base)
     return result;
   const uint32_t spendHeight = base->Height + 1;
@@ -349,11 +373,10 @@ CPrecheck CMempool::precheck(const BC::Proto::CTransaction &tx) const
   CSpentRecords records(inputs);
   for (size_t i = 0; i < inputs; i++) {
     const auto &in = tx.TxIn[i];
-    if (const CRecord *parent = current.get()->find(in.PreviousOutputHash)) {
-      const BC::Proto::CTransaction &parentTx = *parent->Body->Tx;
-      if (in.PreviousOutputIndex >= parentTx.TxOut.size())
+    if (const BC::Proto::CTransaction *parentTx = parent(in.PreviousOutputHash)) {
+      if (in.PreviousOutputIndex >= parentTx->TxOut.size())
         return result;
-      parentPrevout(parentTx, in.PreviousOutputIndex, spendHeight, prevouts[i], &records[i]);
+      parentPrevout(*parentTx, in.PreviousOutputIndex, spendHeight, prevouts[i], &records[i]);
     } else {
       uint32_t meta = 0;
       bool restored;
@@ -392,6 +415,19 @@ CPrecheck CMempool::precheck(const BC::Proto::CTransaction &tx) const
   if (result.Refused)
     Stats_.ScriptsRefused.fetch_add(1, std::memory_order_relaxed);
   return result;
+}
+
+// The receiving thread's part: the parents are those of the published view
+CPrecheck CMempool::precheck(const BC::Proto::CTransaction &tx) const
+{
+  CViewRef current = view();
+  // Not active: the writer says so
+  if (!current.get())
+    return CPrecheck();
+  return precheckAt(tx, BlockIndex_->indexByHash(current.get()->BaseHash), [&current](const TxId &txid) -> const BC::Proto::CTransaction* {
+    const CRecord *parent = current.get()->find(txid);
+    return parent ? parent->Body->Tx : nullptr;
+  });
 }
 
 void CMempool::send(CMessage *message)
@@ -470,13 +506,13 @@ bool CMempool::contains(const TxId &txid) const
 
 // Carries a decision out: the entry, the waiting list, the counters, the verdict, the client. The
 // transaction is ours from here
-void CMempool::apply(BC::Proto::CTransaction *tx, const TxId &txid, CDecision &decision, const CPrecheck &precheck, CReply &&reply)
+void CMempool::apply(BC::Proto::CTransaction *tx, const TxId &txid, CDecision &decision, const CPrecheck &precheck, CReply &&reply, int64_t receivedTime)
 {
   CVerdict verdict;
   verdict.TxId = txid;
   switch (decision.Outcome) {
     case CDecision::EAccept :
-      insert(tx, txid, decision.Fee, decision.Cost, decision.Verified);
+      insert(tx, txid, decision.Fee, decision.Cost, decision.Verified, receivedTime);
       Stats_.Accepted.fetch_add(1, std::memory_order_relaxed);
       verdict.Result = CVerdict::EAccepted;
       reply(verdict);
@@ -829,7 +865,7 @@ bool CMempool::trucPass(const BC::Proto::CTransaction &tx, uint32_t vsize) const
   return true;
 }
 
-void CMempool::insert(BC::Proto::CTransaction *tx, const TxId &txid, int64_t fee, const BTC::CTxCost &cost, bool verified)
+void CMempool::insert(BC::Proto::CTransaction *tx, const TxId &txid, int64_t fee, const BTC::CTxCost &cost, bool verified, int64_t receivedTime)
 {
   CTxBody *body = new CTxBody;
   body->Flags = verified ? ERecordVerified : 0;
@@ -837,7 +873,7 @@ void CMempool::insert(BC::Proto::CTransaction *tx, const TxId &txid, int64_t fee
   body->VSize = cost.vsize();
   body->SigOpsCost = cost.SigOpsCost;
   body->Fee = fee;
-  body->Time = time(nullptr);
+  body->Time = receivedTime ? receivedTime : time(nullptr);
   body->Sequence = ++Sequence_;
   body->TxId = txid;
   body->WTxId = tx->getWTxid();
@@ -1098,6 +1134,172 @@ void CMempool::armTimer()
   TimerDeadline_ = deadline;
   int64_t delay = std::max<int64_t>(deadline - steadySeconds(), 1);
   userEventStartTimer(TimerEvent_, delay * 1000000, 1);
+}
+
+// mempool.dat
+
+// Before the writer and the network start: the chain stands still and the mempool is this thread's.
+// The scripts on every core, then acceptance in the file's order at the position of utxo
+void CMempool::load()
+{
+  std::error_code ec;
+  const uintmax_t size = FilePath_.empty() ? 0 : std::filesystem::file_size(FilePath_, ec);
+  if (ec || !size)
+    return;
+  const auto start = std::chrono::steady_clock::now();
+  CFileMap map(FilePath_, size);
+  if (!map.data()) {
+    LOG_F(WARNING, "mempool: can't read mempool.dat");
+    return;
+  }
+
+  // Checked whole before anything of it is taken: a file cut short or not ours is left alone
+  xmstream file(const_cast<uint8_t*>(map.data()), size);
+  const uint32_t magic = file.readle<uint32_t>();
+  const uint32_t version = file.readle<uint32_t>();
+  BC::Proto::BlockHashTy savedHash;
+  BC::unserialize(file, savedHash);
+  const uint32_t savedHeight = file.readle<uint32_t>();
+  const uint64_t total = file.readle<uint64_t>();
+  if (file.eof() || magic != FileMagic || version != FileVersion) {
+    LOG_F(WARNING, "mempool: mempool.dat ignored: not a file of this version");
+    return;
+  }
+  const int64_t now = time(nullptr);
+  std::vector<CLoaded> loaded;
+  uint64_t expired = 0;
+  for (uint64_t i = 0; i < total && !file.eof(); i++) {
+    const int64_t received = file.readle<int64_t>();
+    const uint32_t length = file.readle<uint32_t>();
+    const uint8_t *data = file.seek(length);
+    if (received < now - Expiry) {
+      expired++;
+    } else if (data) {
+      CLoaded &item = loaded.emplace_back();
+      item.Time = std::min(received, now);
+      item.Data = data;
+      item.Size = length;
+    }
+  }
+  if (file.eof() || file.remaining()) {
+    LOG_F(WARNING, "mempool: mempool.dat ignored: its records do not fill the file");
+    return;
+  }
+
+  const BC::DB::UTXODb::CRevision revision = Utxo_->revision();
+  BC::Common::BlockIndex *base = BlockIndex_->indexByHash(revision.Stamp);
+  if (!base || !total)
+    return;
+  // Activation brings the base to the chain as it does for a mempool that fell behind
+  BaseIndex_ = base;
+  BaseSeq_ = revision.Seq;
+
+  const unsigned threads = std::thread::hardware_concurrency();
+  CParallelRunner runner(threads > 1 ? threads - 1 : 0);
+  runner.run(loaded.size(), [&loaded](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; i++) {
+      CLoaded &item = loaded[i];
+      xmstream raw(const_cast<uint8_t*>(item.Data), item.Size);
+      size_t unpackedSize = 0;
+      item.Tx = BC::unpack2<BC::Proto::CTransaction>(raw, &unpackedSize);
+      if (item.Tx && raw.remaining()) {
+        operator delete(item.Tx);
+        item.Tx = nullptr;
+      }
+      if (item.Tx)
+        item.Id = item.Tx->getTxId();
+    }
+  });
+
+  // A child's scripts need the outputs of its parent, which is in the file too
+  ankerl::unordered_dense::map<TxId, const BC::Proto::CTransaction*, CTxIdHash> parents;
+  for (const CLoaded &item: loaded) {
+    if (item.Tx)
+      parents.emplace(item.Id, item.Tx);
+  }
+  runner.run(loaded.size(), [this, &loaded, &parents, base](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; i++) {
+      if (!loaded[i].Tx)
+        continue;
+      loaded[i].Precheck = precheckAt(*loaded[i].Tx, base, [&parents](const TxId &txid) -> const BC::Proto::CTransaction* {
+        auto parent = parents.find(txid);
+        return parent != parents.end() ? parent->second : nullptr;
+      });
+    }
+  }, false, 1);
+
+  // What was confirmed or spent before the stop falls away here
+  for (CLoaded &item: loaded) {
+    if (!item.Tx)
+      continue;
+    CDecision decision = decide(*item.Tx, item.Id, item.Precheck);
+    apply(item.Tx, item.Id, decision, item.Precheck, [](CVerdict&) {}, item.Time);
+  }
+  // The client's filter of the confirmed, as after a jump of the base
+  recentBlocks(BaseIndex_);
+
+  const double elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count() / 1000.0;
+  LOG_F(INFO, "mempool: %zu of %llu transactions of mempool.dat (saved at %u) accepted, %llu expired (%.2lf seconds)",
+        Entries_.size(), static_cast<unsigned long long>(total), savedHeight,
+        static_cast<unsigned long long>(expired), elapsed);
+}
+
+// The order the transactions came in is the order of the generation. Written beside the file and
+// renamed over it: a stop cut short leaves the file of the stop before
+void CMempool::save()
+{
+  if (FilePath_.empty())
+    return;
+  const auto start = std::chrono::steady_clock::now();
+  std::filesystem::path tmpPath = FilePath_;
+  tmpPath += ".tmp";
+  std::error_code ec;
+  std::filesystem::remove(tmpPath, ec);
+
+  FileDescriptor file;
+  bool written = file.open(tmpPath);
+  size_t offset = 0;
+  xmstream stream;
+  auto flush = [&]() {
+    written = written && file.write(stream.data(), offset, stream.sizeOf(), false) == static_cast<ssize_t>(stream.sizeOf());
+    offset += stream.sizeOf();
+    stream.reset();
+  };
+
+  stream.writele<uint32_t>(FileMagic);
+  stream.writele<uint32_t>(FileVersion);
+  BC::serialize(stream, BaseIndex_->Header.GetHash());
+  stream.writele<uint32_t>(BaseIndex_->Height);
+  stream.writele<uint64_t>(Entries_.size());
+  xmstream raw;
+  for (size_t i = 0; i < Generation_->used(); i++) {
+    const CRecord &record = Generation_->record(i);
+    if (record.Dead.load(std::memory_order_relaxed) != RevisionInfinity)
+      continue;
+    raw.reset();
+    BC::serialize(raw, *record.Body->Tx);
+    stream.writele<int64_t>(record.Body->Time);
+    stream.writele<uint32_t>(static_cast<uint32_t>(raw.sizeOf()));
+    stream.write(raw.data(), raw.sizeOf());
+    if (stream.sizeOf() >= SaveChunkBytes)
+      flush();
+  }
+  flush();
+  written = written && file.sync();
+  if (file.isOpened())
+    file.close();
+  if (written) {
+    std::filesystem::rename(tmpPath, FilePath_, ec);
+    written = !ec;
+  }
+
+  if (!written) {
+    std::filesystem::remove(tmpPath, ec);
+    LOG_F(WARNING, "mempool: mempool.dat is not saved");
+    return;
+  }
+  const double elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count() / 1000.0;
+  LOG_F(INFO, "mempool: %zu transactions saved to mempool.dat (%.2lf seconds)", Entries_.size(), elapsed);
 }
 
 // Publication
