@@ -96,6 +96,12 @@ namespace Common {
   UInt<256> GetBlockProof(const Proto::CBlockHeader &header);
 
   static inline UInt<256> GetBlockProof(const Proto::CBlockHeader &header, const ChainParams&) { return GetBlockProof(header); }
+  // Litecoin Core keeps Bitcoin's getdifficulty, base and all
+  static inline double GetDifficulty(const Proto::CBlockHeader &header, const ChainParams&) {
+    return BTC::Common::compactDifficulty(header.Bits, 0x1D00FFFF);
+  }
+  static inline const char *hashrateUnit() { return "H/s"; }
+  static inline double hashrateScale(const ChainParams&) { return 1.0; }
   static inline void checkConsensusInitialize(CheckConsensusCtx&) {}
   static inline bool checkConsensus(const Proto::CBlockHeader &header, CheckConsensusCtx &ctx, ChainParams &chainParams) { return checkPow(header, header.Bits, ctx, chainParams.powLimit); }
   void checkConsensusMulti(const Proto::CBlockHeader *const *headers,

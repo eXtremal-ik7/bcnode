@@ -133,6 +133,17 @@ namespace Common {
 
   UInt<256> GetBlockProof(const XPM::Proto::CBlockHeader &header, const ChainParams &chainParams);
 
+  // Primecoin's getdifficulty: the chain length the bits ask for, its fraction in the low 24 bits
+  static inline double GetDifficulty(const XPM::Proto::CBlockHeader &header, const ChainParams&) {
+    return header.Bits / 16777216.0;
+  }
+  // A prime chain is no hash. The protocol counts a chain one longer as 32 times the work
+  // (GetBlockProof), so the work per second is put as chains of length 10 found per day, the
+  // cpd miners report; a client turns it to cpd of another length by that ratio
+  static constexpr unsigned HashrateChainLength = 10;
+  static inline const char *hashrateUnit() { return "cpd/10"; }
+  double hashrateScale(const ChainParams &chainParams);
+
   // Consensus (PoW)
   void checkConsensusInitialize(CheckConsensusCtx &ctx);
   bool checkConsensus(const XPM::Proto::CBlockHeader &header, CheckConsensusCtx &ctx, ChainParams &chainParams);

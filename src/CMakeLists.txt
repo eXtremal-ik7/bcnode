@@ -233,6 +233,7 @@ set(SCRIPT_SOURCES
 )
 
 set(BTC_SOURCES
+  common/chainStats.cpp
   common/mempool.cpp
   BTC/policy.cpp
   BTC/txRelay.cpp

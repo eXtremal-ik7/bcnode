@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/chainStats.h"
 #include "common/hostAddress.h"
 #include "common/intrusive_ptr.h"
 #include <asyncio/asyncio.h>
@@ -46,6 +47,7 @@ private:
     fnMempoolSummary,
     fnMempoolTxs,
     fnSearch,
+    fnStatsChain,
     fnStatsRichList,
     fnSystemHealth,
     fnSystemSummary,
@@ -113,6 +115,7 @@ public:
   void onMempoolSummary(rapidjson::Document &request);
   void onMempoolTxs(rapidjson::Document &request);
   void onSearch(rapidjson::Document &request);
+  void onStatsChain(rapidjson::Document &request);
   void onStatsRichList(rapidjson::Document &request);
   void onSystemHealth(rapidjson::Document &request);
   void onSystemSummary(rapidjson::Document &request);
@@ -159,6 +162,7 @@ private:
   BC::DB::Archive *Storage_;
   HostAddress LocalAddress;
   aioObject *ServerSocket = nullptr;
+  CChainStats ChainStats_;
 
 private:
   static void acceptCb(AsyncOpStatus status, aioObject *object, HostAddress address, socketTy socketFd, void *arg);
@@ -167,6 +171,7 @@ private:
 public:
   bool init(BlockInMemoryIndex *blockIndex, BC::Common::ChainParams *chainParams, BlockDatabase *blockDb, BC::Network::Node *node, BC::DB::Archive &storage, asyncBase *mainBase, HostAddress localAddress);
   void removeConnection(HttpApiConnection *connection);
+  CChainStats &chainStats() { return ChainStats_; }
 };
 
 }

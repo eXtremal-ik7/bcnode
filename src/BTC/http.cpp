@@ -14,10 +14,37 @@
 #include "BC/network.h"
 #include <asyncio/socket.h>
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <optional>
 #include <stdio.h>
 #include <type_traits>
+#include <vector>
 #include "../loguru.hpp"
+
+// A float for statistics: six significant digits, more than a chart or a tile shows. JSON has
+// no inf or nan, those go as null
+static inline void formatNumber(char (&buffer)[32], double value)
+{
+  if (std::isfinite(value))
+    snprintf(buffer, sizeof(buffer), "%.6g", value);
+  else
+    snprintf(buffer, sizeof(buffer), "null");
+}
+
+static inline void addNumber(JSON::Object &object, const char *name, double value)
+{
+  char buffer[32];
+  formatNumber(buffer, value);
+  object.addCustom(name, buffer);
+}
+
+static inline void addNumber(JSON::Array &array, double value)
+{
+  char buffer[32];
+  formatNumber(buffer, value);
+  array.addCustom(buffer);
+}
 
 // The block nonce is a 32 bit integer in most coins, but a 256 bit blob in ZEC
 template<typename T>
@@ -45,6 +72,7 @@ std::unordered_map<std::string, HttpApiConnection::FunctionTy> HttpApiConnection
   {"api/v1/mempool/summary", fnMempoolSummary},
   {"api/v1/mempool/txs", fnMempoolTxs},
   {"api/v1/search", fnSearch},
+  {"api/v1/stats/chain", fnStatsChain},
   {"api/v1/stats/rich_list", fnStatsRichList},
   {"api/v1/system/health", fnSystemHealth},
   {"api/v1/system/summary", fnSystemSummary},
@@ -127,6 +155,7 @@ int BC::Network::HttpApiConnection::onParse(HttpRequestComponent *component)
         case fnMempoolSummary : onMempoolSummary(document); break;
         case fnMempoolTxs : onMempoolTxs(document); break;
         case fnSearch : onSearch(document); break;
+        case fnStatsChain : onStatsChain(document); break;
         case fnStatsRichList : onStatsRichList(document); break;
         case fnSystemHealth : onSystemHealth(document); break;
         case fnSystemSummary : onSystemSummary(document); break;
@@ -804,6 +833,146 @@ void BC::Network::HttpApiConnection::onStatsRichList(rapidjson::Document &reques
   aioWrite(Socket_, stream.data(), stream.sizeOf(), afWaitAll, 0, writeCb, this);
 }
 
+void BC::Network::HttpApiConnection::onStatsChain(rapidjson::Document &request)
+{
+  // A chart is a few hundred points: the limit keeps a reply in tens of kilobytes
+  static constexpr uint64_t MaxPoints = 5000;
+  constexpr uint64_t hourSeconds = CChainStats::HourSeconds;
+
+  bool isValid = true;
+  std::string errorField;
+  uint64_t step = 0;
+  std::optional<uint64_t> spanArg;
+  std::optional<uint64_t> fromArg;
+  std::optional<uint64_t> toArg;
+  jsonParseUInt64(request, "step", &step, 86400, &isValid, errorField);
+  jsonParseUInt64(request, "span", spanArg, &isValid, errorField);
+  jsonParseUInt64(request, "from", fromArg, &isValid, errorField);
+  jsonParseUInt64(request, "to", toArg, &isValid, errorField);
+  if (isValid && (step < hourSeconds || step % hourSeconds != 0)) {
+    replyWithError("REQUEST_FORMAT_ERROR", "", "step", "a multiple of " + std::to_string(hourSeconds) + " expected");
+    return;
+  }
+  if (!isValid) {
+    replyWithError("REQUEST_FORMAT_ERROR", "", errorField, "");
+    return;
+  }
+
+  CChainStats::CSnapshotRef stats = HttpNode_->chainStats().current(BlockIndex_, ChainParams_);
+  if (!stats.get()) {
+    replyWithError("NOT_READY", "", "", "");
+    return;
+  }
+  const CChainStats::CSnapshot &table = *stats.get();
+
+  // Points of `step` seconds aligned to it. The range ends at the best block unless `to` says
+  // otherwise, and starts `span` seconds before its end, or at `from`, or at the genesis block
+  const uint64_t now = time(nullptr);
+  const uint64_t tipTime = table.tip() ? table.tip()->Header.Time : 0;
+  const uint64_t to = toArg ? *toArg : tipTime + 1;
+  uint64_t from = table.firstHour() * hourSeconds;
+  if (spanArg)
+    from = to > *spanArg ? to - *spanArg : 0;
+  else if (fromArg)
+    from = *fromArg;
+  from = from / step * step;
+  const uint64_t count = to > from ? (to - from + step - 1) / step : 0;
+  if (count > MaxPoints) {
+    replyWithError("REQUEST_FORMAT_ERROR", "", "step", "more than " + std::to_string(MaxPoints) + " points");
+    return;
+  }
+
+  // Hours of the table from the unix hour; the ones out of it have no blocks
+  const uint64_t hours = table.hours();
+  const uint64_t hoursPerPoint = step / hourSeconds;
+  const int64_t firstIndex = static_cast<int64_t>(from / hourSeconds) - static_cast<int64_t>(table.firstHour());
+  // The size before the range, summed over the shorter side of it: a recent range of a long
+  // chain reads only its own hours
+  const int64_t split = std::clamp<int64_t>(firstIndex, 0, static_cast<int64_t>(hours));
+  uint64_t bytesBefore = 0;
+  if (split <= static_cast<int64_t>(hours) - split) {
+    for (int64_t i = 0; i < split; i++)
+      bytesBefore += table.hour(i).Bytes;
+  } else {
+    bytesBefore = table.chainBytes();
+    for (int64_t i = split; i < static_cast<int64_t>(hours); i++)
+      bytesBefore -= table.hour(i).Bytes;
+  }
+  uint32_t firstHeight = 0;
+  if (firstIndex >= static_cast<int64_t>(hours))
+    firstHeight = table.tip() ? table.tip()->Height + 1 : 0;
+  else if (firstIndex > 0)
+    firstHeight = table.hour(firstIndex).FirstHeight;
+
+  struct CPoint {
+    uint32_t Blocks = 0;
+    uint64_t Bytes = 0;
+    double Work = 0;
+    double Difficulty = 0;
+  };
+  std::vector<CPoint> points(count);
+  for (uint64_t p = 0; p < count; p++) {
+    CPoint &point = points[p];
+    const int64_t begin = firstIndex + static_cast<int64_t>(p * hoursPerPoint);
+    const int64_t end = begin + static_cast<int64_t>(hoursPerPoint);
+    for (int64_t i = std::max<int64_t>(begin, 0); i < std::min<int64_t>(end, hours); i++) {
+      const CChainStats::CHour &hour = table.hour(i);
+      point.Blocks += hour.Blocks;
+      point.Bytes += hour.Bytes;
+      point.Work += hour.Work;
+      point.Difficulty += hour.Difficulty;
+    }
+  }
+
+  xmstream stream;
+  reply200(stream);
+  size_t offset = startChunk(stream);
+  {
+    JSON::Object reply(stream);
+    reply.addInt("from", from);
+    reply.addInt("step", step);
+    reply.addInt("count", count);
+    reply.addInt("now", now);
+    reply.addInt("tip_height", table.tip() ? table.tip()->Height : 0);
+    reply.addInt("tip_time", tipTime);
+    reply.addInt("first_height", firstHeight);
+    reply.addInt("size_before", bytesBefore);
+    addNumber(reply, "hashrate_scale", BC::Common::hashrateScale(ChainParams_));
+    reply.addString("hashrate_unit", BC::Common::hashrateUnit());
+    reply.addField("blocks");
+    {
+      JSON::Array array(stream);
+      for (const CPoint &point: points)
+        array.addInt(point.Blocks);
+    }
+    reply.addField("bytes");
+    {
+      JSON::Array array(stream);
+      for (const CPoint &point: points)
+        array.addInt(point.Bytes);
+    }
+    reply.addField("work");
+    {
+      JSON::Array array(stream);
+      for (const CPoint &point: points)
+        addNumber(array, point.Work);
+    }
+    // The mean over the blocks of the point
+    reply.addField("difficulty");
+    {
+      JSON::Array array(stream);
+      for (const CPoint &point: points) {
+        if (point.Blocks)
+          addNumber(array, point.Difficulty / point.Blocks);
+        else
+          array.addNull();
+      }
+    }
+  }
+  finishChunk(stream, offset);
+  aioWrite(Socket_, stream.data(), stream.sizeOf(), afWaitAll, 0, writeCb, this);
+}
+
 void BC::Network::HttpApiConnection::onSystemHealth(rapidjson::Document&)
 {
   xmstream stream;
@@ -831,6 +1000,10 @@ void BC::Network::HttpApiConnection::onSystemHealth(rapidjson::Document&)
 
 void BC::Network::HttpApiConnection::onSystemSummary(rapidjson::Document&)
 {
+  const BC::Common::BlockIndex *best = BlockIndex_.best();
+  const CChainStats::CRecent day = CChainStats::recent(BlockIndex_, best, 86400);
+  CChainStats::CSnapshotRef stats = HttpNode_->chainStats().current(BlockIndex_, ChainParams_);
+
   xmstream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
@@ -840,11 +1013,20 @@ void BC::Network::HttpApiConnection::onSystemSummary(rapidjson::Document&)
     object.addString("coin", BC::Configuration::ProjectName);
     object.addString("symbol", BC::Configuration::TickerName);
     object.addNull("chain");
-    object.addInt("best_block_height", BlockIndex_.best()->Height);
-    object.addString("best_block_hash", BlockIndex_.best()->Header.GetHash().getHexLE());
-    object.addNull("difficulty");
-    object.addNull("hashrate");
-    object.addNull("hashrate_unit");
+    object.addInt("best_block_height", best->Height);
+    object.addString("best_block_hash", best->Header.GetHash().getHexLE());
+    addNumber(object, "difficulty", BC::Common::GetDifficulty(best->Header, ChainParams_));
+    // The day before the best block
+    if (day.Seconds)
+      addNumber(object, "hashrate", day.Work / day.Seconds * BC::Common::hashrateScale(ChainParams_));
+    else
+      object.addNull("hashrate");
+    object.addString("hashrate_unit", BC::Common::hashrateUnit());
+    object.addInt("blocks_24h", day.Blocks);
+    if (stats.get())
+      object.addInt("chain_size_bytes", stats.get()->chainBytes());
+    else
+      object.addNull("chain_size_bytes");
     object.addNull("price_btc");
     object.addNull("price_usd");
     BC::Mempool::CViewRef mempoolView = Node_->mempool().view();
@@ -1442,6 +1624,17 @@ bool BC::Network::HttpApiNode::init(BlockInMemoryIndex *blockIndex, BC::Common::
   Node_ = node;
   Storage_ = &storage;
   LocalAddress = localAddress;
+
+  // The whole chain once, before a request may come: later ones only add the new blocks
+  {
+    auto started = std::chrono::steady_clock::now();
+    CChainStats::CSnapshotRef stats = ChainStats_.current(*blockIndex, *chainParams);
+    const CChainStats::CSnapshot &table = *stats.get();
+    LOG_F(INFO, "Chain statistics: %u hours up to block %u in %.3f seconds",
+          table.hours(),
+          table.tip() ? table.tip()->Height : 0,
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+  }
 
   char addressAsString[64];
   {

@@ -150,6 +150,12 @@ namespace Common {
   static inline UInt<256> GetBlockProof(const Proto::CBlockHeader &header, const ChainParams&) {
     return LTC::Common::GetBlockProof(header);
   }
+  // Dogecoin Core keeps Bitcoin's getdifficulty, base and all
+  static inline double GetDifficulty(const Proto::CBlockHeader &header, const ChainParams&) {
+    return BTC::Common::compactDifficulty(header.Bits, 0x1D00FFFF);
+  }
+  static inline const char *hashrateUnit() { return "H/s"; }
+  static inline double hashrateScale(const ChainParams&) { return 1.0; }
 
   static inline void checkConsensusInitialize(CheckConsensusCtx &ctx) { LTC::Common::checkConsensusInitialize(ctx); }
   static inline bool checkConsensus(const Proto::CBlockHeader &header, CheckConsensusCtx &ctx, ChainParams &chainParams) {

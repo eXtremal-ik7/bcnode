@@ -207,6 +207,14 @@ UInt<256> GetBlockProof(const XPM::Proto::CBlockHeader &header, const XPM::Commo
 }
 
 
+double hashrateScale(const XPM::Common::ChainParams &chainParams)
+{
+  // The work of a block that asks for a chain of exactly that length
+  XPM::Proto::CBlockHeader header;
+  header.Bits = HashrateChainLength << nFractionalBits;
+  return 86400.0 / GetBlockProof(header, chainParams).getDouble();
+}
+
 static inline unsigned int TargetFromInt(unsigned int nLength)
 {
     return (nLength << nFractionalBits);

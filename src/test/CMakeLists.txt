@@ -22,6 +22,7 @@ endmacro()
 
 add_bc_unittest(BTC
   bip34Test.cpp
+  chainStatsTest.cpp
   fastpathTest.cpp
   interpreterTest.cpp
   interpreterTxTest.cpp
@@ -36,4 +37,5 @@ add_bc_unittest(BTC
   ${CMAKE_SOURCE_DIR}/BTC/scriptError.cpp
   ${CMAKE_SOURCE_DIR}/BTC/sigCheck.cpp
   ${CMAKE_SOURCE_DIR}/BTC/sighash.cpp
+  ${CMAKE_SOURCE_DIR}/common/chainStats.cpp
 )

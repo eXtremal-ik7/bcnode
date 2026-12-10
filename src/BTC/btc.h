@@ -4,6 +4,7 @@
 #include "scriptFlags.h"
 #include "validation.h"
 #include <openssl/sha.h>
+#include <cmath>
 #include <string.h>
 #include <stdint.h>
 #include <asyncio/asyncioTypes.h>
@@ -127,6 +128,23 @@ namespace Common {
   static inline uint32_t coinbaseMaturity(const ChainParams&, uint32_t) { return 100; }
 
   UInt<256> GetBlockProof(const BTC::Proto::CBlockHeader &header, const ChainParams &chainParams);
+
+  // The difficulty Core's getdifficulty reports: the target of base over the one of bits, both
+  // compact
+  static inline double compactDifficulty(uint32_t bits, uint32_t base) {
+    const uint32_t mantissa = bits & 0x00FFFFFF;
+    if (!mantissa)
+      return 0;
+    return std::ldexp(static_cast<double>(base & 0x00FFFFFF) / mantissa,
+                      8 * (static_cast<int>(base >> 24) - static_cast<int>(bits >> 24)));
+  }
+  static inline double GetDifficulty(const BTC::Proto::CBlockHeader &header, const ChainParams&) {
+    return compactDifficulty(header.Bits, 0x1D00FFFF);
+  }
+  // The network's hashrate for the chain statistics: chain work per second times the scale, in
+  // the unit named
+  static inline const char *hashrateUnit() { return "H/s"; }
+  static inline double hashrateScale(const ChainParams&) { return 1.0; }
 
   // Check functions
   static inline void checkConsensusInitialize(CheckConsensusCtx&) {}

@@ -135,6 +135,13 @@ namespace Common {
   UInt<256> GetBlockProof(const Proto::CBlockHeader &header);
 
   static inline UInt<256> GetBlockProof(const Proto::CBlockHeader &header, const ChainParams&) { return GetBlockProof(header); }
+  // zcashd's getdifficulty measures against the proof of work limit, not Bitcoin's base
+  static inline double GetDifficulty(const Proto::CBlockHeader &header, const ChainParams &chainParams) {
+    return BTC::Common::compactDifficulty(header.Bits, uint256GetCompact(chainParams.powLimit));
+  }
+  // An Equihash proof is a solution: getnetworksolps
+  static inline const char *hashrateUnit() { return "Sol/s"; }
+  static inline double hashrateScale(const ChainParams&) { return 1.0; }
   static inline void checkConsensusInitialize(CheckConsensusCtx&) {}
   static inline bool checkConsensus(const Proto::CBlockHeader &header, CheckConsensusCtx &ctx, ChainParams &chainParams) { return checkPow(header, header.Bits, ctx, chainParams.powLimit); }
   static inline void checkConsensusMulti(const Proto::CBlockHeader *const *headers,
