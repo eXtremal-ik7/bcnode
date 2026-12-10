@@ -17,6 +17,7 @@ namespace Network {
 const std::unordered_map<std::string_view, Peer::MessageTy> Peer::MessageTypeMap_ = {
   {"addr", Peer::MessageTy::addr},
   {"block", Peer::MessageTy::block},
+  {"feefilter", Peer::MessageTy::feefilter},
   {"getaddr", Peer::MessageTy::getaddr},
   {"getblocks", Peer::MessageTy::getblocks},
   {"getdata", Peer::MessageTy::getdata},
@@ -38,6 +39,7 @@ constexpr const char *Peer::messageName(MessageTy type)
     "unknown",
     "addr",
     "block",
+    "feefilter",
     "getaddr",
     "getblocks",
     "getdata",
@@ -57,6 +59,15 @@ constexpr const char *Peer::messageName(MessageTy type)
 }
 
 std::atomic<unsigned> Peer::ActiveThreads_= 0;
+
+// A request without the witness flag gets the transaction as its txid hashes it (BIP144)
+static void serializeTransaction(xmstream &stream, const BC::Proto::CTransaction &tx, bool witness)
+{
+  if constexpr (requires { BTC::Io<BC::Proto::CTransaction>::serialize(stream, tx, witness); })
+    BTC::Io<BC::Proto::CTransaction>::serialize(stream, tx, witness);
+  else
+    BC::serialize(stream, tx);
+}
 
 // The body is the one its header commits to. In the index the first body under a header is final:
 // an altered copy would make a valid block invalid for good, honest copies refused as duplicates
@@ -271,6 +282,15 @@ void Peer::onMessage(AsyncOpStatus status)
       // Not parsed: peers come from the seeds only, the address book of the network is not kept
       aioBtcRecv(Socket, Command, ReceiveStream, Limit, afNone, 0, onMessageCb, this);
       break;
+    case MessageTy::feefilter :
+      // A rate out of the money range is ignored, as in Core
+      if (ReceiveStream.remaining() == sizeof(int64_t)) {
+        const int64_t rate = ReceiveStream.readle<int64_t>();
+        if (rate >= 0)
+          FeeFilter.store(rate, std::memory_order_relaxed);
+      }
+      aioBtcRecv(Socket, Command, ReceiveStream, Limit, afNone, 0, onMessageCb, this);
+      break;
     case MessageTy::getaddr :
       result = callHandlerEmpty(&Peer::onGetAddr);
       break;
@@ -397,8 +417,8 @@ void Peer::onMessage(AsyncOpStatus status)
       break;
     }
 
-    // Unknown command: every peer sends a few the node has no use for (sendheaders, sendcmpct,
-    // feefilter), they are counted and not reported
+    // Unknown command: every peer sends a few the node has no use for (sendheaders, sendcmpct),
+    // they are counted and not reported
     default:
       aioBtcRecv(Socket, Command, ReceiveStream, Limit, afNone, 0, onMessageCb, this);
       break;
@@ -587,6 +607,12 @@ void Peer::onGetData(BC::Proto::CMessageGetData &getdata)
     sendMessage(MessageTy::block, data, size, servedBlockSentCb, new CServedBlock{this, size});
   };
 
+  // Transactions come from the published mempool, the writer has no part in it. One that was
+  // never announced is given too; one that is not there is named in notfound
+  BC::Mempool::CViewRef mempool = ParentNode->mempool().view();
+  BC::Proto::CMessageInv notFound;
+  size_t transactions = 0;
+  bool blocksRequested = false;
   {
     BlockSearcher searcher(Storage_.blockDb(), handler, [this](){ postQuitOperation(Base); });
     for (const auto &inv: getdata.Inventory) {
@@ -596,13 +622,33 @@ void Peer::onGetData(BC::Proto::CMessageGetData &getdata)
       if (inv.Type == BC::Proto::CInventoryVector::MSG_BLOCK || inv.Type == BC::Proto::CInventoryVector::MSG_WITNESS_BLOCK) {
         // TODO: don't send witness data on MSG_BLOCK request
         searcher.add(BlockIndex_, inv.Hash);
+        blocksRequested = true;
+      } else if (inv.Type == BC::Proto::CInventoryVector::MSG_TX || inv.Type == BC::Proto::CInventoryVector::MSG_WITNESS_TX) {
+        const BC::Mempool::CRecord *record = mempool.get() ? mempool.get()->find(inv.Hash) : nullptr;
+        if (!record || !(record->Flags & BC::Mempool::ERecordVerified)) {
+          notFound.Inventory.emplace_back(inv);
+          continue;
+        }
+        xmstream stream(record->Body->Size + 16);
+        serializeTransaction(stream, *record->Body->Tx, inv.Type == BC::Proto::CInventoryVector::MSG_WITNESS_TX);
+        ServedQueuedBytes_.fetch_add(stream.sizeOf(), std::memory_order_relaxed);
+        sendMessage(MessageTy::tx, stream.data(), stream.sizeOf(), servedBlockSentCb, new CServedBlock{this, stream.sizeOf()});
+        transactions++;
       } else {
         // Other data types not supported now
       }
     }
   }
 
-  if (ProtocolVersion == 70001) {
+  if (!notFound.Inventory.empty()) {
+    xmstream stream(notFound.Inventory.size()*36 + 16);
+    BC::serialize(stream, notFound);
+    sendMessage(MessageTy::notfound, stream.data(), stream.sizeOf());
+  }
+  if (transactions || !notFound.Inventory.empty())
+    ParentNode->txRelay().served(transactions, notFound.Inventory.size());
+
+  if (blocksRequested && ProtocolVersion == 70001) {
     SmallStream<16384> stream;
     BC::Proto::CMessageInv inv;
     inv.Inventory.resize(1);
@@ -729,6 +775,23 @@ void Peer::requestTransactions(const xvector<BC::Proto::TxHashTy> &txids)
       getdata.Inventory[i].Hash = txids[offset + i];
     }
     getData(getdata);
+  }
+}
+
+// By txid: wtxid relay (BIP339) is not spoken
+void Peer::announceTransactions(const xvector<BC::Proto::TxHashTy> &txids)
+{
+  for (size_t offset = 0; offset < txids.size(); offset += MaxInventorySize) {
+    const size_t count = std::min(MaxInventorySize, txids.size() - offset);
+    BC::Proto::CMessageInv inv;
+    inv.Inventory.resize(count);
+    for (size_t i = 0; i < count; i++) {
+      inv.Inventory[i].Type = BC::Proto::CInventoryVector::MSG_TX;
+      inv.Inventory[i].Hash = txids[offset + i];
+    }
+    xmstream stream(count*36 + 16);
+    BC::serialize(stream, inv);
+    sendMessage(MessageTy::inv, stream.data(), stream.sizeOf());
   }
 }
 
@@ -1093,6 +1156,13 @@ void Node::OnPeerConnected(Peer *connectedPeer)
 
   // Start latency measurement
   connectedPeer->ping();
+
+  // BIP133: what the mempool would refuse for its fee is not worth announcing to this node
+  if (MempoolEnabled_ && connectedPeer->ProtocolVersion >= Peer::FeeFilterVersion) {
+    SmallStream<16> stream;
+    stream.writele<int64_t>(BC::Configuration::MinRelayTxFee);
+    connectedPeer->sendMessage(Peer::MessageTy::feefilter, stream.data(), stream.sizeOf());
+  }
 }
 
 void Node::OnGetAddr(Peer *peer)

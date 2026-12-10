@@ -35,6 +35,8 @@ constexpr size_t MaxRejected = 120000;
 // Messages waiting for the writer, by the memory they hold: a peer's share and everyone's
 constexpr size_t MaxPeerQueuedBytes = 8 << 20;
 constexpr size_t MaxQueuedBytes = 64 << 20;
+// Accepted transactions are announced in batches, one inv per peer for all of them
+constexpr int64_t AnnounceDelay = 2;
 
 // A witness can be swapped under the same txid, and a refusal may be the witness's fault: such a
 // transaction is refused by its wtxid, as Core does for peers relaying by txid
@@ -67,7 +69,7 @@ struct CTxRelay::CMessage {
   ~CMessage() { operator delete(Tx); }
 };
 
-CTxRelay::CTxRelay(BC::Mempool::CMempool &mempool) : Mempool_(mempool) {}
+CTxRelay::CTxRelay(BC::Mempool::CMempool &mempool, Node &node) : Mempool_(mempool), Node_(node) {}
 
 CTxRelay::~CTxRelay()
 {
@@ -221,6 +223,7 @@ void CTxRelay::onWake()
   timeouts();
   delayed();
   sendRequests();
+  sendAnnouncements();
 }
 
 int64_t CTxRelay::deadline() const
@@ -232,6 +235,8 @@ int64_t CTxRelay::deadline() const
     if (!deadline || orphan.second.Expire < deadline)
       deadline = orphan.second.Expire;
   }
+  if (!Announcements_.empty() && (!deadline || Announcements_.front().Time < deadline))
+    deadline = Announcements_.front().Time;
   return deadline;
 }
 
@@ -239,6 +244,9 @@ void CTxRelay::transactionAdded(const TxId &txid)
 {
   Added_.push_back(txid);
   forget(txid);
+  // What mempool.dat brought before activation is not announced: the peers know it
+  if (Mempool_.view().get())
+    Announcements_.push_back({steadySeconds() + AnnounceDelay, txid});
 }
 
 // Core's recent confirmed filter, its orphans included in the block or spending what it spent, and
@@ -689,6 +697,50 @@ void CTxRelay::sendRequests()
       peer.first->requestTransactions(peer.second.Batch);
     peer.second.Batch.resize(0);
   }
+}
+
+// To every peer that asked for announcements, whoever the transaction came from: what a peer
+// knows already is not tracked, an inv of a known transaction costs it one lookup
+void CTxRelay::sendAnnouncements()
+{
+  const int64_t now = steadySeconds();
+  if (Announcements_.empty() || Announcements_.front().Time > now)
+    return;
+
+  struct CReady {
+    TxId Id;
+    // Per 1000 virtual bytes, as a feefilter counts
+    int64_t FeeRate;
+  };
+
+  // Only what the published mempool shows, for getdata is answered from it; the pass that accepted
+  // the transaction published it. Confirmed or dropped since - not announced
+  BC::Mempool::CViewRef view = Mempool_.view();
+  std::vector<CReady> ready;
+  while (!Announcements_.empty() && Announcements_.front().Time <= now) {
+    const TxId txid = Announcements_.front().Id;
+    Announcements_.pop_front();
+    const BC::Mempool::CRecord *record = view.get()->find(txid);
+    if (record && (record->Flags & BC::Mempool::ERecordVerified))
+      ready.push_back({txid, record->Body->Fee * 1000 / record->Body->VSize});
+  }
+  if (ready.empty())
+    return;
+
+  Node_.enumeratePeers([this, &ready](Peer *peer) {
+    if (!peer->wantsTransactions())
+      return;
+    const int64_t feeFilter = peer->FeeFilter.load(std::memory_order_relaxed);
+    xvector<TxId> txids;
+    for (const CReady &tx: ready) {
+      if (tx.FeeRate >= feeFilter)
+        txids.emplace_back(tx.Id);
+    }
+    if (txids.empty())
+      return;
+    peer->announceTransactions(txids);
+    Stats_.Announced.fetch_add(txids.size(), std::memory_order_relaxed);
+  });
 }
 
 }

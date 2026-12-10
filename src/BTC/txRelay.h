@@ -6,9 +6,10 @@
 #pragma once
 
 // The peer side of transactions: who announced what, what
-// is asked of whom, orphans and the filters of what was already decided. Core keeps all of it in
-// net_processing; here it is the mempool writer's client and runs on its thread, so the mempool
-// knows no peers. Network threads only push messages.
+// is asked of whom, orphans, the filters of what was already decided, and the announcements of
+// what was accepted. Core keeps all of it in net_processing; here it is the mempool writer's
+// client and runs on its thread, so the mempool knows no peers. Network threads only push
+// messages, and answer getdata from the published mempool themselves.
 
 #include "common/inbox.h"
 #include "common/intrusive_ptr.h"
@@ -20,6 +21,7 @@
 namespace BC {
 namespace Network {
 
+class Node;
 class Peer;
 class PeerEmptyDeleter;
 
@@ -39,9 +41,14 @@ public:
     std::atomic<uint64_t> Refused = 0;
     // Peers marked for a transaction that fails the scripts a block is checked under
     std::atomic<uint64_t> Punished = 0;
+    // Announcements sent, one per transaction and peer
+    std::atomic<uint64_t> Announced = 0;
+    // Asked of this node by getdata: given, and answered with notfound
+    std::atomic<uint64_t> Served = 0;
+    std::atomic<uint64_t> NotFound = 0;
   };
 
-  explicit CTxRelay(BC::Mempool::CMempool &mempool);
+  CTxRelay(BC::Mempool::CMempool &mempool, Node &node);
   // After the writer has stopped
   ~CTxRelay();
 
@@ -54,6 +61,11 @@ public:
   void peerGone(Peer *peer);
   // A tx message left unparsed: longer than the policy passes
   void dropUnparsed() { Stats_.Dropped.fetch_add(1, std::memory_order_relaxed); }
+  // A getdata answered by the peer's thread
+  void served(size_t transactions, size_t notFound) {
+    Stats_.Served.fetch_add(transactions, std::memory_order_relaxed);
+    Stats_.NotFound.fetch_add(notFound, std::memory_order_relaxed);
+  }
 
   const CStats &stats() const { return Stats_; }
 
@@ -107,6 +119,12 @@ private:
     xvector<TxId> Batch;
   };
 
+  // An accepted transaction on its way to the peers
+  struct CAnnouncement {
+    int64_t Time;
+    TxId Id;
+  };
+
   bool admit(Peer *peer, size_t bytes);
   void send(CMessage *message);
   void handle(CMessage &message);
@@ -135,9 +153,11 @@ private:
   void timeouts();
   void delayed();
   void sendRequests();
+  void sendAnnouncements();
 
 private:
   BC::Mempool::CMempool &Mempool_;
+  Node &Node_;
   // Network threads push and wake the writer, which takes
   CInbox<CMessage> Inbox_;
   // Memory held by every peer's messages in the queue
@@ -163,6 +183,9 @@ private:
   std::deque<CMark> Delayed_;
   uint64_t MarkSeq_ = 0;
   ankerl::unordered_dense::map<Peer*, CPeerState> Peers_;
+
+  // In time order
+  std::deque<CAnnouncement> Announcements_;
 };
 
 }

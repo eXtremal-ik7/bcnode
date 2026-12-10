@@ -66,6 +66,11 @@ public:
   // For the transaction relay, which keeps peers past their disconnect notice
   bool deleted() const { return Deleted_.load(std::memory_order_relaxed) != 0; }
   void requestTransactions(const xvector<BC::Proto::TxHashTy> &txids);
+  // Handshake done, and its version message asked for transaction announcements
+  bool wantsTransactions() const { return IsConnected.load(std::memory_order_acquire) && Relay_; }
+  void announceTransactions(const xvector<BC::Proto::TxHashTy> &txids);
+  // The peer's feefilter (BIP133), per 1000 virtual bytes: nothing cheaper is announced to it
+  std::atomic<int64_t> FeeFilter = 0;
   // Memory held by this peer's messages waiting for the mempool writer
   std::atomic<size_t> RelayQueuedBytes = 0;
   // Set by the mempool writer: a transaction of the peer fails the scripts a block is checked
@@ -81,6 +86,7 @@ private:
     unknown = 0,
     addr,
     block,
+    feefilter,
     getaddr,
     getblocks,
     getdata,
@@ -227,6 +233,8 @@ private:
   static constexpr size_t MaxHeadersSize = 2000;
   static constexpr size_t MaxLocatorSize = 101;
   static constexpr size_t MaxUserAgentSize = 256;
+  // The first protocol version with feefilter (BIP133)
+  static constexpr uint32_t FeeFilterVersion = 70013;
   // Blocks sent on the peer's request and not yet taken by its socket
   static constexpr size_t MaxServedQueuedBytes = Limit;
 
@@ -476,7 +484,7 @@ private:
   // and the writer stops with it
   BC::Mempool::CMempool Mempool_;
   // Runs on the writer thread: ~Node stops the writer before it goes
-  CTxRelay TxRelay_{Mempool_};
+  CTxRelay TxRelay_{Mempool_, *this};
 
   static void SyncCb(aioUserEvent*, void *arg) { static_cast<Node*>(arg)->Sync(); }
   static void bcnodeAcceptCb(AsyncOpStatus status, aioObject *object, HostAddress address, socketTy socketFd, void *arg) {

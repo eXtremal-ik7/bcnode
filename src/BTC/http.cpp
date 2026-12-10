@@ -650,6 +650,9 @@ void BC::Network::HttpApiConnection::onMempoolSummary(rapidjson::Document&)
       relay.addInt("dropped", value(relayStats.Dropped));
       relay.addInt("refused", value(relayStats.Refused));
       relay.addInt("punished", value(relayStats.Punished));
+      relay.addInt("announced", value(relayStats.Announced));
+      relay.addInt("served", value(relayStats.Served));
+      relay.addInt("notfound", value(relayStats.NotFound));
     }
   }
 
