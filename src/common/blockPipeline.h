@@ -150,6 +150,8 @@ public:
   // Returns when nothing waits to be handled and nothing is in work: all that was submitted is
   // connected, except a tail the sync mode holds for more
   void waitAll();
+  // What waitAll() waits for: an event to handle or a segment in work. A tail held for more is not
+  bool busy() const { return Unfinished_.load(std::memory_order_acquire) != 0; }
 
 private:
   // A job is also its completion event: ownership travels from the combiner to a worker and

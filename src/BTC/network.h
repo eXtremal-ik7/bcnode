@@ -283,6 +283,9 @@ private:
   // The peer wants transaction announcements (version.Relay)
   bool Relay_ = true;
   std::string UserAgent_;
+  // Another bcnode: it serves headers from memory and its handlers of one peer run side by side, so
+  // the limits kept for Core peers are not its
+  bool IsBCNode_ = false;
 
   // Downloading area
   bool IsProducerPeer_ = false;
@@ -442,6 +445,10 @@ private:
   BC::Common::ChainParams *ChainParams_;
   BC::DB::Storage *Storage_;
   CBlockPipeline *Pipeline_;
+  // How many blocks a headers producer may be below the highest peer: heights from handshakes taken
+  // at one tip differ by a few blocks
+  static constexpr uint32_t ProducerMaxBlocksBehind = 16;
+
   // Lives as long as the process; bcnode.cpp never destroys it
   config4cpp::Configuration *Config_ = nullptr;
   asyncBase *Base;

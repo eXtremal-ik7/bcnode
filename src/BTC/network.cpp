@@ -483,6 +483,7 @@ bool Peer::onVersion(BC::Proto::CMessageVersion &version)
   Services = version.Services;
   Relay_ = version.Relay;
   UserAgent_ = version.UserAgent;
+  IsBCNode_ = UserAgent_.starts_with("/bcnode/");
 
   LOG_F(INFO, "Received version message from %s; user agent: %s, protocol: %u, start height: %u, relay: %u", Name.c_str(), version.UserAgent.c_str(), version.Version, StartHeight.load(), static_cast<unsigned>(Relay_));
   // Before the handshake can finish: whatever a connected peer is sent goes after the verack
@@ -1248,11 +1249,38 @@ void Node::Sync()
   {
     bool newSourceCreated;
     intrusive_ptr<BlockSource> activeSource = BlockSources_.head(0, false, newSourceCreated);
-    if (activeSource.get() && activeSource.get()->stalled(best->Height, now)) {
+    BlockSource *source = activeSource.get();
+    bool restart = false;
+    if (source && source->stalled(best->Height, Pipeline_->busy(), now)) {
       LOG_F(WARNING, "Block source made no progress for a minute, restarting headers download");
-      BlockSources_.releaseBlockSource(activeSource.get());
-      // Nothing is coming: blocks the pipeline holds for the sync minimum would wait for a batch
-      // whose end switches the mode, and such a batch may not exist anymore
+      restart = true;
+    } else if (source && !source->headersDownloadingFinished()) {
+      // A bcnode serves headers from memory, a Core peer may take seconds a batch: one connected
+      // after a Core producer was chosen takes over. The new cycle starts from the best block and
+      // repeats only the headers between it and the last one known
+      bool coreProducer = false;
+      uint32_t highest = 0;
+      uint32_t bcnodeHeight = 0;
+      enumeratePeers([source, &coreProducer, &highest, &bcnodeHeight](Peer *peer) {
+        if (!peer->IsConnected.load(std::memory_order_acquire))
+          return;
+        uint32_t height = peer->StartHeight.load(std::memory_order_relaxed);
+        highest = std::max(highest, height);
+        if (peer->IsProducerPeer_ && peer->BlockSource_.get() == source)
+          coreProducer = !peer->IsBCNode_;
+        else if (peer->IsBCNode_)
+          bcnodeHeight = std::max(bcnodeHeight, height);
+      });
+      if (coreProducer && bcnodeHeight > best->Height && bcnodeHeight + ProducerMaxBlocksBehind >= highest) {
+        LOG_F(INFO, "A bcnode peer is connected, restarting headers download from it");
+        restart = true;
+      }
+    }
+
+    if (restart) {
+      BlockSources_.releaseBlockSource(source);
+      // Blocks the pipeline holds for the sync minimum would wait for a batch whose end switches
+      // the mode, and such a batch may not exist anymore
       setMode(EBlockPipelineMode::Live);
     }
   }
@@ -1284,21 +1312,29 @@ void Node::Sync()
     aioAccept(bcNodeSocket, 0, bcnodeAcceptCb, this);
 
   if (!BlockSources_.hasActiveBlockSource() && !candidatesForSync.empty()) {
-    // Select peer with longest chain
-    auto sortPredicate = [](const PeerPtr &l, const PeerPtr &r) {
-      // The last one is taken: the highest chain, the lowest ping among equal ones
-      if (l.get()->StartHeight == r.get()->StartHeight)
-        return l.get()->averagePing() > r.get()->averagePing();
-      else
-        return l.get()->StartHeight < r.get()->StartHeight;
+    // The whole download waits for the producer's headers. Heights from handshakes differ by a block
+    // or two even at one tip, so ranking by height alone left the ping no say: among peers near the
+    // highest, a bcnode first (headers from memory), then the lowest ping. What a producer a little
+    // below the highest lacks comes in the next cycle
+    uint32_t highest = 0;
+    for (const auto &peer: candidatesForSync)
+      highest = std::max(highest, peer.get()->StartHeight.load(std::memory_order_relaxed));
+    auto nearHighest = [highest](const PeerPtr &peer) {
+      return peer.get()->StartHeight.load(std::memory_order_relaxed) + ProducerMaxBlocksBehind >= highest;
+    };
+    auto fasterProducer = [&nearHighest](const PeerPtr &l, const PeerPtr &r) {
+      if (nearHighest(l) != nearHighest(r))
+        return nearHighest(l);
+      if (l.get()->IsBCNode_ != r.get()->IsBCNode_)
+        return l.get()->IsBCNode_;
+      return l.get()->averagePing() < r.get()->averagePing();
     };
 
-    std::sort(candidatesForSync.begin(), candidatesForSync.end(), sortPredicate);
-    Peer *peerWithLongestChain = candidatesForSync.back().get();
+    Peer *producer = std::min_element(candidatesForSync.begin(), candidatesForSync.end(), fasterProducer)->get();
     bool newSourceCreated = false;
     intrusive_ptr<BlockSource> blockSource = BlockSources_.head(ThreadsNum_, true, newSourceCreated);
     if (newSourceCreated) {
-      if (connectPeerToBlockSource(peerWithLongestChain, nullptr, blockSource.get(), true)) {
+      if (connectPeerToBlockSource(producer, nullptr, blockSource.get(), true)) {
         // Try connect all other peers to same block source
         enumeratePeers([this, &blockSource](Peer *connectedPeer) {
           connectPeerToBlockSource(connectedPeer, nullptr, blockSource.get(), false);
@@ -1710,6 +1746,21 @@ bool Node::scheduleBlocksDownload(Peer *slave)
   }
 
   BlockSource &blockSource = *blockSourcePtr.get();
+
+  // The producer's link carries the headers, and Core answers getheaders only after the blocks it
+  // was asked for: woken as a batch lands, the producer would take the first block of every batch and
+  // hold it up. It takes blocks once the headers are done, when no other peer downloads from the
+  // source, or when it is a bcnode, which is loaded as much as it takes
+  if (slave->IsProducerPeer_ && !slave->IsBCNode_ && !blockSource.headersDownloadingFinished()) {
+    bool othersDownload = false;
+    enumeratePeers([slave, &blockSource, &othersDownload](Peer *peer) {
+      othersDownload |= peer != slave && peer->BlockSource_.get() == &blockSource;
+    });
+    if (othersDownload) {
+      slave->scheduleBlocksDownload(5*1000000);
+      return false;
+    }
+  }
 
   // Calculate coefficient for adjusting batch size
   bool blockCacheOverflow = Storage_->cache().overflow();

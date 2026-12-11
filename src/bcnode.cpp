@@ -318,9 +318,11 @@ int main(int argc, char **argv)
         for (int i = 0; i < forceNode.length(); i++)
           addressesForLookup.push_back(forceNode[i]);
       } else {
-        addressesForLookup.insert(addressesForLookup.begin(), context.ChainParams.DNSSeeds.begin(), context.ChainParams.DNSSeeds.end());
+        // Named peers ahead of the seeds: outgoing slots are given in this order, and the seeds alone
+        // give more addresses than the limit, so a named peer behind them waited for a drop
         for (int i = 0; i < addNode.length(); i++)
           addressesForLookup.push_back(addNode[i]);
+        addressesForLookup.insert(addressesForLookup.end(), context.ChainParams.DNSSeeds.begin(), context.ChainParams.DNSSeeds.end());
       }
 
       bcnodePort = cfg->lookupInt("bcnode", "port", context.ChainParams.DefaultPort);

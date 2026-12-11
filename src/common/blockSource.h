@@ -117,8 +117,10 @@ public:
   bool downloadFinished();
 
   // Nothing times out an idle source by itself: a hole in the headers (a dropped message) or a peer
-  // that went quiet leaves it neither finished nor moving. Whoever calls this releases such a source
-  bool stalled(uint32_t bestHeight, std::chrono::time_point<std::chrono::steady_clock> now);
+  // that went quiet leaves it neither finished nor moving. Whoever calls this releases such a source.
+  // A busy pipeline is progress: a segment heavy with signatures connects for over a minute, and the
+  // full block cache stops the downloads all that time
+  bool stalled(uint32_t bestHeight, bool pipelineBusy, std::chrono::time_point<std::chrono::steady_clock> now);
 
   void enqueue(std::vector<BC::Common::BlockIndex*> &&indexes,
                BC::Common::BlockIndex *prev, bool counted);

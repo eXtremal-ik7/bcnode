@@ -438,10 +438,21 @@ static void buildChain(BC::Common::ChainParams &chainParams,
   if (!initialEvents)
     return;
 
+  // Headers handled ahead of their parent wait in its successors, and the one that readies the parent
+  // builds them all here: millions of them after a fast producer. The pipeline gets the best block
+  // as the walk goes, or the blocks already downloaded wait for the whole walk and fill the cache
+  constexpr size_t WalkEventsPerSubmit = 4096;
   constexpr uint32_t readyMask = BFHeaderReady | BFDataReady;
   std::deque<std::pair<BC::Common::BlockIndex*, uint32_t>> queue{{index, initialEvents}};
   BC::Common::BlockIndex *best = nullptr;
+  BC::Common::BlockIndex *submitted = nullptr;
+  size_t walked = 0;
   while (!queue.empty()) {
+    if (++walked % WalkEventsPerSubmit == 0 && best != submitted) {
+      pipeline.submit(best);
+      submitted = best;
+    }
+
     const auto [current, events] = queue.front();
     queue.pop_front();
     uint32_t ready = 0;
@@ -478,7 +489,7 @@ static void buildChain(BC::Common::ChainParams &chainParams,
       queue.emplace_back(child, childEvents);
   }
 
-  if (best)
+  if (best != submitted)
     pipeline.submit(best);
 }
 
