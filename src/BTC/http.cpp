@@ -7,6 +7,7 @@
 #include "blockIndex.h"
 #include "common/blockDataBase.h"
 #include "common/jsonSerializer.h"
+#include "common/powAlgos.h"
 #include "common/rapidJsonHelper.h"
 #include "common/smallStream.h"
 #include "common/utils.h"
@@ -1218,7 +1219,9 @@ void BC::Network::HttpApiConnection::serializeBlock(xmstream &stream,
   blockObject.addInt("size_bytes", index->SerializedBlockSize);
   blockObject.addNull("weight");
   blockObject.addInt("tx_count", object->block()->Vtx.size());
-  blockObject.addNull("difficulty");
+  blockObject.addDouble("difficulty", BC::Common::GetDifficulty(index->Header, ChainParams_));
+  if constexpr (CPowAlgos::Count > 1)
+    blockObject.addString("pow_algo", CPowAlgos::name(CPowAlgos::of(index->Header)));
   // As in Core: the best block has one confirmation, a transaction of the mempool none
   blockObject.addInt("confirmations", BlockIndex_.best()->Height - index->Height + 1);
 

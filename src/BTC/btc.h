@@ -55,6 +55,9 @@ public:
 
   static constexpr bool HasWitness = true;
   static constexpr uint32_t ProtocolVersion = 70015;
+  // Headers one reply to getheaders carries at most, Core's MAX_HEADERS_RESULTS: its peers
+  // punish a longer one
+  static constexpr size_t MaxHeadersResults = 2000;
   static constexpr uint64_t ServicesEnabled =
     static_cast<uint64_t>(BTC::Proto::EServices::Network) |
     static_cast<uint64_t>(BTC::Proto::EServices::Witness);

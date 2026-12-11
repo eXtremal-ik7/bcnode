@@ -58,6 +58,7 @@ public:
   static constexpr const char *DefaultDataDir = "bcnodedoge";
   static constexpr const char *UserAgent = "/bcnode/doge-0.1/";
   static constexpr uint32_t ProtocolVersion = LTC::Configuration::ProtocolVersion;
+  static constexpr size_t MaxHeadersResults = LTC::Configuration::MaxHeadersResults;
   static constexpr uint64_t ServicesEnabled = static_cast<uint64_t>(BTC::Proto::EServices::Network);
 };
 

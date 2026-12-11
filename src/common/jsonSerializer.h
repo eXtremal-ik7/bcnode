@@ -111,6 +111,9 @@ public:
     Stream_.write("\":");
   }
 
+  // For a value nested in the field just added
+  xmstream &stream() { return Stream_; }
+
 private:
   xmstream &Stream_;
   bool HasFields_ = false;

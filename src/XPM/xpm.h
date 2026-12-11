@@ -68,6 +68,8 @@ public:
   static constexpr const char *DefaultDataDir = "bcnodexpm";
   static constexpr const char *UserAgent = "/bcnode/xpm-0.1/";
   static constexpr uint32_t ProtocolVersion = 70002;
+  // Primecoin Core's MAX_HEADERS_RESULTS, Bitcoin's
+  static constexpr size_t MaxHeadersResults = 2000;
   static constexpr uint64_t ServicesEnabled = static_cast<uint64_t>(BTC::Proto::EServices::Network);
 };
 

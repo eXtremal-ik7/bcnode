@@ -417,6 +417,18 @@ static uint32_t successorEvents(uintptr_t phases)
          ((phases & SPDataReady) ? uint32_t(CEParentDataReady) : 0u);
 }
 
+// The work a block adds to the chain. A coin whose work depends on the blocks before it (DigiByte
+// weighs a block against the other algorithms) declares the overload taking the index, set up to
+// Prev and Height; the rest weigh the header alone
+template<typename Index>
+static UInt<256> blockProof(const Index &index, const BC::Common::ChainParams &chainParams)
+{
+  if constexpr (requires { BC::Common::GetBlockProof(index, chainParams); })
+    return BC::Common::GetBlockProof(index, chainParams);
+  else
+    return BC::Common::GetBlockProof(index.Header, chainParams);
+}
+
 // Each event has one owner; concurrent header/data builders publish disjoint Ready bits.
 static void buildChain(BC::Common::ChainParams &chainParams,
                        CBlockPipeline &pipeline,
@@ -437,7 +449,7 @@ static void buildChain(BC::Common::ChainParams &chainParams,
     if (events & CEBuildHeader) {
       auto *prev = current->Prev;
       current->Height = prev->Height + 1;
-      current->ChainWork = prev->ChainWork + BC::Common::GetBlockProof(current->Header, chainParams);
+      current->ChainWork = prev->ChainWork + blockProof(*current, chainParams);
       ready |= BFHeaderReady;
     }
     if (events & CEPublishDataReady)

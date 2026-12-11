@@ -395,7 +395,8 @@ void Peer::onMessage(AsyncOpStatus status)
       bool inlineProcessing = startHeavyOperation(&heavyOperation, &heavyOperationStarted);
       size_t unpackedSize = 0;
       BC::Proto::CMessageHeaders *unpacked = BC::unpack2<BC::Proto::CMessageHeaders>(ReceiveStream, &unpackedSize);
-      bool accepted = unpacked && !ReceiveStream.remaining() && unpacked->Headers.size() <= MaxHeadersSize;
+      // As many headers as the message limit lets in: the count alone costs nothing
+      bool accepted = unpacked && !ReceiveStream.remaining();
 
       // Counted before the next message can be read: last point where messages of this peer are
       // still ordered, and the marker behind must not finish the source while this batch waits
@@ -540,7 +541,7 @@ void Peer::onGetHeaders(BC::Proto::CMessageGetHeaders &getheaders)
       unsigned counter = 0;
       BC::Common::BlockIndex *index = It->second;
       index = index->Next;
-      while (index && counter < 2000) {
+      while (index && counter < MaxHeadersSize) {
         BC::Proto::CBlockHeaderNet header;
         // TODO: don't copy header!
         header.Header = index->Header;

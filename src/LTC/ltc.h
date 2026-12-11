@@ -53,6 +53,7 @@ public:
   static constexpr const char *DefaultDataDir = "bcnodeltc";
   static constexpr const char *UserAgent = "/bcnode/ltc-0.1/";
   static constexpr uint32_t ProtocolVersion = BTC::Configuration::ProtocolVersion;
+  static constexpr size_t MaxHeadersResults = BTC::Configuration::MaxHeadersResults;
   static constexpr uint64_t ServicesEnabled = BTC::Configuration::ServicesEnabled;
 };
 

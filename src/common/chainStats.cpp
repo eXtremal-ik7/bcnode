@@ -9,6 +9,7 @@
 #include "loguru.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -121,7 +122,14 @@ void CChainStats::update(CSnapshot &snapshot, BlockInMemoryIndex &blockIndex, co
     snapshot.TimeMax_ = time;
     snapshot.Open_.Blocks++;
     snapshot.Open_.Bytes += block->SerializedBlockSize;
-    snapshot.Open_.Difficulty += BC::Common::GetDifficulty(block->Header, chainParams);
+    const double difficulty = BC::Common::GetDifficulty(block->Header, chainParams);
+    snapshot.Open_.Difficulty += difficulty;
+    if constexpr (AlgoSlots > 0) {
+      CAlgoHour &algo = snapshot.Open_.Algos[CPowAlgos::of(block->Header)];
+      algo.Blocks++;
+      algo.Work += CPowAlgos::work(block->Header);
+      algo.Difficulty += difficulty;
+    }
     snapshot.ChainBytes_ += block->SerializedBlockSize;
     prev = block;
   }
@@ -284,6 +292,7 @@ void CChainStats::writeChain(xmstream &stream, const CSnapshot &table, const CRa
     uint64_t Bytes = 0;
     double Work = 0;
     double Difficulty = 0;
+    [[no_unique_address]] std::array<CAlgoHour, AlgoSlots> Algos;
   };
   std::vector<CPoint> points(range.Count);
   for (uint64_t p = 0; p < range.Count; p++) {
@@ -296,6 +305,11 @@ void CChainStats::writeChain(xmstream &stream, const CSnapshot &table, const CRa
       point.Bytes += hour.Bytes;
       point.Work += hour.Work;
       point.Difficulty += hour.Difficulty;
+      for (unsigned a = 0; a < AlgoSlots; a++) {
+        point.Algos[a].Blocks += hour.Algos[a].Blocks;
+        point.Algos[a].Work += hour.Algos[a].Work;
+        point.Algos[a].Difficulty += hour.Algos[a].Difficulty;
+      }
     }
   }
 
@@ -339,6 +353,40 @@ void CChainStats::writeChain(xmstream &stream, const CSnapshot &table, const CRa
         array.addNull();
     }
   }
+
+  // A coin mined by several algorithms: the same series for each, its blocks alone. The totals
+  // above mix work and difficulties no single algorithm has
+  if constexpr (AlgoSlots > 0) {
+    reply.addField("algos");
+    JSON::Array algos(stream);
+    for (unsigned a = 0; a < AlgoSlots; a++) {
+      algos.addField();
+      JSON::Object algo(stream);
+      algo.addString("name", CPowAlgos::name(a));
+      algo.addField("blocks");
+      {
+        JSON::Array array(stream);
+        for (const CPoint &point: points)
+          array.addInt(point.Algos[a].Blocks);
+      }
+      algo.addField("work");
+      {
+        JSON::Array array(stream);
+        for (const CPoint &point: points)
+          addNumber(array, point.Algos[a].Work);
+      }
+      algo.addField("difficulty");
+      {
+        JSON::Array array(stream);
+        for (const CPoint &point: points) {
+          if (point.Algos[a].Blocks)
+            addNumber(array, point.Algos[a].Difficulty / point.Algos[a].Blocks);
+          else
+            array.addNull();
+        }
+      }
+    }
+  }
 }
 
 void CChainStats::writeSummary(JSON::Object &object,
@@ -360,4 +408,37 @@ void CChainStats::writeSummary(JSON::Object &object,
     object.addInt("chain_size_bytes", table->chainBytes());
   else
     object.addNull("chain_size_bytes");
+
+  // Each algorithm over the same day: its blocks, the hashrate of its own work and the difficulty
+  // of its last block; an algorithm the day has no block of has neither
+  if constexpr (AlgoSlots > 0) {
+    std::array<CAlgoHour, AlgoSlots> algos;
+    const BC::Common::BlockIndex *block = best;
+    for (uint32_t i = 0; i < day.Blocks && block; i++, block = block->Prev) {
+      CAlgoHour &algo = algos[CPowAlgos::of(block->Header)];
+      if (!algo.Blocks)
+        algo.Difficulty = BC::Common::GetDifficulty(block->Header, chainParams);
+      algo.Blocks++;
+      algo.Work += CPowAlgos::work(block->Header);
+    }
+
+    object.addField("algos");
+    JSON::Array array(object.stream());
+    for (unsigned a = 0; a < AlgoSlots; a++) {
+      array.addField();
+      JSON::Object item(object.stream());
+      item.addString("name", CPowAlgos::name(a));
+      item.addInt("blocks_24h", algos[a].Blocks);
+      if (algos[a].Blocks) {
+        addNumber(item, "difficulty", algos[a].Difficulty);
+        if (day.Seconds)
+          addNumber(item, "hashrate", algos[a].Work / day.Seconds * BC::Common::hashrateScale(chainParams));
+        else
+          item.addNull("hashrate");
+      } else {
+        item.addNull("difficulty");
+        item.addNull("hashrate");
+      }
+    }
+  }
 }

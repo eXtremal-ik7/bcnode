@@ -50,6 +50,8 @@ public:
   static constexpr const char *DefaultDataDir = "bcnodezec";
   static constexpr const char *UserAgent = "/bcnode/zec-0.1/";
   static constexpr uint32_t ProtocolVersion = 170013;
+  // zcashd's MAX_HEADERS_RESULTS: a header with its Equihash solution is 1.5 KB
+  static constexpr size_t MaxHeadersResults = 160;
   static constexpr uint64_t ServicesEnabled = static_cast<uint64_t>(BTC::Proto::EServices::Network);
 };
 

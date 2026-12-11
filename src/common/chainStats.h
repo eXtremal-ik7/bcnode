@@ -7,7 +7,9 @@
 
 #include "BC/bc.h"
 #include "common/intrusive_ptr.h"
+#include "common/powAlgos.h"
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <optional>
@@ -31,6 +33,15 @@ class Object;
 class CChainStats {
 public:
   static constexpr uint32_t HourSeconds = 3600;
+  // The algorithms counted apart: none for a coin mined by one, its totals say it all
+  static constexpr unsigned AlgoSlots = CPowAlgos::Count > 1 ? CPowAlgos::Count : 0;
+
+  // The blocks of one algorithm: its own work, from its own difficulty
+  struct CAlgoHour {
+    uint32_t Blocks = 0;
+    double Work = 0;
+    double Difficulty = 0;
+  };
 
   struct CHour {
     // The first block of the hour; for an hour without blocks, the first one after it
@@ -40,6 +51,7 @@ public:
     // The proofs of the blocks, and the sum of their difficulties
     double Work = 0;
     double Difficulty = 0;
+    [[no_unique_address]] std::array<CAlgoHour, AlgoSlots> Algos;
   };
 
   // Hours in chunks that never move: a reader holds no lock while the writer appends past it

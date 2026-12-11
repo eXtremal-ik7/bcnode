@@ -230,7 +230,7 @@ private:
   static constexpr size_t Limit = 67108864; // 64Mb
   // Entries in one message, as Core has them: a message of the size limit holds millions
   static constexpr size_t MaxInventorySize = 50000;
-  static constexpr size_t MaxHeadersSize = 2000;
+  static constexpr size_t MaxHeadersSize = BC::Configuration::MaxHeadersResults;
   static constexpr size_t MaxLocatorSize = 101;
   static constexpr size_t MaxUserAgentSize = 256;
   // The first protocol version with feefilter (BIP133)
