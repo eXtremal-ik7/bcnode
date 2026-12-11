@@ -58,9 +58,11 @@ void addNumber(JSON::Array &array, double value)
   array.addCustom(buffer);
 }
 
-// Money as the API gives it everywhere: a decimal string of the coin's units
+// Money as the API gives it everywhere: a decimal string of the coin's units, signed (CFactsSum)
 std::string formatMoney(const UInt<128> &value)
 {
+  if (value.isNegative())
+    return "-" + FormatMoney(-value, BC::Configuration::RationalPartSize);
   return FormatMoney(value, BC::Configuration::RationalPartSize);
 }
 

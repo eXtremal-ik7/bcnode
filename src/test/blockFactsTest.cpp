@@ -377,3 +377,26 @@ TEST(BlockChainstate, SequenceLockDisabled)
   std::string error;
   EXPECT_TRUE(block.check(AfterCsv, error)) << error;
 }
+
+// Hathor's burned goes below zero where a transaction puts money back: the sums stay exact
+TEST(BlockFacts, NegativeBurnedSums)
+{
+  CBlockFacts deposit;
+  deposit.Reward = 64 * Coin;
+  deposit.Burned = 5 * Coin;
+  CBlockFacts melt;
+  melt.Reward = 64 * Coin;
+  melt.Burned = -3 * Coin;
+
+  CFactsSum sum;
+  sum.add(melt);
+  EXPECT_TRUE(sum.Burned.isNegative());
+  EXPECT_EQ(sum.supply(), UInt<128>(static_cast<uint64_t>(67 * Coin)));
+  sum.add(deposit);
+  EXPECT_EQ(sum.Burned, UInt<128>(static_cast<uint64_t>(2 * Coin)));
+  EXPECT_EQ(sum.supply(), UInt<128>(static_cast<uint64_t>(126 * Coin)));
+  sum.subtract(deposit);
+  sum.subtract(melt);
+  EXPECT_TRUE(sum.Burned.isZero());
+  EXPECT_TRUE(sum.Reward.isZero());
+}

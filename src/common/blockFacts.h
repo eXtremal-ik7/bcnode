@@ -20,7 +20,9 @@ struct CBlockFacts {
   // What the coinbase pays
   int64_t Reward = 0;
   int64_t Fees = 0;
-  // Money out of circulation: the outputs that are no coins, and the twin a coinbase repeat replaced
+  // Money out of circulation: the outputs that are no coins, and the twin a coinbase repeat replaced.
+  // Hathor's: what its transactions take in beyond what they pay out, negative where they put
+  // money back (a melt returns its deposit, a contract pays out)
   int64_t Burned = 0;
 
   void add(const CBlockFacts &facts) {
@@ -45,7 +47,8 @@ struct CBlockFacts {
 };
 
 // Facts summed over many blocks: counts past 32 bits, money past 64 - Dogecoin has issued more than
-// an int64 holds. The money of a block is never negative, the connect has checked it
+// an int64 holds. Money is two's complement, as UInt<128> wraps: a sum of Hathor's burned may be
+// negative
 struct CFactsSum {
   uint64_t Transactions = 0;
   uint64_t Inputs = 0;
@@ -55,14 +58,28 @@ struct CFactsSum {
   UInt<128> Fees;
   UInt<128> Burned;
 
+  static void addMoney(UInt<128> &sum, int64_t value) {
+    if (value >= 0)
+      sum += static_cast<uint64_t>(value);
+    else
+      sum -= 0 - static_cast<uint64_t>(value);
+  }
+
+  static void subtractMoney(UInt<128> &sum, int64_t value) {
+    if (value >= 0)
+      sum -= static_cast<uint64_t>(value);
+    else
+      sum += 0 - static_cast<uint64_t>(value);
+  }
+
   void add(const CBlockFacts &facts) {
     Transactions += facts.Transactions;
     Inputs += facts.Inputs;
     Outputs += facts.Outputs;
     Coins += facts.Coins;
-    Reward += static_cast<uint64_t>(facts.Reward);
-    Fees += static_cast<uint64_t>(facts.Fees);
-    Burned += static_cast<uint64_t>(facts.Burned);
+    addMoney(Reward, facts.Reward);
+    addMoney(Fees, facts.Fees);
+    addMoney(Burned, facts.Burned);
   }
 
   void add(const CFactsSum &sum) {
@@ -80,9 +97,9 @@ struct CFactsSum {
     Inputs -= facts.Inputs;
     Outputs -= facts.Outputs;
     Coins -= facts.Coins;
-    Reward -= static_cast<uint64_t>(facts.Reward);
-    Fees -= static_cast<uint64_t>(facts.Fees);
-    Burned -= static_cast<uint64_t>(facts.Burned);
+    subtractMoney(Reward, facts.Reward);
+    subtractMoney(Fees, facts.Fees);
+    subtractMoney(Burned, facts.Burned);
   }
 
   // The coins of the utxo set and their value, the facts summed from the genesis block
