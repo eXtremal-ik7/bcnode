@@ -56,6 +56,48 @@ void addNumber(JSON::Array &array, double value)
   array.addCustom(buffer);
 }
 
+// A point's difficulty: the mean of its blocks', or the one its end required
+void addDifficulty(JSON::Array &array, uint32_t blocks, double sum, double required)
+{
+  if (blocks)
+    addNumber(array, sum / blocks);
+  else if (required > 0)
+    addNumber(array, required);
+  else
+    array.addNull();
+}
+
+// The coin gives a difficulty of a header: the bits a retarget asks for, in one like its block
+template<typename Header> double bitsDifficulty(Header header, uint32_t bits, const BC::Common::ChainParams &chainParams)
+{
+  header.Bits = bits;
+  return BC::Common::GetDifficulty(header, chainParams);
+}
+
+// Whether a block of the algorithm may follow `last`; a coin that does not say has them all always
+template<typename Algos> bool algoEnabled([[maybe_unused]] const BC::Common::BlockIndex *last,
+                                          [[maybe_unused]] unsigned algo,
+                                          [[maybe_unused]] const BC::Common::ChainParams &chainParams)
+{
+  if constexpr (requires { Algos::enabled(last, algo, chainParams); })
+    return Algos::enabled(last, algo, chainParams);
+  else
+    return true;
+}
+
+// The difficulty the algorithm's next block needs after `last`, where the coin's retarget tells
+template<typename Algos> double requiredDifficulty([[maybe_unused]] const BC::Common::BlockIndex *last,
+                                                   [[maybe_unused]] unsigned algo,
+                                                   [[maybe_unused]] const BC::Common::BlockIndex *lastOfAlgo,
+                                                   [[maybe_unused]] const BC::Common::ChainParams &chainParams)
+{
+  if constexpr (requires { Algos::requiredBits(last, algo, lastOfAlgo, chainParams); }) {
+    if (const uint32_t bits = Algos::requiredBits(last, algo, lastOfAlgo, chainParams))
+      return bitsDifficulty(last->Header, bits, chainParams);
+  }
+  return 0;
+}
+
 }
 
 const CChainStats::CHour &CChainStats::CSnapshot::hour(uint32_t index) const
@@ -83,6 +125,7 @@ CChainStats::CSnapshotRef CChainStats::current(BlockInMemoryIndex &blockIndex, c
     fresh->TimeMax_ = last->TimeMax_;
     fresh->BeforeOpen_ = last->BeforeOpen_;
     fresh->Tip_ = last->Tip_;
+    fresh->LastOfAlgo_ = last->LastOfAlgo_;
     fresh->ChainBytes_ = last->ChainBytes_;
   } else {
     fresh->Store_ = intrusive_ptr<CHourStore>(new CHourStore);
@@ -117,26 +160,30 @@ void CChainStats::update(CSnapshot &snapshot, BlockInMemoryIndex &blockIndex, co
     const uint32_t hour = time / HourSeconds - snapshot.FirstHour_;
     if (hour >= CHourStore::Capacity)
       break;
+    const double difficulty = BC::Common::GetDifficulty(block->Header, chainParams);
     while (snapshot.Closed_ < hour)
-      closeHour(snapshot, prev, height);
+      closeHour(snapshot, prev, height, difficulty, chainParams);
     snapshot.TimeMax_ = time;
     snapshot.Open_.Blocks++;
     snapshot.Open_.Bytes += block->SerializedBlockSize;
-    const double difficulty = BC::Common::GetDifficulty(block->Header, chainParams);
     snapshot.Open_.Difficulty += difficulty;
     if constexpr (AlgoSlots > 0) {
-      CAlgoHour &algo = snapshot.Open_.Algos[CPowAlgos::of(block->Header)];
+      const unsigned index = CPowAlgos::of(block->Header);
+      CAlgoHour &algo = snapshot.Open_.Algos[index];
       algo.Blocks++;
       algo.Work += CPowAlgos::work(block->Header);
       algo.Difficulty += difficulty;
+      snapshot.LastOfAlgo_[index] = block;
     }
     snapshot.ChainBytes_ += block->SerializedBlockSize;
     prev = block;
   }
 
   snapshot.Tip_ = prev;
-  if (prev)
+  if (prev) {
     snapshot.Open_.Work = workBetween(snapshot.BeforeOpen_, prev);
+    requireAlgos(snapshot, snapshot.Open_, prev, chainParams);
+  }
 }
 
 void CChainStats::rewind(CSnapshot &snapshot, const BC::Common::BlockIndex *fork)
@@ -186,16 +233,49 @@ void CChainStats::rewind(CSnapshot &snapshot, const BC::Common::BlockIndex *fork
     before = before->Prev;
   snapshot.BeforeOpen_ = before;
   snapshot.Tip_ = before;
+
+  // The ones past the new tip went with the branch: back from it to the algorithm's block before
+  for (unsigned a = 0; a < AlgoSlots; a++) {
+    const BC::Common::BlockIndex *&last = snapshot.LastOfAlgo_[a];
+    if (!last || (before && last->Height <= before->Height))
+      continue;
+    last = before;
+    while (last && CPowAlgos::of(last->Header) != a)
+      last = last->Prev;
+  }
 }
 
-void CChainStats::closeHour(CSnapshot &snapshot, const BC::Common::BlockIndex *last, uint32_t nextHeight)
+void CChainStats::closeHour(CSnapshot &snapshot,
+                            const BC::Common::BlockIndex *last,
+                            uint32_t nextHeight,
+                            double nextDifficulty,
+                            const BC::Common::ChainParams &chainParams)
 {
   snapshot.Open_.Work = workBetween(snapshot.BeforeOpen_, last);
+  // On a main network a retarget reads the blocks before a block, not its own time: the block after
+  // an hour without blocks needed what the hour did
+  if (!snapshot.Open_.Blocks)
+    snapshot.Open_.Required = nextDifficulty;
+  requireAlgos(snapshot, snapshot.Open_, last, chainParams);
   snapshot.Store_.get()->set(snapshot.Closed_, snapshot.Open_);
   snapshot.Closed_++;
   snapshot.BeforeOpen_ = last;
   snapshot.Open_ = CHour();
   snapshot.Open_.FirstHeight = nextHeight;
+}
+
+void CChainStats::requireAlgos([[maybe_unused]] const CSnapshot &snapshot,
+                               [[maybe_unused]] CHour &hour,
+                               [[maybe_unused]] const BC::Common::BlockIndex *last,
+                               [[maybe_unused]] const BC::Common::ChainParams &chainParams)
+{
+  if constexpr (AlgoSlots > 0) {
+    for (unsigned a = 0; a < AlgoSlots; a++) {
+      CAlgoHour &algo = hour.Algos[a];
+      algo.Enabled = algo.Blocks || algoEnabled<CPowAlgos>(last, a, chainParams);
+      algo.Required = !algo.Blocks && algo.Enabled && last ? requiredDifficulty<CPowAlgos>(last, a, snapshot.LastOfAlgo_[a], chainParams) : 0;
+    }
+  }
 }
 
 CChainStats::CRecent CChainStats::recent(BlockInMemoryIndex &blockIndex, const BC::Common::BlockIndex *tip, uint32_t seconds)
@@ -292,6 +372,8 @@ void CChainStats::writeChain(xmstream &stream, const CSnapshot &table, const CRa
     uint64_t Bytes = 0;
     double Work = 0;
     double Difficulty = 0;
+    // Of the last hour of the point: what its end required
+    double Required = 0;
     [[no_unique_address]] std::array<CAlgoHour, AlgoSlots> Algos;
   };
   std::vector<CPoint> points(range.Count);
@@ -305,10 +387,13 @@ void CChainStats::writeChain(xmstream &stream, const CSnapshot &table, const CRa
       point.Bytes += hour.Bytes;
       point.Work += hour.Work;
       point.Difficulty += hour.Difficulty;
+      point.Required = hour.Required;
       for (unsigned a = 0; a < AlgoSlots; a++) {
         point.Algos[a].Blocks += hour.Algos[a].Blocks;
         point.Algos[a].Work += hour.Algos[a].Work;
         point.Algos[a].Difficulty += hour.Algos[a].Difficulty;
+        point.Algos[a].Required = hour.Algos[a].Required;
+        point.Algos[a].Enabled = hour.Algos[a].Enabled;
       }
     }
   }
@@ -342,16 +427,13 @@ void CChainStats::writeChain(xmstream &stream, const CSnapshot &table, const CRa
     for (const CPoint &point: points)
       addNumber(array, point.Work);
   }
-  // The mean over the blocks of the point
+  // The mean over the blocks of the point; a point without blocks has what its end required, and
+  // null only where nothing is known: out of the chain, or an algorithm that can't be mined
   reply.addField("difficulty");
   {
     JSON::Array array(stream);
-    for (const CPoint &point: points) {
-      if (point.Blocks)
-        addNumber(array, point.Difficulty / point.Blocks);
-      else
-        array.addNull();
-    }
+    for (const CPoint &point: points)
+      addDifficulty(array, point.Blocks, point.Difficulty, point.Required);
   }
 
   // A coin mined by several algorithms: the same series for each, its blocks alone. The totals
@@ -369,21 +451,22 @@ void CChainStats::writeChain(xmstream &stream, const CSnapshot &table, const CRa
         for (const CPoint &point: points)
           array.addInt(point.Algos[a].Blocks);
       }
+      // Null where the algorithm could not be mined: there is no hashrate to be 0
       algo.addField("work");
       {
         JSON::Array array(stream);
-        for (const CPoint &point: points)
-          addNumber(array, point.Algos[a].Work);
+        for (const CPoint &point: points) {
+          if (point.Algos[a].Blocks || point.Algos[a].Enabled)
+            addNumber(array, point.Algos[a].Work);
+          else
+            array.addNull();
+        }
       }
       algo.addField("difficulty");
       {
         JSON::Array array(stream);
-        for (const CPoint &point: points) {
-          if (point.Algos[a].Blocks)
-            addNumber(array, point.Algos[a].Difficulty / point.Algos[a].Blocks);
-          else
-            array.addNull();
-        }
+        for (const CPoint &point: points)
+          addDifficulty(array, point.Algos[a].Blocks, point.Algos[a].Difficulty, point.Algos[a].Required);
       }
     }
   }
@@ -410,7 +493,8 @@ void CChainStats::writeSummary(JSON::Object &object,
     object.addNull("chain_size_bytes");
 
   // Each algorithm over the same day: its blocks, the hashrate of its own work and the difficulty
-  // of its last block; an algorithm the day has no block of has neither
+  // of its last block. One the day has no block of has hashrate 0 and the difficulty its next block
+  // needs at the tip of the table, and neither where it can't be mined
   if constexpr (AlgoSlots > 0) {
     std::array<CAlgoHour, AlgoSlots> algos;
     const BC::Common::BlockIndex *block = best;
@@ -436,8 +520,15 @@ void CChainStats::writeSummary(JSON::Object &object,
         else
           item.addNull("hashrate");
       } else {
-        item.addNull("difficulty");
-        item.addNull("hashrate");
+        const CAlgoHour *tip = table && table->hours() ? &table->hour(table->hours() - 1).Algos[a] : nullptr;
+        if (tip && tip->Required > 0)
+          addNumber(item, "difficulty", tip->Required);
+        else
+          item.addNull("difficulty");
+        if (day.Seconds && (!tip || tip->Enabled))
+          addNumber(item, "hashrate", 0);
+        else
+          item.addNull("hashrate");
       }
     }
   }

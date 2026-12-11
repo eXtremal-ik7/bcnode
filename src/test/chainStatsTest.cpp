@@ -102,11 +102,13 @@ void expectSame(const CChainStats::CSnapshot &kept, const CChainStats::CSnapshot
     ASSERT_EQ(a.Bytes, b.Bytes) << "hour " << i;
     ASSERT_EQ(a.Work, b.Work) << "hour " << i;
     ASSERT_EQ(a.Difficulty, b.Difficulty) << "hour " << i;
+    ASSERT_EQ(a.Required, b.Required) << "hour " << i;
   }
 }
 
 // What the table says against the blocks themselves: every block in the hour of its time made
-// monotonic, the work of an hour is that of its blocks
+// monotonic, the work of an hour is that of its blocks, an hour without them required what the
+// block after it had
 void expectMatchesChain(const CChainStats::CSnapshot &table, CChain &chain)
 {
   const BlockIndex *best = chain.Index.best();
@@ -124,10 +126,20 @@ void expectMatchesChain(const CChainStats::CSnapshot &table, CChain &chain)
   }
   EXPECT_EQ(table.chainBytes(), bytes);
   double work = 0;
+  unsigned empty = 0;
   for (uint32_t i = 0; i < table.hours(); i++) {
-    EXPECT_EQ(table.hour(i).Blocks, blocks[i]) << "hour " << i;
-    work += table.hour(i).Work;
+    const CChainStats::CHour &hour = table.hour(i);
+    EXPECT_EQ(hour.Blocks, blocks[i]) << "hour " << i;
+    work += hour.Work;
+    if (hour.Blocks || i + 1 == table.hours()) {
+      EXPECT_EQ(hour.Required, 0) << "hour " << i;
+      continue;
+    }
+    const BlockIndex *next = chain.Index.indexByHeight(hour.FirstHeight);
+    EXPECT_EQ(hour.Required, BC::Common::GetDifficulty(next->Header, chain.Params)) << "hour " << i;
+    empty++;
   }
+  EXPECT_GT(empty, 0u);
   EXPECT_NEAR(work, best->ChainWork.getDouble(), best->ChainWork.getDouble() * 1e-12);
 }
 

@@ -39,8 +39,14 @@ public:
   // The blocks of one algorithm: its own work, from its own difficulty
   struct CAlgoHour {
     uint32_t Blocks = 0;
+    // Whether a block of it could follow the end of the hour (CPowAlgos::enabled): one not yet
+    // introduced or locked out has neither a difficulty nor a hashrate
+    bool Enabled = true;
     double Work = 0;
     double Difficulty = 0;
+    // With none of its blocks in the hour, the difficulty its next block needed at the end of it,
+    // as the coin's retarget gives it (CPowAlgos::requiredBits); 0 where it gives none
+    double Required = 0;
   };
 
   struct CHour {
@@ -51,6 +57,8 @@ public:
     // The proofs of the blocks, and the sum of their difficulties
     double Work = 0;
     double Difficulty = 0;
+    // An hour without blocks: the difficulty of the block after it, which is what the hour required
+    double Required = 0;
     [[no_unique_address]] std::array<CAlgoHour, AlgoSlots> Algos;
   };
 
@@ -107,6 +115,9 @@ public:
     // The last block before the open hour, null when the open hour is the first
     const BC::Common::BlockIndex *BeforeOpen_ = nullptr;
     const BC::Common::BlockIndex *Tip_ = nullptr;
+    // The last block of each algorithm up to the tip: a retarget starts from it, and an algorithm
+    // out of use has it millions of blocks back
+    [[no_unique_address]] std::array<const BC::Common::BlockIndex*, AlgoSlots> LastOfAlgo_ = {};
     uint64_t ChainBytes_ = 0;
 
     friend class CChainStats;
@@ -162,8 +173,17 @@ private:
   void update(CSnapshot &snapshot, BlockInMemoryIndex &blockIndex, const BC::Common::ChainParams &chainParams);
   // Back to the start of the hour that holds this block: the hours from there are counted again
   void rewind(CSnapshot &snapshot, const BC::Common::BlockIndex *fork);
-  // The open hour is over: its last block is given
-  void closeHour(CSnapshot &snapshot, const BC::Common::BlockIndex *last, uint32_t nextHeight);
+  // The open hour is over: its last block is given, and the difficulty of the block after it
+  void closeHour(CSnapshot &snapshot,
+                 const BC::Common::BlockIndex *last,
+                 uint32_t nextHeight,
+                 double nextDifficulty,
+                 const BC::Common::ChainParams &chainParams);
+  // The difficulties of the hour's algorithms without a block in it, after its last block
+  static void requireAlgos(const CSnapshot &snapshot,
+                           CHour &hour,
+                           const BC::Common::BlockIndex *last,
+                           const BC::Common::ChainParams &chainParams);
 
   atomic_intrusive_ptr<CSnapshot> Current_;
   // Whether a request is updating the table: the only one that writes
