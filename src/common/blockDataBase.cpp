@@ -360,7 +360,7 @@ bool connectSegment(BlockInMemoryIndex &blockIndex,
 
   // Only now does the database hold the state the segment was built on
   BC::DB::CUtxoSegmentRecords *utxoChanges = nullptr;
-  if (!linkSegment(chainParams, storage, runner, segment, scriptCheck, utxoChanges))
+  if (!linkSegment(blockIndex, chainParams, storage, runner, segment, scriptCheck, utxoChanges))
     return false;
 
   // The segment reaches the databases as one batch - the same unit it was prepared and judged

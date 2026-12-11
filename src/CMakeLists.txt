@@ -142,6 +142,7 @@ set(BASE_SOURCES
   BTC/merkleTree.cpp
   common/thread.cpp
   db/archive.cpp
+  db/blockStatsDb.cpp
   db/addrdb.cpp
   db/addrHistoryDb.cpp
   db/spentdb.cpp
@@ -234,6 +235,7 @@ set(SCRIPT_SOURCES
 
 set(BTC_SOURCES
   common/chainStats.cpp
+  common/factsHours.cpp
   common/mempool.cpp
   BTC/policy.cpp
   BTC/txRelay.cpp

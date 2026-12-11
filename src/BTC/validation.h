@@ -3,6 +3,8 @@
 #include "proto.h"
 #include "script.h"
 #include "merkleTree.h"
+#include "common/blockFacts.h"
+#include "db/coinWord.h"
 #include "common/scriptCheck.h"
 #include "common/serializeUtils.h"
 #include <algorithm>
@@ -16,6 +18,84 @@
 #include <vector>
 
 namespace BTC {
+
+// The subsidy of a schedule that starts at `initial` and halves every `interval` blocks; none once
+// the shift would go past the 64 bits (Core's GetBlockSubsidy)
+static inline int64_t halvingSubsidy(uint32_t height, uint32_t interval, int64_t initial)
+{
+  const uint32_t halvings = height / interval;
+  return halvings >= 64 ? 0 : initial >> halvings;
+}
+
+// What the genesis block pays: no node checks its subsidy, the coinbase is all there is
+template<typename Params> int64_t genesisCoinbaseValue(const Params &chainParams)
+{
+  int64_t value = 0;
+  if (!chainParams.GenesisBlock.Vtx.empty()) {
+    for (const auto &txOut: chainParams.GenesisBlock.Vtx[0].TxOut)
+      value += txOut.Value;
+  }
+  return value;
+}
+
+// The facts of a block on Bitcoin's money rules, every spent coin linked. The connect has checked
+// the money already (checkBlockChainstate): nothing here refuses
+template<typename Config>
+struct CBlockFactsTy {
+  template<typename BlockTy, typename ValidationTy, typename LinkedTy>
+  static CBlockFacts of(const BlockTy &block, const ValidationTy &validation, const LinkedTy &linkedOutputs) {
+    CBlockFacts facts;
+    facts.Transactions = static_cast<uint32_t>(block.Vtx.size());
+    for (size_t i = 0; i < block.Vtx.size(); i++) {
+      const auto &tx = block.Vtx[i];
+      const bool coinbase = i == 0;
+      // A coinbase repeat (BIP30) overwrites the coins of its twin: one of the two pays nothing
+      const bool replaces = coinbase && validation.CoinbaseRepeat;
+      int64_t valueOut = 0;
+      for (const auto &out: tx.TxOut) {
+        valueOut += out.Value;
+        if (replaces || Script::classify(out.PkScript.data(), out.PkScript.size()) == Script::CUnspentOutputInfo::EOpReturn)
+          facts.Burned += out.Value;
+        else
+          facts.Coins++;
+      }
+      facts.Outputs += static_cast<uint32_t>(tx.TxOut.size());
+      if (coinbase) {
+        facts.Reward = valueOut;
+        continue;
+      }
+
+      const auto &linkedTx = linkedOutputs.Tx[i].TxIn;
+      int64_t valueIn = 0;
+      for (size_t j = 0; j < tx.TxIn.size(); j++)
+        valueIn += reinterpret_cast<const Script::CUnspentOutputInfo*>(linkedTx[j].data())->Value;
+      facts.Inputs += static_cast<uint32_t>(tx.TxIn.size());
+      facts.Fees += valueIn - valueOut;
+    }
+    return facts;
+  }
+
+  // A genesis block the coin does not connect (ChainParams::ConnectGenesis): its coinbase, alone in
+  // it, pays coins that never circulate
+  template<typename ParamsTy> static CBlockFacts genesis(const ParamsTy &chainParams) {
+    CBlockFacts facts;
+    if (chainParams.GenesisBlock.Vtx.empty())
+      return facts;
+    facts.Transactions = 1;
+    facts.Outputs = static_cast<uint32_t>(chainParams.GenesisBlock.Vtx[0].TxOut.size());
+    facts.Reward = genesisCoinbaseValue(chainParams);
+    facts.Burned = facts.Reward;
+    return facts;
+  }
+
+  // The facts follow from the transactions, which the merkle root names: its first bytes tell a
+  // block from the one a reorganization put at its height
+  template<typename HeaderTy> static uint64_t id(const HeaderTy &header) {
+    uint64_t id;
+    memcpy(&id, header.HashMerkleRoot.begin(), sizeof(id));
+    return id;
+  }
+};
 
 template<typename BlockTy>
 void validationDataInitialize(const BlockTy &block, BTC::Proto::CBlockValidationData &validation)
@@ -379,6 +459,42 @@ bool validateTxInputValues(const TxTy &tx, const CPrevout *prevouts, int64_t max
   int64_t valueOut = 0;
   for (const auto &out: tx.TxOut)
     valueOut += out.Value;
+
+  // Zcash: the shielded pools pay into the transparent one and take from it (zcashd's
+  // GetShieldedValueIn and GetValueOut). The ranges keep the sums from overflowing; zcashd's own
+  // checks of these amounts are not here yet
+  if constexpr (requires { tx.JoinSplits; tx.ValueBalance; }) {
+    if (tx.ValueBalance < -maxMoney || tx.ValueBalance > maxMoney) {
+      error = "bad-txns-valuebalance-toolarge";
+      return false;
+    }
+    int64_t shieldedIn = std::max<int64_t>(tx.ValueBalance, 0);
+    int64_t shieldedOut = std::max<int64_t>(-tx.ValueBalance, 0);
+    for (const auto &joinSplit: tx.JoinSplits) {
+      if (joinSplit.VpubOld < 0 || joinSplit.VpubOld > maxMoney || joinSplit.VpubNew < 0 || joinSplit.VpubNew > maxMoney) {
+        error = "bad-txns-vpub-outofrange";
+        return false;
+      }
+      shieldedIn += joinSplit.VpubNew;
+      shieldedOut += joinSplit.VpubOld;
+      if (shieldedIn > maxMoney || shieldedOut > maxMoney) {
+        error = "bad-txns-vpub-outofrange";
+        return false;
+      }
+    }
+
+    valueIn += shieldedIn;
+    if (valueIn > maxMoney) {
+      error = "bad-txns-inputvalues-outofrange";
+      return false;
+    }
+    valueOut += shieldedOut;
+    if (valueOut > maxMoney) {
+      error = "bad-txns-txouttotal-toolarge";
+      return false;
+    }
+  }
+
   if (valueIn < valueOut) {
     error = "bad-txns-in-belowout";
     return false;
@@ -470,6 +586,84 @@ bool validateTxSequenceLocks(const TxTy &tx, const CPrevout *prevouts, const CTx
 
   if (minHeight >= static_cast<int64_t>(context.Height) || minTime >= context.MedianTimePast) {
     error = "bad-txns-nonfinal";
+    return false;
+  }
+  return true;
+}
+
+// A spent coin as the rules see it: its utxo record and coin word. SigOps is policy's, left zero
+static inline CPrevout prevoutOf(const Script::CUnspentOutputInfo &info, uint32_t meta)
+{
+  const uint8_t flags = BC::DB::utxoMetaFlags(meta);
+  return {info.Value, info.Type, BC::DB::utxoMetaHeight(meta), (flags & BC::DB::EUtxoCoinbase) != 0, (flags & BC::DB::EUtxoPegout) != 0, 0};
+}
+
+// Core's GetMedianTimePast: the median time of the block and the ten before it
+template<typename IndexTy>
+int64_t medianTimePast(const IndexTy *index)
+{
+  int64_t times[11];
+  unsigned count = 0;
+  for (; index && count < 11; index = index->Prev) {
+    // Insertion: eleven values at most
+    unsigned i = count++;
+    for (; i > 0 && times[i - 1] > index->Header.Time; i--)
+      times[i] = times[i - 1];
+    times[i] = index->Header.Time;
+  }
+  return count ? times[count / 2] : 0;
+}
+
+// The context the transactions of a block are checked in. ancestorAt(height): the block at that
+// height on the chain under it, which BIP68 time locks count from; it outlives the context
+template<typename IndexTy, typename AncestorTy>
+CTxContext blockTxContext(const IndexTy &index, const AncestorTy &ancestorAt)
+{
+  CTxContext context;
+  context.Height = index.Height;
+  context.BlockTime = index.Header.Time;
+  context.MedianTimePast = medianTimePast(index.Prev);
+  context.MedianTimePastAt = [&ancestorAt](uint32_t height) { return medianTimePast(ancestorAt(height)); };
+  return context;
+}
+
+// The transactions of a block past the coinbase, every spent coin linked: checkTx(tx, prevouts,
+// fee, error) is the coin's checkTransactionChainstate. The fees add up in range, as Core's
+// ConnectBlock sums them
+template<typename BlockTy, typename LinkedTy, typename CheckTxTy>
+bool validateBlockTransactions(const BlockTy &block, const LinkedTy &linkedOutputs, int64_t maxMoney, CheckTxTy checkTx, int64_t &fees, std::string &error)
+{
+  std::vector<CPrevout> prevouts;
+  size_t ordinal = 0;
+  fees = 0;
+  for (size_t i = 1; i < block.Vtx.size(); i++) {
+    const auto &tx = block.Vtx[i];
+    const auto &linkedTx = linkedOutputs.Tx[i].TxIn;
+    prevouts.resize(tx.TxIn.size());
+    for (size_t j = 0; j < tx.TxIn.size(); j++, ordinal++)
+      prevouts[j] = prevoutOf(*reinterpret_cast<const Script::CUnspentOutputInfo*>(linkedTx[j].data()), linkedOutputs.Meta[ordinal]);
+
+    int64_t fee = 0;
+    if (!checkTx(tx, prevouts.data(), fee, error))
+      return false;
+    fees += fee;
+    if (fees > maxMoney) {
+      error = "bad-txns-accumulated-fee-outofrange";
+      return false;
+    }
+  }
+  return true;
+}
+
+// The coinbase takes no more than the subsidy and the fees (Core's bad-cb-amount)
+template<typename BlockTy>
+bool validateCoinbaseAmount(const BlockTy &block, int64_t subsidy, int64_t fees, std::string &error)
+{
+  int64_t valueOut = 0;
+  for (const auto &out: block.Vtx[0].TxOut)
+    valueOut += out.Value;
+  if (valueOut > subsidy + fees) {
+    error = "bad-cb-amount";
     return false;
   }
   return true;

@@ -184,6 +184,7 @@ public:
   IAddrHistoryDb *AddrHistoryDb_ = nullptr;
   IAddrDb *AddrDb_ = nullptr;
   ISpentDb *SpentDb_ = nullptr;
+  IBlockStatsDb *BlockStatsDb_ = nullptr;
 };
 
 }

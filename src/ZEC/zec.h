@@ -26,6 +26,8 @@ class UTXODb;
 }
 
 namespace ZEC {
+class CSubsidy;
+
 class Configuration {
 public:
   static constexpr size_t MaxBlockSize = 2000000;
@@ -53,6 +55,9 @@ public:
   // zcashd's MAX_HEADERS_RESULTS: a header with its Equihash solution is 1.5 KB
   static constexpr size_t MaxHeadersResults = 160;
   static constexpr uint64_t ServicesEnabled = static_cast<uint64_t>(BTC::Proto::EServices::Network);
+
+  // What a block creates by the schedule: the coinbase may take no more, besides the fees
+  using Subsidy = ZEC::CSubsidy;
 };
 
 using Script = BTC::Script;
@@ -94,12 +99,22 @@ namespace Common {
                             const Proto::CBlockLinkedOutputs &linkedOutputs,
                             const ChainParams &chainParams,
                             std::string &error);
+  // With the coins it spends linked: zcashd's ConnectBlock short of the scripts - every
+  // transaction's checkTransactionChainstate, the fees and the coinbase final; its amount is not
+  // checked yet. ancestorAt(height): the block at that height on the chain under this one
+  bool checkBlockChainstate(const BlockIndex &index,
+                            const Proto::CBlock &block,
+                            const Proto::CBlockValidationData &validation,
+                            const Proto::CBlockLinkedOutputs &linkedOutputs,
+                            const std::function<const BlockIndex*(uint32_t)> &ancestorAt,
+                            const ChainParams &chainParams,
+                            std::string &error);
 
   // A transaction alone: Core's CheckTransaction
   bool checkTransactionStandalone(const Proto::CTransaction &tx, const ChainParams &chainParams, std::string &error);
-  // With the outputs it spends, for the block it would enter: CheckTxInputs and IsFinalTx. Sets
+  // With the coins it spends, for the block it would enter: CheckTxInputs and IsFinalTx. Sets
   // the fee once the input values pass
-  bool checkTransactionContextual(const Proto::CTransaction &tx,
+  bool checkTransactionChainstate(const Proto::CTransaction &tx,
                                   const BTC::CPrevout *prevouts,
                                   const BTC::CTxContext &context,
                                   const ChainParams &chainParams,
@@ -154,6 +169,13 @@ namespace Common {
     for (size_t i = 0; i < count; i++)
       results[i] = checkConsensus(*headers[i], ctx, chainParams);
   }
+};
+
+// zcashd's GetBlockSubsidy (ZIP 208): the founders' reward, the development fund and the lockbox
+// are shares of it, the miner gets the rest
+class CSubsidy {
+public:
+  static int64_t of(const Common::BlockIndex &index, const Common::ChainParams &chainParams);
 };
 
 class X {

@@ -32,6 +32,8 @@ class UTXODb;
 }
 
 namespace XPM {
+class CSubsidy;
+
 class Configuration {
 public:
   static constexpr size_t MaxBlockSize = BTC::Common::MaxBlockSize;
@@ -71,6 +73,11 @@ public:
   // Primecoin Core's MAX_HEADERS_RESULTS, Bitcoin's
   static constexpr size_t MaxHeadersResults = 2000;
   static constexpr uint64_t ServicesEnabled = static_cast<uint64_t>(BTC::Proto::EServices::Network);
+
+  // What a block creates by the schedule: the coinbase may take no more, besides the fees
+  using Subsidy = XPM::CSubsidy;
+  // The counts and the money of a block, checked on the way (common/blockFacts.h)
+  using BlockFacts = BTC::CBlockFactsTy<Configuration>;
 };
 
 using Script = BTC::Script;
@@ -170,12 +177,22 @@ namespace Common {
                             const Proto::CBlockLinkedOutputs &linkedOutputs,
                             const ChainParams &chainParams,
                             std::string &error);
+  // With the coins it spends linked: Core's ConnectBlock short of the scripts - every transaction's
+  // checkTransactionChainstate, the fees, the coinbase final and within the subsidy and the fees.
+  // ancestorAt(height): the block at that height on the chain under this one
+  bool checkBlockChainstate(const BlockIndex &index,
+                            const Proto::CBlock &block,
+                            const Proto::CBlockValidationData &validation,
+                            const Proto::CBlockLinkedOutputs &linkedOutputs,
+                            const std::function<const BlockIndex*(uint32_t)> &ancestorAt,
+                            const ChainParams &chainParams,
+                            std::string &error);
 
   // A transaction alone: Core's CheckTransaction
   bool checkTransactionStandalone(const Proto::CTransaction &tx, const ChainParams &chainParams, std::string &error);
-  // With the outputs it spends, for the block it would enter: CheckTxInputs and IsFinalTx. Sets
+  // With the coins it spends, for the block it would enter: CheckTxInputs and IsFinalTx. Sets
   // the fee once the input values pass
-  bool checkTransactionContextual(const Proto::CTransaction &tx,
+  bool checkTransactionChainstate(const Proto::CTransaction &tx,
                                   const BTC::CPrevout *prevouts,
                                   const BTC::CTxContext &context,
                                   const ChainParams &chainParams,
@@ -209,6 +226,12 @@ namespace Common {
                                          std::span<const Script::CUnspentOutputInfo* const> spent,
                                          std::string &error,
                                          BTC::CScriptCount &count);
+};
+
+// The subsidy follows the difficulty: 999 coins over the square of the chain length
+class CSubsidy {
+public:
+  static int64_t of(const Common::BlockIndex &index, const Common::ChainParams &chainParams);
 };
 
 class X {

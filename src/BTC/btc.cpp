@@ -191,6 +191,7 @@ bool setupChainParams(ChainParams *params, const char *network)
     params->magic = 0xDAB5BFFA;
     params->DefaultPort = 18444;
     params->DefaultRPCPort = 18443;
+    params->SubsidyHalvingInterval = 150;
 
     params->PublicKeyPrefix = {111};
     params->ScriptPrefix = {196};
@@ -319,6 +320,33 @@ bool checkBlockContextual(const BlockIndex &index,
   return isValid;
 }
 
+// BIP113 came with CSV: locktime counted against the block's own time before
+static int64_t lockTimeCutoff(const BTC::CTxContext &context, const ChainParams &chainParams)
+{
+  return context.Height >= chainParams.CSVHeight ? context.MedianTimePast : context.BlockTime;
+}
+
+bool checkBlockChainstate(const BlockIndex &index,
+                          const Proto::CBlock &block,
+                          const Proto::CBlockValidationData&,
+                          const Proto::CBlockLinkedOutputs &linkedOutputs,
+                          const std::function<const BlockIndex*(uint32_t)> &ancestorAt,
+                          const ChainParams &chainParams,
+                          std::string &error)
+{
+  const BTC::CTxContext context = BTC::blockTxContext(index, ancestorAt);
+  auto checkTx = [&](const Proto::CTransaction &tx, const BTC::CPrevout *prevouts, int64_t &fee, std::string &txError) {
+    return checkTransactionChainstate(tx, prevouts, context, chainParams, fee, txError);
+  };
+
+  int64_t fees = 0;
+  bool isValid = true;
+  isValid &= BTC::validateTxFinal(block.Vtx[0], index.Height, lockTimeCutoff(context, chainParams), error);
+  isValid &= BTC::validateBlockTransactions(block, linkedOutputs, BTC::Configuration::MaxMoney, checkTx, fees, error);
+  isValid &= BTC::validateCoinbaseAmount(block, BTC::Configuration::Subsidy::of(index, chainParams), fees, error);
+  return isValid;
+}
+
 bool checkTransactionStandalone(const Proto::CTransaction &tx, const ChainParams&, std::string &error)
 {
   bool isValid = true;
@@ -330,10 +358,7 @@ bool checkTransactionStandalone(const Proto::CTransaction &tx, const ChainParams
   return isValid;
 }
 
-// BIP68 and BIP113 hold from CSV on: every height the mempool works at. The block path will need
-// the activation height
-
-bool checkTransactionContextual(const Proto::CTransaction &tx,
+bool checkTransactionChainstate(const Proto::CTransaction &tx,
                                 const BTC::CPrevout *prevouts,
                                 const BTC::CTxContext &context,
                                 const ChainParams &chainParams,
@@ -345,8 +370,9 @@ bool checkTransactionContextual(const Proto::CTransaction &tx,
   isValid &= BTC::validateTxInputValues(tx, prevouts, BTC::Configuration::MaxMoney, fee, error);
   isValid &= BTC::validateTxCoinbaseMaturity(tx, prevouts, context.Height, maturity, error);
   isValid &= BTC::validateTxUnexpectedWitness(tx, context.Height, chainParams.SegwitHeight, error);
-  isValid &= BTC::validateTxFinal(tx, context.Height, context.MedianTimePast, error);
-  isValid &= BTC::validateTxSequenceLocks(tx, prevouts, context, error);
+  isValid &= BTC::validateTxFinal(tx, context.Height, lockTimeCutoff(context, chainParams), error);
+  if (context.Height >= chainParams.CSVHeight)
+    isValid &= BTC::validateTxSequenceLocks(tx, prevouts, context, error);
   return isValid;
 }
 

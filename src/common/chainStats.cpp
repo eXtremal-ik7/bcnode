@@ -6,6 +6,8 @@
 #include "common/chainStats.h"
 #include "common/blockDataBase.h"
 #include "common/jsonSerializer.h"
+#include "common/utils.h"
+#include "db/queries.h"
 #include "loguru.hpp"
 
 #include <algorithm>
@@ -54,6 +56,12 @@ void addNumber(JSON::Array &array, double value)
   char buffer[32];
   formatNumber(buffer, value);
   array.addCustom(buffer);
+}
+
+// Money as the API gives it everywhere: a decimal string of the coin's units
+std::string formatMoney(const UInt<128> &value)
+{
+  return FormatMoney(value, BC::Configuration::RationalPartSize);
 }
 
 // A point's difficulty: the mean of its blocks', or the one its end required
@@ -117,6 +125,7 @@ CChainStats::CSnapshotRef CChainStats::current(BlockInMemoryIndex &blockIndex, c
     return snapshot;
 
   CSnapshot *fresh = new CSnapshot;
+  fresh->FactsDb_ = FactsDb_;
   if (const CSnapshot *last = snapshot.get()) {
     fresh->Store_ = last->Store_;
     fresh->FirstHour_ = last->FirstHour_;
@@ -308,9 +317,10 @@ CChainStats::CRecent CChainStats::recent(BlockInMemoryIndex &blockIndex, const B
   return result;
 }
 
-void CChainStats::build(BlockInMemoryIndex &blockIndex, const BC::Common::ChainParams &chainParams)
+void CChainStats::build(BlockInMemoryIndex &blockIndex, const BC::Common::ChainParams &chainParams, const BC::DB::IBlockStatsDb *factsDb)
 {
   auto started = std::chrono::steady_clock::now();
+  FactsDb_ = factsDb;
   CSnapshotRef stats = current(blockIndex, chainParams);
   const CSnapshot &table = *stats.get();
   LOG_F(INFO, "Chain statistics: %u hours up to block %u in %.3f seconds",
@@ -385,6 +395,57 @@ uint64_t CChainStats::bytesBefore(const CSnapshot &table, int64_t hour)
   return bytes;
 }
 
+CChainStats::CFacts CChainStats::factsOf(BlockInMemoryIndex &blockIndex, const CSnapshot &table)
+{
+  CFacts facts;
+  if (!table.factsDb())
+    return facts;
+  facts.Hours = table.factsDb()->factsHours();
+  const CFactsHours::CSnapshot *hours = facts.Hours.get();
+  const BC::Common::BlockIndex *tip = table.tip();
+  if (!hours || !hours->tip() || !tip)
+    return facts;
+
+  // The last block of the facts on the chain of the table
+  const BC::Common::BlockIndex *common = hours->tip();
+  while (common && (common->Height > tip->Height || blockIndex.indexByHeight(common->Height) != common))
+    common = common->Prev;
+  if (!common)
+    return facts;
+
+  // The hour that holds it, the last one to start at or below it. The hours before are whole, and
+  // so is that one when it ends with the block and the facts have nothing past it: the blocks of a
+  // branch the database still follows count from the hour of the fork on
+  uint32_t low = 0, high = table.hours();
+  while (low < high) {
+    const uint32_t middle = (low + high) / 2;
+    if (table.hour(middle).FirstHeight <= common->Height)
+      low = middle + 1;
+    else
+      high = middle;
+  }
+  const uint32_t hour = low - 1;
+  const uint32_t next = hour + 1 < table.hours() ? table.hour(hour + 1).FirstHeight : tip->Height + 1;
+  facts.Whole = std::min(hours->tip() == common && next == common->Height + 1 ? hour + 1 : hour, hours->hours());
+  return facts;
+}
+
+CFactsSum CChainStats::factsBefore(const CFactsHours::CSnapshot &hours, uint32_t hour)
+{
+  const uint32_t count = hours.hours();
+  const uint32_t split = std::min(hour, count);
+  CFactsSum facts;
+  if (split <= count - split) {
+    for (uint32_t i = 0; i < split; i++)
+      facts.add(hours.hour(i));
+  } else {
+    facts = hours.total();
+    for (uint32_t i = split; i < count; i++)
+      facts.subtract(hours.hour(i));
+  }
+  return facts;
+}
+
 std::string CChainStats::blockRange(const CSnapshot &table, uint64_t from, uint64_t to, CRange &range)
 {
   const uint64_t end = std::min<uint64_t>(to, table.tip() ? table.tip()->Height + 1 : 0);
@@ -399,7 +460,7 @@ std::string CChainStats::blockRange(const CSnapshot &table, uint64_t from, uint6
   return std::string();
 }
 
-CChainStats::CBefore CChainStats::hourPoints(const CSnapshot &table, const CRange &range, std::vector<CPoint> &points)
+CChainStats::CBefore CChainStats::hourPoints(const CSnapshot &table, const CFacts &facts, const CRange &range, std::vector<CPoint> &points)
 {
   // Hours of the table from the unix hour; the ones out of it have no blocks
   const int64_t hours = table.hours();
@@ -407,6 +468,10 @@ CChainStats::CBefore CChainStats::hourPoints(const CSnapshot &table, const CRang
   const int64_t firstIndex = static_cast<int64_t>(range.From / HourSeconds) - static_cast<int64_t>(table.firstHour());
   CBefore before;
   before.Bytes = bytesBefore(table, firstIndex);
+  // A point has the facts of its hours when every one of them is whole, and then so are the ones before
+  const CFactsHours::CSnapshot *factsHours = facts.Hours.get();
+  if (factsHours && firstIndex <= static_cast<int64_t>(facts.Whole))
+    before.Facts = factsBefore(*factsHours, static_cast<uint32_t>(std::max<int64_t>(firstIndex, 0)));
   if (firstIndex >= hours)
     before.Height = table.tip() ? table.tip()->Height + 1 : 0;
   else if (firstIndex > 0)
@@ -417,7 +482,14 @@ CChainStats::CBefore CChainStats::hourPoints(const CSnapshot &table, const CRang
     CPoint &point = points[p];
     const int64_t begin = firstIndex + static_cast<int64_t>(p * hoursPerPoint);
     const int64_t end = begin + static_cast<int64_t>(hoursPerPoint);
-    for (int64_t i = std::max<int64_t>(begin, 0); i < std::min<int64_t>(end, hours); i++) {
+    const int64_t first = std::max<int64_t>(begin, 0);
+    const int64_t last = std::min<int64_t>(end, hours);
+    if (factsHours && first < last && last <= static_cast<int64_t>(facts.Whole)) {
+      point.HasFacts = true;
+      for (int64_t i = first; i < last; i++)
+        point.Facts.add(factsHours->hour(static_cast<uint32_t>(i)));
+    }
+    for (int64_t i = first; i < last; i++) {
       const CHour &hour = table.hour(i);
       point.Blocks += hour.Blocks;
       point.Bytes += hour.Bytes;
@@ -438,6 +510,7 @@ CChainStats::CBefore CChainStats::hourPoints(const CSnapshot &table, const CRang
 
 CChainStats::CBefore CChainStats::blockPoints(BlockInMemoryIndex &blockIndex,
                                               const CSnapshot &table,
+                                              const CFacts &facts,
                                               const CRange &range,
                                               const BC::Common::ChainParams &chainParams,
                                               std::vector<CPoint> &points,
@@ -460,6 +533,11 @@ CChainStats::CBefore CChainStats::blockPoints(BlockInMemoryIndex &blockIndex,
   }
   CBefore before;
   before.Bytes = bytesBefore(table, hour);
+  // The facts block by block from the database, from those of the hours before when they are whole;
+  // known up to the first block the database has not
+  bool factsKnown = facts.Hours.get() && hour <= static_cast<int64_t>(facts.Whole);
+  if (factsKnown)
+    before.Facts = factsBefore(*facts.Hours.get(), static_cast<uint32_t>(hour));
   uint32_t timeMax = static_cast<uint32_t>((table.firstHour() + hour) * HourSeconds - 1);
   uint32_t height = table.hour(hour).FirstHeight;
   const BC::Common::BlockIndex *prev = height ? blockIndex.indexByHeight(height - 1) : nullptr;
@@ -494,8 +572,13 @@ CChainStats::CBefore CChainStats::blockPoints(BlockInMemoryIndex &blockIndex,
     const uint32_t time = std::max(timeMax, blockTime(block->Header));
     if ((range.ByHeight ? height : time) >= range.To)
       break;
+    CBlockFacts blockFacts;
+    if (factsKnown && !table.factsDb()->queryBlockFacts(*block, blockFacts))
+      factsKnown = false;
     if ((range.ByHeight ? height : time) < range.From) {
       before.Bytes += block->SerializedBlockSize;
+      if (factsKnown)
+        before.Facts.add(blockFacts);
       before.Height = height + 1;
     } else {
       if (points.empty())
@@ -503,6 +586,10 @@ CChainStats::CBefore CChainStats::blockPoints(BlockInMemoryIndex &blockIndex,
       CPoint &point = points.emplace_back();
       point.Blocks = 1;
       point.Bytes = block->SerializedBlockSize;
+      if (factsKnown) {
+        point.Facts.add(blockFacts);
+        point.HasFacts = true;
+      }
       point.Work = workBetween(prev, block);
       point.Difficulty = BC::Common::GetDifficulty(block->Header, chainParams);
       times.push_back(blockTime(block->Header));
@@ -532,7 +619,9 @@ void CChainStats::writeChain(xmstream &stream,
 {
   std::vector<CPoint> points;
   std::vector<uint32_t> times;
-  const CBefore before = range.Blocks ? blockPoints(blockIndex, table, range, chainParams, points, times) : hourPoints(table, range, points);
+  const CFacts facts = factsOf(blockIndex, table);
+  const CBefore before = range.Blocks ? blockPoints(blockIndex, table, facts, range, chainParams, points, times)
+                                      : hourPoints(table, facts, range, points);
 
   JSON::Object reply(stream);
   reply.addInt("from", range.From);
@@ -583,6 +672,52 @@ void CChainStats::writeChain(xmstream &stream,
     JSON::Array array(stream);
     for (const CPoint &point: points)
       addDifficulty(array, point.Blocks, point.Difficulty, point.Required);
+  }
+
+  // The facts of the blocks of a point, and the utxo set at its end: null where the database has
+  // not every block of it, or the point is out of the chain
+  if (table.factsDb()) {
+    auto addCounts = [&](const char *name, uint64_t CFactsSum::*field) {
+      reply.addField(name);
+      JSON::Array array(stream);
+      for (const CPoint &point: points) {
+        if (point.HasFacts)
+          array.addInt(point.Facts.*field);
+        else
+          array.addNull();
+      }
+    };
+    auto addMoneys = [&](const char *name, UInt<128> CFactsSum::*field) {
+      reply.addField(name);
+      JSON::Array array(stream);
+      for (const CPoint &point: points) {
+        if (point.HasFacts)
+          array.addString(formatMoney(point.Facts.*field));
+        else
+          array.addNull();
+      }
+    };
+    addCounts("tx_count", &CFactsSum::Transactions);
+    addCounts("inputs", &CFactsSum::Inputs);
+    addCounts("outputs", &CFactsSum::Outputs);
+    addMoneys("reward", &CFactsSum::Reward);
+    addMoneys("fees", &CFactsSum::Fees);
+    addMoneys("burned", &CFactsSum::Burned);
+
+    auto addTotals = [&](const char *name, auto &&write) {
+      reply.addField(name);
+      JSON::Array array(stream);
+      CFactsSum total = before.Facts;
+      for (const CPoint &point: points) {
+        total.add(point.Facts);
+        if (point.HasFacts)
+          write(array, total);
+        else
+          array.addNull();
+      }
+    };
+    addTotals("utxo_count", [](JSON::Array &array, const CFactsSum &total) { array.addInt(total.utxoCount()); });
+    addTotals("supply", [](JSON::Array &array, const CFactsSum &total) { array.addString(formatMoney(total.supply())); });
   }
 
   // A coin mined by several algorithms: the same series for each, its blocks alone. The totals
@@ -640,6 +775,21 @@ void CChainStats::writeSummary(JSON::Object &object,
     object.addInt("chain_size_bytes", table->chainBytes());
   else
     object.addNull("chain_size_bytes");
+  // The utxo set and the transactions at the block the database is at, a few behind the best one at
+  // times
+  CFactsHours::CSnapshotRef facts;
+  if (table && table->factsDb())
+    facts = table->factsDb()->factsHours();
+  if (facts.get() && facts.get()->tip()) {
+    const CFactsSum &total = facts.get()->total();
+    object.addInt("facts_height", facts.get()->tip()->Height);
+    object.addString("circulating_supply", formatMoney(total.supply()));
+    object.addInt("utxo_count", total.utxoCount());
+    object.addInt("txs_total", total.Transactions);
+  } else {
+    object.addNull("circulating_supply");
+    object.addNull("txs_total");
+  }
 
   // Each algorithm over the same day: its blocks, the hashrate of its own work and the difficulty
   // of its last block. One the day has no block of has hashrate 0 and the difficulty its next block

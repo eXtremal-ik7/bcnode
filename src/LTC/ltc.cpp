@@ -23,6 +23,7 @@ bool setupChainParams(ChainParams *params, const char *network)
     params->magic = 0xDBB6C0FB;
     params->DefaultPort = 9333;
     params->DefaultRPCPort = 9332;
+    params->SubsidyHalvingInterval = 840000;
 
     params->PublicKeyPrefix = {48};
     params->ScriptPrefix = {50};
@@ -95,6 +96,7 @@ bool setupChainParams(ChainParams *params, const char *network)
     params->magic = 0xF1C8D2FD;
     params->DefaultPort = 19335;
     params->DefaultRPCPort = 19332;
+    params->SubsidyHalvingInterval = 840000;
 
     params->PublicKeyPrefix = {111};
     params->ScriptPrefix = {58};
@@ -160,6 +162,7 @@ bool setupChainParams(ChainParams *params, const char *network)
   } else if (strcmp(network, "regtest") == 0) {
     params->networkId = NetworkIdRegtest;
     params->magic = 0xDAB5BFFA;
+    params->SubsidyHalvingInterval = 150;
 
     params->PublicKeyPrefix = {111};
     params->ScriptPrefix = {58};
@@ -294,6 +297,33 @@ bool checkBlockContextual(const BlockIndex &index,
   return isValid;
 }
 
+// BIP113 came with CSV: locktime counted against the block's own time before
+static int64_t lockTimeCutoff(const BTC::CTxContext &context, const ChainParams &chainParams)
+{
+  return context.Height >= chainParams.CSVHeight ? context.MedianTimePast : context.BlockTime;
+}
+
+bool checkBlockChainstate(const BlockIndex &index,
+                          const Proto::CBlock &block,
+                          const Proto::CBlockValidationData&,
+                          const Proto::CBlockLinkedOutputs &linkedOutputs,
+                          const std::function<const BlockIndex*(uint32_t)> &ancestorAt,
+                          const ChainParams &chainParams,
+                          std::string &error)
+{
+  const BTC::CTxContext context = BTC::blockTxContext(index, ancestorAt);
+  auto checkTx = [&](const Proto::CTransaction &tx, const BTC::CPrevout *prevouts, int64_t &fee, std::string &txError) {
+    return checkTransactionChainstate(tx, prevouts, context, chainParams, fee, txError);
+  };
+
+  int64_t fees = 0;
+  bool isValid = true;
+  isValid &= BTC::validateTxFinal(block.Vtx[0], index.Height, lockTimeCutoff(context, chainParams), error);
+  isValid &= BTC::validateBlockTransactions(block, linkedOutputs, LTC::Configuration::MaxMoney, checkTx, fees, error);
+  isValid &= BTC::validateCoinbaseAmount(block, LTC::Configuration::Subsidy::of(index, chainParams), fees, error);
+  return isValid;
+}
+
 bool checkTransactionStandalone(const Proto::CTransaction &tx, const ChainParams&, std::string &error)
 {
   bool isValid = true;
@@ -307,7 +337,7 @@ bool checkTransactionStandalone(const Proto::CTransaction &tx, const ChainParams
   return isValid;
 }
 
-bool checkTransactionContextual(const Proto::CTransaction &tx,
+bool checkTransactionChainstate(const Proto::CTransaction &tx,
                                 const BTC::CPrevout *prevouts,
                                 const BTC::CTxContext &context,
                                 const ChainParams &chainParams,
@@ -320,8 +350,9 @@ bool checkTransactionContextual(const Proto::CTransaction &tx,
   isValid &= BTC::validateTxCoinbaseMaturity(tx, prevouts, context.Height, maturity, error);
   isValid &= BTC::validateTxPegoutMaturity(tx, prevouts, context.Height, LTC::MWeb::PegoutMaturity, error);
   isValid &= BTC::validateTxUnexpectedWitness(tx, context.Height, chainParams.SegwitHeight, error);
-  isValid &= BTC::validateTxFinal(tx, context.Height, context.MedianTimePast, error);
-  isValid &= BTC::validateTxSequenceLocks(tx, prevouts, context, error);
+  isValid &= BTC::validateTxFinal(tx, context.Height, lockTimeCutoff(context, chainParams), error);
+  if (context.Height >= chainParams.CSVHeight)
+    isValid &= BTC::validateTxSequenceLocks(tx, prevouts, context, error);
   return isValid;
 }
 

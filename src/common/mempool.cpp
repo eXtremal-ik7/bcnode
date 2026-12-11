@@ -130,16 +130,6 @@ void release(CGeneration *generation)
     delete generation;
 }
 
-// Core's GetMedianTimePast: the median of the last 11 block times
-int64_t medianTimePast(const BC::Common::BlockIndex *index)
-{
-  std::vector<int64_t> times;
-  for (; index && times.size() < 11; index = index->Prev)
-    times.push_back(index->Header.Time);
-  std::sort(times.begin(), times.end());
-  return times.empty() ? 0 : times[times.size() / 2];
-}
-
 // The records of the outputs a transaction spends, one to an input: what the script checks take
 using CSpentRecords = std::vector<xvector<uint8_t>>;
 
@@ -162,10 +152,9 @@ void parentPrevout(const BC::Proto::CTransaction &parent, uint32_t index, uint32
 void utxoPrevout(const xvector<uint8_t> &record, uint32_t meta, BTC::CPrevout &prevout, bool &restored)
 {
   const BC::Script::CUnspentOutputInfo *info = reinterpret_cast<const BC::Script::CUnspentOutputInfo*>(record.data());
-  const uint8_t flags = BC::DB::utxoMetaFlags(meta);
-  prevout = {info->Value, info->Type, BC::DB::utxoMetaHeight(meta), (flags & BC::DB::EUtxoCoinbase) != 0, (flags & BC::DB::EUtxoPegout) != 0,
-             BC::Script::sigOpCount(*info)};
-  restored = (flags & BC::DB::EUtxoRestored) != 0;
+  prevout = BTC::prevoutOf(*info, meta);
+  prevout.SigOps = BC::Script::sigOpCount(*info);
+  restored = (BC::DB::utxoMetaFlags(meta) & BC::DB::EUtxoRestored) != 0;
 }
 
 // The scripts under the coin's mempool flags, the outcome into the precheck
@@ -392,7 +381,7 @@ CPrecheck CMempool::precheckAt(const BC::Proto::CTransaction &tx, const BC::Comm
   BTC::CTxContext context;
   context.Height = spendHeight;
   context.BlockTime = time(nullptr);
-  context.MedianTimePast = medianTimePast(base);
+  context.MedianTimePast = BTC::medianTimePast(base);
   context.MedianTimePastAt = [this, base](uint32_t height) {
     const BC::Common::BlockIndex *index = BlockIndex_->indexByHeight(height);
     if (!index) {
@@ -400,11 +389,11 @@ CPrecheck CMempool::precheckAt(const BC::Proto::CTransaction &tx, const BC::Comm
       while (index && index->Height > height)
         index = index->Prev;
     }
-    return medianTimePast(index);
+    return BTC::medianTimePast(index);
   };
   int64_t fee = 0;
   BTC::CTxCost cost = result.Cost;
-  if (!BC::Common::checkTransactionContextual(tx, prevouts.data(), context, *ChainParams_, fee, error))
+  if (!BC::Common::checkTransactionChainstate(tx, prevouts.data(), context, *ChainParams_, fee, error))
     return result;
   BTC::measureInputs(tx, prevouts.data(), cost);
   if (!BC::Common::checkPolicyContextual(tx, prevouts.data(), context, cost, fee, error))
@@ -686,9 +675,9 @@ CMempool::CDecision CMempool::decide(const BC::Proto::CTransaction &tx, const Tx
   BTC::CTxContext context;
   context.Height = spendHeight;
   context.BlockTime = time(nullptr);
-  context.MedianTimePast = medianTimePast(BaseIndex_);
-  context.MedianTimePastAt = [this](uint32_t height) { return medianTimePast(baseAncestor(height)); };
-  if (!BC::Common::checkTransactionContextual(tx, prevouts.data(), context, *ChainParams_, decision.Fee, error))
+  context.MedianTimePast = BTC::medianTimePast(BaseIndex_);
+  context.MedianTimePastAt = [this](uint32_t height) { return BTC::medianTimePast(baseAncestor(height)); };
+  if (!BC::Common::checkTransactionChainstate(tx, prevouts.data(), context, *ChainParams_, decision.Fee, error))
     return reject(error);
   BTC::measureInputs(tx, prevouts.data(), decision.Cost);
   if (!BC::Common::checkPolicyContextual(tx, prevouts.data(), context, decision.Cost, decision.Fee, error))

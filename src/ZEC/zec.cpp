@@ -248,6 +248,26 @@ bool ZEC::Common::checkBlockContextual(const BlockIndex &index,
   return isValid;
 }
 
+bool ZEC::Common::checkBlockChainstate(const BlockIndex &index,
+                                       const Proto::CBlock &block,
+                                       const Proto::CBlockValidationData&,
+                                       const Proto::CBlockLinkedOutputs &linkedOutputs,
+                                       const std::function<const BlockIndex*(uint32_t)> &ancestorAt,
+                                       const ChainParams &chainParams,
+                                       std::string &error)
+{
+  const BTC::CTxContext context = BTC::blockTxContext(index, ancestorAt);
+  auto checkTx = [&](const Proto::CTransaction &tx, const BTC::CPrevout *prevouts, int64_t &fee, std::string &txError) {
+    return checkTransactionChainstate(tx, prevouts, context, chainParams, fee, txError);
+  };
+
+  int64_t fees = 0;
+  bool isValid = true;
+  isValid &= BTC::validateTxFinal(block.Vtx[0], index.Height, context.BlockTime, error);
+  isValid &= BTC::validateBlockTransactions(block, linkedOutputs, ZEC::Configuration::MaxMoney, checkTx, fees, error);
+  return isValid;
+}
+
 // Bitcoin's rules, aware of the shielded parts. Zcash's own (versions, the shielded values and
 // nullifiers) are not here yet
 
@@ -265,7 +285,7 @@ bool ZEC::Common::checkTransactionStandalone(const Proto::CTransaction &tx, cons
 // Bitcoin's rules without BIP68: locktime counts against the block's own time. Zcash's own
 // (version group, expiry height, branch id, 100 kB before Sapling) are not here yet
 
-bool ZEC::Common::checkTransactionContextual(const Proto::CTransaction &tx,
+bool ZEC::Common::checkTransactionChainstate(const Proto::CTransaction &tx,
                                              const BTC::CPrevout *prevouts,
                                              const BTC::CTxContext &context,
                                              const ChainParams &chainParams,
@@ -346,4 +366,42 @@ bool ZEC::Common::checkPolicyContextual(const Proto::CTransaction &tx,
   isValid &= BTC::validateStandardSigOps(cost, error);
   isValid &= BTC::validateMinRelayFee(fee, cost, ZEC::Configuration::MinRelayTxFee, ZEC::Configuration::FeeRoundsUp, error);
   return isValid;
+}
+
+// 12.5 coins ramped up over the slow start, halved every 840000 blocks; Blossom halves the block
+// time, and with it the subsidy and the pace of the halvings
+int64_t ZEC::CSubsidy::of(const Common::BlockIndex &index, const Common::ChainParams &chainParams)
+{
+  struct CSchedule {
+    int64_t SlowStartInterval;
+    int64_t PreBlossomHalvingInterval;
+    int64_t BlossomHeight;
+  };
+  static constexpr CSchedule Main = {20000, 840000, 653600};
+  static constexpr CSchedule Testnet = {20000, 840000, 584000};
+  // Blossom stays off on regtest unless the node is told otherwise
+  static constexpr CSchedule Regtest = {0, 144, std::numeric_limits<int64_t>::max()};
+  const CSchedule &schedule = chainParams.networkId == Common::NetworkIdMain ? Main :
+                              chainParams.networkId == Common::NetworkIdTestnet ? Testnet : Regtest;
+  constexpr int64_t MaxSubsidy = 1250000000;
+  constexpr int64_t BlossomRatio = 2;
+
+  const int64_t height = index.Height;
+  if (!height)
+    return BTC::genesisCoinbaseValue(chainParams);
+  // The ramp skips the middle payout, so the curve stays where it would be without it
+  const int64_t slowStartShift = schedule.SlowStartInterval / 2;
+  if (height < slowStartShift)
+    return MaxSubsidy / schedule.SlowStartInterval * height;
+  if (height < schedule.SlowStartInterval)
+    return MaxSubsidy / schedule.SlowStartInterval * (height + 1);
+
+  const bool blossom = height >= schedule.BlossomHeight;
+  const int64_t halvings = blossom ?
+    ((schedule.BlossomHeight - slowStartShift) * BlossomRatio + (height - schedule.BlossomHeight)) /
+      (schedule.PreBlossomHalvingInterval * BlossomRatio) :
+    (height - slowStartShift) / schedule.PreBlossomHalvingInterval;
+  if (halvings >= 64)
+    return 0;
+  return (blossom ? MaxSubsidy / BlossomRatio : MaxSubsidy) >> halvings;
 }

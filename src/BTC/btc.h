@@ -18,6 +18,8 @@ namespace DB {
 class UTXODb;
 }
 
+class CSubsidy;
+
 class Configuration {
 public:
   static constexpr size_t MaxBlockSize = 1000000;
@@ -66,6 +68,11 @@ public:
   static constexpr const char *TickerName = "BTC";
   static constexpr const char *DefaultDataDir = "bcnodebtc";
   static constexpr const char *UserAgent = "/bcnode/btc-0.1/";
+
+  // What a block creates by the schedule: the coinbase may take no more, besides the fees
+  using Subsidy = BTC::CSubsidy;
+  // The counts and the money of a block, checked on the way (common/blockFacts.h)
+  using BlockFacts = BTC::CBlockFactsTy<Configuration>;
 };
 
 namespace Common {
@@ -103,6 +110,10 @@ namespace Common {
     // Blocks that repeat an earlier coinbase transaction (see CBIP30Repeat);
     // empty on every chain but Bitcoin
     std::vector<CBIP30Repeat> BIP30Repeats;
+
+    // Blocks between halvings of the subsidy (Core's nSubsidyHalvingInterval), for the coins
+    // whose schedule halves
+    uint32_t SubsidyHalvingInterval = 210000;
 
     // Prefixes
     std::vector<uint8_t> PublicKeyPrefix;
@@ -180,11 +191,22 @@ namespace Common {
                             const ChainParams &chainParams,
                             std::string &error);
 
+  // With the coins it spends linked: Core's ConnectBlock short of the scripts - every transaction's
+  // checkTransactionChainstate, the fees, the coinbase final and within the subsidy and the fees.
+  // ancestorAt(height): the block at that height on the chain under this one
+  bool checkBlockChainstate(const BlockIndex &index,
+                            const Proto::CBlock &block,
+                            const Proto::CBlockValidationData &validation,
+                            const Proto::CBlockLinkedOutputs &linkedOutputs,
+                            const std::function<const BlockIndex*(uint32_t)> &ancestorAt,
+                            const ChainParams &chainParams,
+                            std::string &error);
+
   // A transaction alone: Core's CheckTransaction
   bool checkTransactionStandalone(const Proto::CTransaction &tx, const ChainParams &chainParams, std::string &error);
-  // With the outputs it spends, for the block it would enter: CheckTxInputs, IsFinalTx and
+  // With the coins it spends, for the block it would enter: CheckTxInputs, IsFinalTx and
   // SequenceLocks. Sets the fee once the input values pass
-  bool checkTransactionContextual(const Proto::CTransaction &tx,
+  bool checkTransactionChainstate(const Proto::CTransaction &tx,
                                   const CPrevout *prevouts,
                                   const CTxContext &context,
                                   const ChainParams &chainParams,
@@ -222,6 +244,16 @@ namespace Common {
                                     std::string &error,
                                     CScriptCount &count);
 }
+
+// 50 coins halved every 210000 blocks
+class CSubsidy {
+public:
+  static int64_t of(const Common::BlockIndex &index, const Common::ChainParams &chainParams) {
+    if (!index.Height)
+      return genesisCoinbaseValue(chainParams);
+    return halvingSubsidy(index.Height, chainParams.SubsidyHalvingInterval, 50 * 100000000LL);
+  }
+};
 
 class X {
 public:

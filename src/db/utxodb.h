@@ -6,6 +6,7 @@
 #pragma once
 
 #include "db/common.h"
+#include "db/coinWord.h"
 #include "dbengine/keyHash.h"
 #include "db/chaindb.h"
 #include "dbengine/kvbase.h"
@@ -19,26 +20,6 @@ using CUnspentOutputKey = COutpointKey;
 
 namespace BC {
 namespace DB {
-
-// Coin metadata beside every output: maturity, BIP68 and the age rule of
-// readers that lag behind the database
-enum EUtxoFlag : uint8_t {
-  EUtxoCoinbase = 1,
-  // An MWEB peg-out: a HogEx output past the first (the HogAddr)
-  EUtxoPegout = 2,
-  // Put back by a disconnect, so it may be spent on the branch a lagging reader stands on
-  EUtxoRestored = 4
-};
-
-// MWEB peg-out maturity; the flag exists only on chains with an extension block
-static constexpr uint32_t UtxoPegoutMaturity = 6;
-
-// The coin word: (creationHeight << 3) | EUtxoFlag. The on-disk suffix and the
-// linked outputs carry it as is
-static constexpr unsigned UtxoFlagBits = 3;
-static inline uint32_t utxoMeta(uint32_t height, unsigned flags) { return (height << UtxoFlagBits) | flags; }
-static inline uint32_t utxoMetaHeight(uint32_t meta) { return meta >> UtxoFlagBits; }
-static inline uint8_t utxoMetaFlags(uint32_t meta) { return static_cast<uint8_t>(meta & ((1u << UtxoFlagBits) - 1)); }
 
 // Flags an output of tx (txIdx in its block) is created with
 template<typename CTransactionTy>

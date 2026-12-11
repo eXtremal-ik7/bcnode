@@ -903,9 +903,7 @@ void BC::Network::HttpApiConnection::onSystemSummary(rapidjson::Document&)
       object.addNull("mempool_tx_count");
       object.addNull("mempool_size_bytes");
     }
-    object.addNull("circulating_supply");
     object.addNull("addresses_total");
-    object.addNull("txs_total");
   }
 
   finishChunk(stream, offset);
@@ -1493,7 +1491,7 @@ bool BC::Network::HttpApiNode::init(BlockInMemoryIndex *blockIndex, BC::Common::
   Storage_ = &storage;
   LocalAddress = localAddress;
 
-  ChainStats_.build(*blockIndex, *chainParams);
+  ChainStats_.build(*blockIndex, *chainParams, storage.BlockStatsDb_);
 
   char addressAsString[64];
   {

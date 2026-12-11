@@ -6,6 +6,7 @@
 #pragma once
 
 #include "BC/bc.h"
+#include "common/factsHours.h"
 #include "common/intrusive_ptr.h"
 #include "common/powAlgos.h"
 
@@ -18,6 +19,11 @@
 
 class BlockInMemoryIndex;
 class xmstream;
+namespace BC {
+namespace DB {
+class IBlockStatsDb;
+}
+}
 namespace JSON {
 class Object;
 }
@@ -30,7 +36,10 @@ class Object;
 // Published as snapshots, wait-free for readers. The past hours are shared by the snapshots and
 // only appended to, the current one is in each snapshot. A request that finds the chain moved
 // updates the table unless another one is at it already, in which case it takes the snapshot there
-// is: it stays behind by the blocks of the update under way
+// is: it stays behind by the blocks of the update under way.
+//
+// The facts of the blocks (transactions, the money) are the block statistics database's, by the
+// hour as well: a reply takes them from it, as far as the database has the blocks
 class CChainStats {
 public:
   static constexpr uint32_t HourSeconds = 3600;
@@ -65,32 +74,7 @@ public:
     [[no_unique_address]] std::array<CAlgoHour, AlgoSlots> Algos;
   };
 
-  // Hours in chunks that never move: a reader holds no lock while the writer appends past it
-  class CHourStore {
-  public:
-    static constexpr unsigned ChunkLog2 = 12;
-    static constexpr uint32_t ChunkSize = 1u << ChunkLog2;
-    // 2^20 hours, 119 years after the genesis block
-    static constexpr uint32_t ChunksNum = 256;
-    static constexpr uint32_t Capacity = ChunkSize * ChunksNum;
-
-    const CHour &get(uint32_t index) const { return Chunks_[index >> ChunkLog2][index & (ChunkSize - 1)]; }
-
-    // The writer only, at an index no snapshot holds yet
-    void set(uint32_t index, const CHour &hour) {
-      std::unique_ptr<CHour[]> &chunk = Chunks_[index >> ChunkLog2];
-      if (!chunk)
-        chunk.reset(new CHour[ChunkSize]);
-      chunk[index & (ChunkSize - 1)] = hour;
-    }
-
-    uintptr_t ref_fetch_add(uintptr_t count) const { return Refs_.fetch_add(count); }
-    uintptr_t ref_fetch_sub(uintptr_t count) const { return Refs_.fetch_sub(count); }
-
-  private:
-    mutable std::atomic<uintptr_t> Refs_ = 0;
-    std::unique_ptr<CHour[]> Chunks_[ChunksNum];
-  };
+  using CHourStore = CHourChunks<CHour>;
 
   // Aligned for the reference count atomic_intrusive_ptr keeps in the low bits of the pointer
   class alignas(512) CSnapshot {
@@ -102,6 +86,8 @@ public:
     uint32_t firstHour() const { return FirstHour_; }
     uint64_t chainBytes() const { return ChainBytes_; }
     const BC::Common::BlockIndex *tip() const { return Tip_; }
+    // The database of the facts of the blocks, null without one
+    const BC::DB::IBlockStatsDb *factsDb() const { return FactsDb_; }
 
     uintptr_t ref_fetch_add(uintptr_t count) const { return Refs_.fetch_add(count); }
     uintptr_t ref_fetch_sub(uintptr_t count) const { return Refs_.fetch_sub(count); }
@@ -121,6 +107,7 @@ public:
     // Up to the tip: an algorithm out of use has it millions of blocks back
     [[no_unique_address]] CLastOfAlgo LastOfAlgo_ = {};
     uint64_t ChainBytes_ = 0;
+    const BC::DB::IBlockStatsDb *FactsDb_ = nullptr;
 
     friend class CChainStats;
   };
@@ -158,8 +145,9 @@ public:
 
   // Any thread: the table up to the best block, null only while the first build is under way
   CSnapshotRef current(BlockInMemoryIndex &blockIndex, const BC::Common::ChainParams &chainParams);
-  // The whole chain once, before a request may come: later ones only add the new blocks
-  void build(BlockInMemoryIndex &blockIndex, const BC::Common::ChainParams &chainParams);
+  // The whole chain once, before a request may come: later ones only add the new blocks. The
+  // replies take the facts of the blocks from the database, when there is one
+  void build(BlockInMemoryIndex &blockIndex, const BC::Common::ChainParams &chainParams, const BC::DB::IBlockStatsDb *factsDb);
   static CRecent recent(BlockInMemoryIndex &blockIndex, const BC::Common::BlockIndex *tip, uint32_t seconds);
 
   // The API of an HTTP server, whichever coin's it is. stats/chain: the range ends at the best
@@ -197,20 +185,37 @@ private:
     // Of the last hour of the point: what its end required
     double Required = 0;
     [[no_unique_address]] std::array<CAlgoHour, AlgoSlots> Algos;
+    // Known where the database has every block of the point, and the point has an hour of the table
+    CFactsSum Facts;
+    bool HasFacts = false;
   };
 
-  // What comes before the points: the first block of them, the bytes before it and the time of the
-  // block before it, made monotonic
+  // What comes before the points: the first block of them, the bytes and the facts before it and
+  // the time of the block before it, made monotonic
   struct CBefore {
     uint32_t Height = 0;
     uint64_t Bytes = 0;
     uint32_t Time = 0;
+    CFactsSum Facts;
+  };
+
+  // The facts of the database as a reply sees them: its hours, and how many of the table's they
+  // have whole
+  struct CFacts {
+    CFactsHours::CSnapshotRef Hours;
+    uint32_t Whole = 0;
   };
 
   static uint64_t bytesBefore(const CSnapshot &table, int64_t hour);
-  static CBefore hourPoints(const CSnapshot &table, const CRange &range, std::vector<CPoint> &points);
+  // The hours of the table whose every block the facts have: they may be behind the table, or a few
+  // blocks off its chain while the database follows a reorganization
+  static CFacts factsOf(BlockInMemoryIndex &blockIndex, const CSnapshot &table);
+  // The facts of the hours before this one, summed over the shorter side of it
+  static CFactsSum factsBefore(const CFactsHours::CSnapshot &hours, uint32_t hour);
+  static CBefore hourPoints(const CSnapshot &table, const CFacts &facts, const CRange &range, std::vector<CPoint> &points);
   static CBefore blockPoints(BlockInMemoryIndex &blockIndex,
                              const CSnapshot &table,
+                             const CFacts &facts,
                              const CRange &range,
                              const BC::Common::ChainParams &chainParams,
                              std::vector<CPoint> &points,
@@ -234,4 +239,5 @@ private:
   atomic_intrusive_ptr<CSnapshot> Current_;
   // Whether a request is updating the table: the only one that writes
   std::atomic<bool> Updating_ = false;
+  const BC::DB::IBlockStatsDb *FactsDb_ = nullptr;
 };

@@ -29,10 +29,13 @@ bool prepareSegment(BC::Common::ChainParams &chainParams,
                     CSegment &segment);
 
 // What only the state right before the segment answers, on the connect thread: the coin every
-// input spends - an earlier output of the segment or one of the utxo database - and the scripts
-// of every transaction. utxoChanges: what the segment changes in the utxo database. A block that
-// fails is marked invalid with the blocks of the segment above it, and the segment fails whole
-bool linkSegment(BC::Common::ChainParams &chainParams,
+// input spends - an earlier output of the segment or one of the utxo database - the chainstate
+// checks of every block and the scripts of every transaction. The best chain of blockIndex ends
+// at the parent of the segment. utxoChanges: what the segment changes in the utxo database. A
+// block that fails is marked invalid with the blocks of the segment above it, and the segment
+// fails whole
+bool linkSegment(BlockInMemoryIndex &blockIndex,
+                 BC::Common::ChainParams &chainParams,
                  BC::DB::Storage &storage,
                  CParallelRunner &runner,
                  CSegment &segment,

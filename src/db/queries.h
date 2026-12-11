@@ -12,6 +12,7 @@
 // sees this file
 
 #include "BC/script.h"
+#include "common/factsHours.h"
 #include "common/blockLayout.h"
 #include "common/blockDataBase.h"
 #include "libpow/uint.h"
@@ -28,7 +29,8 @@ enum EInterfaceTy {
   EIQueryTransaction = 0,
   EIQueryAddrHistory,
   EIQueryAddr,
-  EIQuerySpent
+  EIQuerySpent,
+  EIQueryBlockStats
 };
 
 struct CQueryTransactionResult {
@@ -158,6 +160,16 @@ public:
   // Every output of one transaction, result sized to count: what a transaction
   // page needs, one call instead of a lookup per output
   virtual bool querySpentOutputs(const BC::Proto::TxHashTy &txid, uint32_t count, std::vector<CQuerySpentResult> &result) = 0;
+};
+
+// The facts of a block as its connect found them (common/blockFacts.h)
+class IBlockStatsDb {
+public:
+  // False while the database has none of this very block: it is behind, or still holds the block a
+  // reorganization replaced at the height
+  virtual bool queryBlockFacts(const BC::Common::BlockIndex &index, CBlockFacts &facts) const = 0;
+  // The facts by the hour up to the block the database is at, null before they are loaded
+  virtual CFactsHours::CSnapshotRef factsHours() const = 0;
 };
 
 }

@@ -6,6 +6,7 @@
 #include "archive.h"
 #include "addrdb.h"
 #include "addrHistoryDb.h"
+#include "blockStatsDb.h"
 #include "spentdb.h"
 #include "txdbRef.h"
 #include "txdb.h"
@@ -325,6 +326,12 @@ bool Archive::init(BlockInMemoryIndex &blockIndex,
       AllDb_.emplace_back(new TxDb());
     } else if (strcmp(enabledDatabases[i], "spentdb") == 0) {
       AllDb_.emplace_back(new SpentDb());
+    } else if (strcmp(enabledDatabases[i], "blockstatsdb") == 0) {
+      if (!CBlockFactsOf<BC::Configuration>::Known) {
+        LOG_F(ERROR, "blockstatsdb: this coin does not count the money of its blocks yet");
+        return false;
+      }
+      AllDb_.emplace_back(new BlockStatsDb(chainParams));
     } else {
       LOG_F(ERROR, "Unknown database type: %s", enabledDatabases[i]);
       return false;
@@ -351,6 +358,9 @@ bool Archive::init(BlockInMemoryIndex &blockIndex,
     AddrHistoryDb_ = setupHandler<IAddrHistoryDb>(cfg, "addrhistory", EIQueryAddrHistory, dbIndexMap, AllDb_);
     AddrDb_ = setupHandler<IAddrDb>(cfg, "addr", EIQueryAddr, dbIndexMap, AllDb_);
     SpentDb_ = setupHandler<ISpentDb>(cfg, "spent", EIQuerySpent, dbIndexMap, AllDb_);
+    // One database answers it: nothing to route
+    if (BaseInterface *db = database("blockstatsdb"))
+      BlockStatsDb_ = static_cast<IBlockStatsDb*>(db->interface(EIQueryBlockStats));
   }
 
   BC::Common::BlockIndex *utxoFirstBlock = nullptr;
@@ -370,6 +380,12 @@ bool Archive::init(BlockInMemoryIndex &blockIndex,
     std::filesystem::path dbPath = p ? p : dataDir / AllDb_[i]->name();
 
     if (!AllDb_[i]->initialize(blockIndex, dbPath, cfg, &archiveFirstBlocks[i], archiveDisconnect[i]))
+      return false;
+  }
+
+  // The hours of the block statistics, before the disconnects and the catch-up below move them
+  if (BaseInterface *db = database("blockstatsdb")) {
+    if (!static_cast<BlockStatsDb*>(db)->loadHours(blockIndex))
       return false;
   }
 

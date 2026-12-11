@@ -10,6 +10,44 @@
 #include "libpow/scrypt.h"
 #include "common/serializeUtils.h"
 #include "common/utils.h"
+#include <random>
+
+// boost::uniform_int<>(1, range) drawn from boost::mt19937, which std::mt19937 repeats: the 32 bits
+// of the engine cut into buckets of `range` values, a draw past the last whole bucket thrown away
+static uint32_t drawRandomReward(uint32_t seed, uint32_t range)
+{
+  std::mt19937 engine(seed);
+  const uint32_t span = range - 1;
+  uint32_t bucket = 0xFFFFFFFFu / (span + 1);
+  if (0xFFFFFFFFu % (span + 1) == span)
+    bucket++;
+  for (;;) {
+    const uint32_t value = static_cast<uint32_t>(engine()) / bucket;
+    if (value <= span)
+      return value + 1;
+  }
+}
+
+int64_t DOGE::CSubsidy::of(const Common::BlockIndex &index, const Common::ChainParams &chainParams)
+{
+  constexpr int64_t Coin = 100000000;
+  const uint32_t height = index.Height;
+  if (!height)
+    return BTC::genesisCoinbaseValue(chainParams);
+
+  const uint32_t interval = chainParams.SubsidyHalvingInterval;
+  if (chainParams.networkId != Common::NetworkIdRegtest && height < 145000) {
+    // The seed: hex digits 7 to 13 of the previous hash as Core prints it, highest byte first
+    const uint8_t *hash = index.Header.HashPrevBlock.begin();
+    const uint32_t seed = (static_cast<uint32_t>(hash[28] & 0x0F) << 24) | (static_cast<uint32_t>(hash[27]) << 16) |
+                          (static_cast<uint32_t>(hash[26]) << 8) | hash[25];
+    const uint32_t maxReward = (1000000u >> (height / interval)) - 1;
+    return (1 + static_cast<int64_t>(drawRandomReward(seed, maxReward))) * Coin;
+  }
+  if (height < 6 * interval)
+    return (500000 * Coin) >> (height / interval);
+  return 10000 * Coin;
+}
 
 bool DOGE::Common::setupChainParams(ChainParams *params, const char *network)
 {
@@ -19,6 +57,7 @@ bool DOGE::Common::setupChainParams(ChainParams *params, const char *network)
     params->magic = 0xC0C0C0C0;
     params->DefaultPort = 22556;
     params->DefaultRPCPort = 22555;
+    params->SubsidyHalvingInterval = 100000;
 
     params->PublicKeyPrefix = {30};
     params->ScriptPrefix = {22};
@@ -89,6 +128,7 @@ bool DOGE::Common::setupChainParams(ChainParams *params, const char *network)
     params->magic = 0xDCB7C1FC;
     params->DefaultPort = 44556;
     params->DefaultRPCPort = 44555;
+    params->SubsidyHalvingInterval = 100000;
 
     params->PublicKeyPrefix = {113};
     params->ScriptPrefix = {196};
@@ -152,6 +192,7 @@ bool DOGE::Common::setupChainParams(ChainParams *params, const char *network)
   } else if (strcmp(network, "regtest") == 0) {
     params->networkId = NetworkIdRegtest;
     params->magic = 0xDAB5BFFA;
+    params->SubsidyHalvingInterval = 150;
 
     params->powLimit = UInt<256>::fromHex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
 
@@ -210,6 +251,27 @@ bool DOGE::Common::checkBlockContextual(const BlockIndex &index,
   return isValid;
 }
 
+bool DOGE::Common::checkBlockChainstate(const BlockIndex &index,
+                                        const Proto::CBlock &block,
+                                        const Proto::CBlockValidationData&,
+                                        const Proto::CBlockLinkedOutputs &linkedOutputs,
+                                        const std::function<const BlockIndex*(uint32_t)> &ancestorAt,
+                                        const ChainParams &chainParams,
+                                        std::string &error)
+{
+  const BTC::CTxContext context = BTC::blockTxContext(index, ancestorAt);
+  auto checkTx = [&](const Proto::CTransaction &tx, const BTC::CPrevout *prevouts, int64_t &fee, std::string &txError) {
+    return checkTransactionChainstate(tx, prevouts, context, chainParams, fee, txError);
+  };
+
+  int64_t fees = 0;
+  bool isValid = true;
+  isValid &= BTC::validateTxFinal(block.Vtx[0], index.Height, context.BlockTime, error);
+  isValid &= BTC::validateBlockTransactions(block, linkedOutputs, DOGE::Configuration::MaxMoney, checkTx, fees, error);
+  isValid &= BTC::validateCoinbaseAmount(block, DOGE::Configuration::Subsidy::of(index, chainParams), fees, error);
+  return isValid;
+}
+
 bool DOGE::Common::checkTransactionStandalone(const Proto::CTransaction &tx, const ChainParams&, std::string &error)
 {
   bool isValid = true;
@@ -223,7 +285,7 @@ bool DOGE::Common::checkTransactionStandalone(const Proto::CTransaction &tx, con
 
 // CSV never activated: locktime counts against the block's own time, BIP68 and BIP113 are policy
 
-bool DOGE::Common::checkTransactionContextual(const Proto::CTransaction &tx,
+bool DOGE::Common::checkTransactionChainstate(const Proto::CTransaction &tx,
                                               const BTC::CPrevout *prevouts,
                                               const BTC::CTxContext &context,
                                               const ChainParams &chainParams,

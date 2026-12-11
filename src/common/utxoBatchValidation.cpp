@@ -131,20 +131,6 @@ BC::Common::CheckConsensusCtx &waveConsensusCtx()
   return ctx;
 }
 
-// Maturity of the spent coin: a coinbase, and an MWEB peg-out, spent too early. meta is its coin
-// word
-bool coinMature(uint32_t meta, uint32_t spendHeight, const BC::Common::ChainParams &chainParams)
-{
-  const uint32_t height = BC::DB::utxoMetaHeight(meta);
-  const uint32_t depth = spendHeight - height;
-  const uint8_t flags = BC::DB::utxoMetaFlags(meta);
-  if ((flags & BC::DB::EUtxoCoinbase) && depth < BC::Common::coinbaseMaturity(chainParams, height))
-    return false;
-  if ((flags & BC::DB::EUtxoPegout) && depth < BC::DB::UtxoPegoutMaturity)
-    return false;
-  return true;
-}
-
 // Linked outputs keep what the coin was created with: the restored mark is a fact about the
 // database at lookup time, and the same block must link to the same bytes on every node
 uint32_t linkedMeta(uint32_t meta)
@@ -386,7 +372,8 @@ bool prepareSegment(BC::Common::ChainParams &chainParams,
   return true;
 }
 
-bool linkSegment(BC::Common::ChainParams &chainParams,
+bool linkSegment(BlockInMemoryIndex &blockIndex,
+                 BC::Common::ChainParams &chainParams,
                  BC::DB::Storage &storage,
                  CParallelRunner &runner,
                  CSegment &segment,
@@ -493,6 +480,13 @@ bool linkSegment(BC::Common::ChainParams &chainParams,
   // coins its inputs spend and the verdict. A coin created inside the segment has no record yet:
   // it is made here from the output, straight into the slot of the input that spends it
   // ---------------------------------------------------------------------------------------------
+  // The block at a height on the chain under a block of the segment, for BIP68: the segment
+  // itself, below it the best chain, which ends at its parent
+  const BC::Common::BlockIndex *head = segment.Blocks.front().Index;
+  const std::function<const BC::Common::BlockIndex*(uint32_t)> ancestorAt = [&](uint32_t height) -> const BC::Common::BlockIndex* {
+    return height >= head->Height ? segment.Blocks[height - head->Height].Index : blockIndex.indexByHeight(height);
+  };
+
   runner.run(blocksCount, [&](size_t firstBlockIdx, size_t lastBlockIdx) {
     SmallStream<1024> record;
     for (size_t blockIdx = firstBlockIdx; blockIdx < lastBlockIdx; blockIdx++) {
@@ -550,14 +544,21 @@ bool linkSegment(BC::Common::ChainParams &chainParams,
             meta = input.Meta;
           }
 
-          if (!coinMature(meta, entry.Index->Height, chainParams)) {
-            refuse("input", inOrdinal, "spends an immature coin");
-            continue;
-          }
           linkedOutputs.Meta[inOrdinal] = meta;
         }
       }
       assert(inOrdinal == nextBlock.FirstInput - linkBlock.FirstInput);
+
+      // Every spent coin known now: the rules of the chain state - maturity, locks, the money
+      std::string error;
+      if (valid && !BC::Common::checkBlockChainstate(*entry.Index, block, object->validationDataConst(), linkedOutputs, ancestorAt, chainParams, error)) {
+        LOG_F(ERROR,
+              "Block %s (%u) chainstate check failed, error: %s",
+              entry.Index->Header.GetHash().getHexLE().c_str(),
+              entry.Index->Height,
+              error.c_str());
+        valid = false;
+      }
 
       entry.Valid = valid;
       // What the block holds has changed size: the block cache is told
@@ -569,7 +570,7 @@ bool linkSegment(BC::Common::ChainParams &chainParams,
   // Stage 3, sequential: the verdict of the linking
   // ---------------------------------------------------------------------------------------------
   if (const size_t failed = firstInvalidBlock(segment); failed < blocksCount) {
-    markInvalidFrom(segment, failed, "spends what it may not");
+    markInvalidFrom(segment, failed, "fails its chainstate checks");
     return false;
   }
 

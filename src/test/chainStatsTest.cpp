@@ -8,6 +8,9 @@
 
 #include "common/chainStats.h"
 #include "common/blockDataBase.h"
+#include "common/jsonSerializer.h"
+#include "common/utils.h"
+#include "db/queries.h"
 #include "p2putils/xmstream.h"
 #include "rapidjson/document.h"
 
@@ -15,6 +18,8 @@
 
 #include <memory>
 #include <random>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -89,6 +94,177 @@ private:
   uint32_t Clock_ = Time0_;
   std::vector<BlockIndex*> Owned_;
 };
+
+// The block statistics database as its connects and disconnects leave it: the facts of each block
+// by the block, so one a reorganization replaced is never taken for the block now at its height,
+// and the hours kept as the database keeps them. follow() takes it to the best chain, no higher
+// than Height
+class CFactsDb : public BC::DB::IBlockStatsDb {
+public:
+  explicit CFactsDb(CChain &chain) : Chain_(chain) {
+    Hours.load(chain.Index.genesis()->Header.Time / CFactsHours::HourSeconds, std::vector<CBlockFacts>(), nullptr, 0);
+    Hours.publish();
+  }
+
+  bool queryBlockFacts(const BlockIndex &index, CBlockFacts &facts) const override {
+    if (!Connected_.count(&index))
+      return false;
+    facts = Facts.at(&index);
+    return true;
+  }
+
+  CFactsHours::CSnapshotRef factsHours() const override { return Hours.current(); }
+
+  // A disconnect a block, as far back as the best chain, then the connects: each publishes
+  void follow() {
+    const BlockIndex *tip = Hours.tip();
+    while (tip && Chain_.Index.indexByHeight(tip->Height) != tip) {
+      Hours.remove(Facts.at(tip), tip->Prev ? TimeMax_.at(tip->Prev) : 0);
+      Hours.publish();
+      Connected_.erase(tip);
+      tip = tip->Prev;
+    }
+    const BlockIndex *best = Chain_.Index.best();
+    for (uint32_t height = tip ? tip->Height + 1 : 0; height <= std::min(best->Height, Height); height++) {
+      const BlockIndex *block = Chain_.Index.indexByHeight(height);
+      const uint32_t timeMax = std::max(tip ? TimeMax_.at(tip) : 0, block->Header.Time);
+      TimeMax_[block] = timeMax;
+      ASSERT_TRUE(Hours.add(block, timeMax, factsOf(block)));
+      Hours.publish();
+      Connected_.insert(block);
+      tip = block;
+    }
+  }
+
+  // The sum of the facts of the best chain up to this height
+  CFactsSum sum(uint32_t height) const {
+    CFactsSum sum;
+    for (uint32_t i = 0; i <= height; i++)
+      sum.add(Facts.at(Chain_.Index.indexByHeight(i)));
+    return sum;
+  }
+
+  // The utxo set and the money only grow
+  const CBlockFacts &factsOf(const BlockIndex *block) {
+    auto it = Facts.find(block);
+    if (it != Facts.end())
+      return it->second;
+    CBlockFacts facts;
+    facts.Transactions = 1 + Random_() % 3000;
+    facts.Inputs = Random_() % 5000;
+    facts.Outputs = facts.Inputs + 1 + Random_() % 200;
+    facts.Coins = facts.Outputs - Random_() % 2;
+    facts.Fees = Random_() % 100000;
+    facts.Reward = 5000000000LL + facts.Fees;
+    facts.Burned = Random_() % 1000;
+    return Facts[block] = facts;
+  }
+
+  CFactsHours Hours;
+  std::unordered_map<const BlockIndex*, CBlockFacts> Facts;
+  uint32_t Height = UINT32_MAX;
+
+private:
+  CChain &Chain_;
+  std::unordered_map<const BlockIndex*, uint32_t> TimeMax_;
+  std::unordered_set<const BlockIndex*> Connected_;
+  std::mt19937 Random_{11};
+};
+
+void expectSameSum(const CFactsSum &a, const CFactsSum &b)
+{
+  EXPECT_EQ(a.Transactions, b.Transactions);
+  EXPECT_EQ(a.Inputs, b.Inputs);
+  EXPECT_EQ(a.Outputs, b.Outputs);
+  EXPECT_EQ(a.Coins, b.Coins);
+  EXPECT_EQ(a.Reward.getDecimal(), b.Reward.getDecimal());
+  EXPECT_EQ(a.Fees.getDecimal(), b.Fees.getDecimal());
+  EXPECT_EQ(a.Burned.getDecimal(), b.Burned.getDecimal());
+}
+
+std::vector<CBlockFacts> hoursOf(const CFactsHours::CSnapshot &hours)
+{
+  std::vector<CBlockFacts> result;
+  for (uint32_t i = 0; i < hours.hours(); i++)
+    result.push_back(hours.hour(i));
+  return result;
+}
+
+void expectSameHours(const std::vector<CBlockFacts> &a, const std::vector<CBlockFacts> &b)
+{
+  ASSERT_EQ(a.size(), b.size());
+  for (size_t i = 0; i < a.size(); i++) {
+    ASSERT_EQ(a[i].Transactions, b[i].Transactions) << "hour " << i;
+    ASSERT_EQ(a[i].Inputs, b[i].Inputs) << "hour " << i;
+    ASSERT_EQ(a[i].Outputs, b[i].Outputs) << "hour " << i;
+    ASSERT_EQ(a[i].Coins, b[i].Coins) << "hour " << i;
+    ASSERT_EQ(a[i].Reward, b[i].Reward) << "hour " << i;
+    ASSERT_EQ(a[i].Fees, b[i].Fees) << "hour " << i;
+    ASSERT_EQ(a[i].Burned, b[i].Burned) << "hour " << i;
+  }
+}
+
+std::string money(const UInt<128> &value)
+{
+  return FormatMoney(value, BC::Configuration::RationalPartSize);
+}
+
+rapidjson::Document writeChain(CChain &chain, const CChainStats::CSnapshot &table, const CChainStats::CRange &range)
+{
+  xmstream stream;
+  CChainStats::writeChain(stream, chain.Index, table, range, chain.Params);
+  rapidjson::Document reply;
+  reply.Parse(static_cast<const char*>(stream.data()), stream.sizeOf());
+  EXPECT_FALSE(reply.HasParseError());
+  return reply;
+}
+
+// Every point of a reply against the database: one with facts has those of its blocks and the utxo
+// set after its last block, all of them blocks the database has. A point of blocks up to `known`
+// must have them; one without blocks says nothing
+void expectFacts(const rapidjson::Document &reply, CChain &chain, CFactsDb &db, uint32_t factsHeight, uint32_t known)
+{
+  uint32_t next = reply["first_height"].GetUint();
+  for (uint32_t i = 0; i < reply["count"].GetUint(); i++) {
+    const uint32_t blocks = reply["blocks"][i].GetUint();
+    next += blocks;
+    if (reply["tx_count"][i].IsNull()) {
+      EXPECT_TRUE(reply["utxo_count"][i].IsNull()) << "point " << i;
+      EXPECT_TRUE(reply["supply"][i].IsNull()) << "point " << i;
+      EXPECT_TRUE(!blocks || next - 1 > known) << "point " << i << " ends at block " << next - 1;
+      continue;
+    }
+    ASSERT_GT(next, 0u) << "point " << i;
+    ASSERT_LE(next - 1, factsHeight) << "point " << i;
+    CFactsSum own;
+    for (uint32_t h = next - blocks; h < next; h++)
+      own.add(db.Facts.at(chain.Index.indexByHeight(h)));
+    const CFactsSum upTo = db.sum(next - 1);
+    EXPECT_EQ(reply["tx_count"][i].GetUint64(), own.Transactions) << "point " << i;
+    EXPECT_EQ(reply["inputs"][i].GetUint64(), own.Inputs) << "point " << i;
+    EXPECT_EQ(reply["outputs"][i].GetUint64(), own.Outputs) << "point " << i;
+    EXPECT_EQ(reply["reward"][i].GetString(), money(own.Reward)) << "point " << i;
+    EXPECT_EQ(reply["fees"][i].GetString(), money(own.Fees)) << "point " << i;
+    EXPECT_EQ(reply["burned"][i].GetString(), money(own.Burned)) << "point " << i;
+    EXPECT_EQ(reply["utxo_count"][i].GetUint64(), upTo.utxoCount()) << "point " << i;
+    EXPECT_EQ(reply["supply"][i].GetString(), money(upTo.supply())) << "point " << i;
+  }
+}
+
+// The hours of the chain as a database that connected each block of it once has them
+std::vector<CBlockFacts> hoursFromScratch(CChain &chain, CFactsDb &db)
+{
+  CFactsHours hours;
+  hours.load(chain.Index.genesis()->Header.Time / CFactsHours::HourSeconds, std::vector<CBlockFacts>(), nullptr, 0);
+  uint32_t timeMax = 0;
+  for (uint32_t height = 0; height <= chain.Index.best()->Height; height++) {
+    const BlockIndex *block = chain.Index.indexByHeight(height);
+    timeMax = std::max(timeMax, block->Header.Time);
+    hours.add(block, timeMax, db.factsOf(block));
+  }
+  hours.publish();
+  return hoursOf(*hours.current().get());
+}
 
 void expectSame(const CChainStats::CSnapshot &kept, const CChainStats::CSnapshot &built)
 {
@@ -365,4 +541,145 @@ TEST(ChainStats, BlockPointsByHeight)
 
   CChainStats::CRange tooMany;
   EXPECT_NE(CChainStats::blockRange(*table.get(), 0, CChainStats::MaxBlockPoints + 1, tooMany), "");
+}
+
+// The facts of the database in a reply: an hour each, a block each, past the tip
+TEST(ChainStats, FactsMatchDatabase)
+{
+  CChain chain(10);
+  chain.extend(5000);
+  CFactsDb db(chain);
+  db.follow();
+  CChainStats stats;
+  stats.build(chain.Index, chain.Params, &db);
+  CChainStats::CSnapshotRef table = stats.current(chain.Index, chain.Params);
+  const uint32_t tip = chain.Index.best()->Height;
+  expectSameSum(db.Hours.current().get()->total(), db.sum(tip));
+
+  CChainStats::CRange range;
+  ASSERT_EQ(CChainStats::chainRange(*table.get(), CChainStats::HourSeconds, std::nullopt, std::nullopt, std::nullopt, range), "");
+  expectFacts(writeChain(chain, *table.get(), range), chain, db, tip, tip);
+  CChainStats::CRange days;
+  ASSERT_EQ(CChainStats::chainRange(*table.get(), 86400, 10 * 86400, std::nullopt, std::nullopt, days), "");
+  expectFacts(writeChain(chain, *table.get(), days), chain, db, tip, tip);
+
+  CChainStats::CRange blocks;
+  ASSERT_EQ(CChainStats::blockRange(*table.get(), 1234, 1734, blocks), "");
+  rapidjson::Document reply = writeChain(chain, *table.get(), blocks);
+  ASSERT_EQ(reply["count"].GetUint(), 500u);
+  expectFacts(reply, chain, db, tip, tip);
+
+  // Past the tip the utxo set is not known yet
+  CChainStats::CRange future;
+  const uint64_t end = (static_cast<uint64_t>(table.get()->firstHour()) + table.get()->hours() + 3) * CChainStats::HourSeconds;
+  ASSERT_EQ(CChainStats::chainRange(*table.get(), CChainStats::HourSeconds, 86400, std::nullopt, end, future), "");
+  reply = writeChain(chain, *table.get(), future);
+  EXPECT_TRUE(reply["utxo_count"][future.Count - 1].IsNull());
+  EXPECT_FALSE(reply["supply"][0].IsNull());
+  expectFacts(reply, chain, db, tip, tip);
+}
+
+// A database behind the chain holds back its facts alone: the blocks, the work and the sizes go up
+// to the tip
+TEST(ChainStats, FactsBehindTable)
+{
+  CChain chain(12);
+  chain.extend(3000);
+  CFactsDb db(chain);
+  db.Height = 2000;
+  db.follow();
+  CChainStats stats;
+  stats.build(chain.Index, chain.Params, &db);
+  CChainStats::CSnapshotRef table = stats.current(chain.Index, chain.Params);
+  ASSERT_EQ(table.get()->tip(), chain.Index.best());
+
+  CChainStats::CRange range;
+  ASSERT_EQ(CChainStats::chainRange(*table.get(), CChainStats::HourSeconds, std::nullopt, std::nullopt, std::nullopt, range), "");
+  rapidjson::Document reply = writeChain(chain, *table.get(), range);
+  uint64_t blocks = 0;
+  for (uint64_t i = 0; i < range.Count; i++)
+    blocks += reply["blocks"][i].GetUint();
+  EXPECT_EQ(blocks, chain.Index.best()->Height + 1u);
+  EXPECT_TRUE(reply["tx_count"][range.Count - 1].IsNull());
+  EXPECT_FALSE(reply["work"][range.Count - 1].IsNull());
+  expectFacts(reply, chain, db, 2000, 1900);
+
+  CChainStats::CRange blockRange;
+  ASSERT_EQ(CChainStats::blockRange(*table.get(), 1800, 2200, blockRange), "");
+  reply = writeChain(chain, *table.get(), blockRange);
+  expectFacts(reply, chain, db, 2000, 2000);
+  EXPECT_FALSE(reply["tx_count"][200].IsNull());
+  EXPECT_TRUE(reply["tx_count"][201].IsNull());
+
+  xmstream stream;
+  {
+    JSON::Object object(stream);
+    CChainStats::writeSummary(object, chain.Index, table.get(), chain.Params);
+  }
+  rapidjson::Document summary;
+  summary.Parse(static_cast<const char*>(stream.data()), stream.sizeOf());
+  ASSERT_FALSE(summary.HasParseError());
+  EXPECT_EQ(summary["facts_height"].GetUint(), 2000u);
+  EXPECT_EQ(summary["txs_total"].GetUint64(), db.sum(2000).Transactions);
+  EXPECT_EQ(summary["circulating_supply"].GetString(), money(db.sum(2000).supply()));
+
+  db.Height = UINT32_MAX;
+  db.follow();
+  reply = writeChain(chain, *table.get(), range);
+  expectFacts(reply, chain, db, chain.Index.best()->Height, chain.Index.best()->Height);
+}
+
+// The hours of the database through reorganizations against the ones of a database that connected
+// the chain once; a snapshot taken before keeps reading what it read
+TEST(ChainStats, FactsThroughReorganizations)
+{
+  CChain chain(13);
+  chain.extend(2000);
+  CFactsDb db(chain);
+  db.follow();
+  std::mt19937 random(14);
+  for (int i = 0; i < 300; i++) {
+    const uint32_t height = chain.Index.best()->Height;
+    uint32_t depth = 1 + random() % 3;
+    if (i % 10 == 0)
+      depth = 1 + random() % 200;
+    if (i % 97 == 0)
+      depth = height;
+    const int count = std::max(1, static_cast<int>(depth) + static_cast<int>(random() % 5) - 2);
+
+    CFactsHours::CSnapshotRef before = db.Hours.current();
+    const std::vector<CBlockFacts> kept = hoursOf(*before.get());
+    chain.reorganize(height - std::min(depth, height), count);
+    db.follow();
+    expectSameHours(hoursOf(*db.Hours.current().get()), hoursFromScratch(chain, db));
+    expectSameSum(db.Hours.current().get()->total(), db.sum(chain.Index.best()->Height));
+    expectSameHours(hoursOf(*before.get()), kept);
+    chain.extend(random() % 4);
+    db.follow();
+  }
+}
+
+// The database on a branch the chain left: the hours from the one of the fork have none of its
+// facts until it follows
+TEST(ChainStats, FactsOffTheChain)
+{
+  CChain chain(16);
+  chain.extend(3000);
+  CFactsDb db(chain);
+  db.follow();
+  CChainStats stats;
+  stats.build(chain.Index, chain.Params, &db);
+  chain.reorganize(2800, 250);
+  CChainStats::CSnapshotRef table = stats.current(chain.Index, chain.Params);
+
+  CChainStats::CRange range;
+  ASSERT_EQ(CChainStats::chainRange(*table.get(), CChainStats::HourSeconds, 10 * 86400, std::nullopt, std::nullopt, range), "");
+  rapidjson::Document reply = writeChain(chain, *table.get(), range);
+  // Below the fork the facts are the same on either branch
+  expectFacts(reply, chain, db, 2800, 2700);
+  EXPECT_TRUE(reply["tx_count"][range.Count - 1].IsNull());
+
+  db.follow();
+  reply = writeChain(chain, *table.get(), range);
+  expectFacts(reply, chain, db, chain.Index.best()->Height, chain.Index.best()->Height);
 }

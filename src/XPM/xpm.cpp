@@ -419,6 +419,27 @@ bool checkBlockContextual(const BlockIndex &index,
   return isValid;
 }
 
+bool checkBlockChainstate(const BlockIndex &index,
+                          const Proto::CBlock &block,
+                          const Proto::CBlockValidationData&,
+                          const Proto::CBlockLinkedOutputs &linkedOutputs,
+                          const std::function<const BlockIndex*(uint32_t)> &ancestorAt,
+                          const ChainParams &chainParams,
+                          std::string &error)
+{
+  const BTC::CTxContext context = BTC::blockTxContext(index, ancestorAt);
+  auto checkTx = [&](const Proto::CTransaction &tx, const BTC::CPrevout *prevouts, int64_t &fee, std::string &txError) {
+    return checkTransactionChainstate(tx, prevouts, context, chainParams, fee, txError);
+  };
+
+  int64_t fees = 0;
+  bool isValid = true;
+  isValid &= BTC::validateTxFinal(block.Vtx[0], index.Height, context.BlockTime, error);
+  isValid &= BTC::validateBlockTransactions(block, linkedOutputs, XPM::Configuration::MaxMoney, checkTx, fees, error);
+  isValid &= BTC::validateCoinbaseAmount(block, XPM::Configuration::Subsidy::of(index, chainParams), fees, error);
+  return isValid;
+}
+
 bool checkTransactionStandalone(const Proto::CTransaction &tx, const ChainParams&, std::string &error)
 {
   bool isValid = true;
@@ -433,7 +454,7 @@ bool checkTransactionStandalone(const Proto::CTransaction &tx, const ChainParams
 
 // CSV never activated: locktime counts against the block's own time, BIP68 and BIP113 are policy
 
-bool checkTransactionContextual(const Proto::CTransaction &tx,
+bool checkTransactionChainstate(const Proto::CTransaction &tx,
                                 const BTC::CPrevout *prevouts,
                                 const BTC::CTxContext &context,
                                 const ChainParams &chainParams,
@@ -517,5 +538,22 @@ bool checkPolicyContextual(const Proto::CTransaction &tx,
   return isValid;
 }
 
+}
+
+// Primecoin Core's TargetGetMint: 999 coins over the square of the chain length the bits ask for,
+// rounded down to the cent; none for bits no valid block has
+int64_t CSubsidy::of(const Common::BlockIndex &index, const Common::ChainParams &chainParams)
+{
+  if (!index.Height)
+    return BTC::genesisCoinbaseValue(chainParams);
+  constexpr uint64_t MintLimit = 999 * 100000000ull;
+  constexpr uint64_t Cent = 1000000;
+  const uint32_t bits = index.Header.Bits;
+  if (Common::TargetGetLength(bits) < chainParams.minimalChainLength)
+    return 0;
+  uint64_t mint = (MintLimit << Common::nFractionalBits) / bits;
+  mint = (mint << Common::nFractionalBits) / bits;
+  mint = mint / Cent * Cent;
+  return mint > MintLimit ? 0 : static_cast<int64_t>(mint);
 }
 }

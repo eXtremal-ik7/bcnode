@@ -22,6 +22,7 @@ endmacro()
 
 add_bc_unittest(BTC
   bip34Test.cpp
+  blockFactsTest.cpp
   chainStatsTest.cpp
   fastpathTest.cpp
   interpreterTest.cpp
@@ -29,7 +30,9 @@ add_bc_unittest(BTC
   outputInfoTest.cpp
   spendBuilder.cpp
   tapscriptTest.cpp
+  ${CMAKE_SOURCE_DIR}/BTC/btc.cpp
   ${CMAKE_SOURCE_DIR}/BTC/interpreter.cpp
+  ${CMAKE_SOURCE_DIR}/BTC/merkleTree.cpp
   ${CMAKE_SOURCE_DIR}/BTC/policy.cpp
   ${CMAKE_SOURCE_DIR}/BTC/proto.cpp
   ${CMAKE_SOURCE_DIR}/BTC/script.cpp
@@ -38,4 +41,5 @@ add_bc_unittest(BTC
   ${CMAKE_SOURCE_DIR}/BTC/sigCheck.cpp
   ${CMAKE_SOURCE_DIR}/BTC/sighash.cpp
   ${CMAKE_SOURCE_DIR}/common/chainStats.cpp
+  ${CMAKE_SOURCE_DIR}/common/factsHours.cpp
 )
