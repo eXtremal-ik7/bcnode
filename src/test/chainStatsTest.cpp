@@ -295,6 +295,41 @@ TEST(ChainStats, BlockPointsMatchChain)
   EXPECT_EQ(wide.Step, CChainStats::HourSeconds);
 }
 
+// A tip stamped before a block under it still ends the range up to it, given by span or by `to` at
+// its own time: both go up to the tip, a point a block and an hour a point
+TEST(ChainStats, RangeReachesTipStampedEarlier)
+{
+  CChain chain(9);
+  chain.extend(1000);
+  uint32_t timeMax = 0;
+  for (uint32_t height = 0; height < chain.Index.best()->Height; height++)
+    timeMax = std::max(timeMax, chain.Index.indexByHeight(height)->Header.Time);
+  while (chain.Index.best()->Header.Time >= timeMax) {
+    timeMax = chain.Index.best()->Header.Time;
+    chain.extend(1);
+  }
+  const BlockIndex *best = chain.Index.best();
+  CChainStats stats;
+  CChainStats::CSnapshotRef table = stats.current(chain.Index, chain.Params);
+
+  for (std::optional<uint64_t> to: {std::optional<uint64_t>(), std::optional<uint64_t>(best->Header.Time + 1)}) {
+    CChainStats::CRange range;
+    ASSERT_EQ(CChainStats::chainRange(*table.get(), 0, 86400, std::nullopt, to, range), "");
+    ASSERT_TRUE(range.Blocks);
+    xmstream stream;
+    CChainStats::writeChain(stream, chain.Index, *table.get(), range, chain.Params);
+    rapidjson::Document reply;
+    reply.Parse(static_cast<const char*>(stream.data()), stream.sizeOf());
+    ASSERT_FALSE(reply.HasParseError());
+    EXPECT_EQ(reply["first_height"].GetUint() + reply["count"].GetUint(), best->Height + 1);
+    EXPECT_EQ(reply["tip_time_monotonic"].GetUint(), timeMax);
+
+    CChainStats::CRange hours;
+    ASSERT_EQ(CChainStats::chainRange(*table.get(), CChainStats::HourSeconds, 86400, std::nullopt, to, hours), "");
+    EXPECT_GT(hours.From + hours.Count * CChainStats::HourSeconds, timeMax);
+  }
+}
+
 // By heights: the blocks of [from, to) exactly, ties of time or not
 TEST(ChainStats, BlockPointsByHeight)
 {

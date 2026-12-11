@@ -329,7 +329,12 @@ std::string CChainStats::chainRange(const CSnapshot &table,
   if (step != 0 && (step < HourSeconds || step % HourSeconds != 0))
     return "0 or a multiple of " + std::to_string(HourSeconds) + " expected";
 
-  const uint64_t end = to ? *to : (table.tip() ? blockTime(table.tip()->Header) : 0) + 1;
+  // Blocks count at their time made monotonic: stamped before a block under it, the tip goes past
+  // its own time, and a range reaching that time ends after the tip
+  const uint64_t tipTime = table.tip() ? blockTime(table.tip()->Header) : 0;
+  uint64_t end = to ? *to : tipTime + 1;
+  if (table.tip() && end > tipTime)
+    end = std::max<uint64_t>(end, static_cast<uint64_t>(table.TimeMax_) + 1);
   uint64_t begin = static_cast<uint64_t>(table.firstHour()) * HourSeconds;
   if (span)
     begin = end > *span ? end - *span : 0;
@@ -536,6 +541,8 @@ void CChainStats::writeChain(xmstream &stream,
   reply.addInt("now", time(nullptr));
   reply.addInt("tip_height", table.tip() ? table.tip()->Height : 0);
   reply.addInt("tip_time", table.tip() ? blockTime(table.tip()->Header) : 0);
+  // Where the points end: the last hour is the one of this time, past the tip's own at times
+  reply.addInt("tip_time_monotonic", table.tip() ? table.TimeMax_ : 0);
   reply.addInt("first_height", before.Height);
   reply.addInt("size_before", before.Bytes);
   addNumber(reply, "hashrate_scale", BC::Common::hashrateScale(chainParams));
