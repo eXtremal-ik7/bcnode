@@ -182,7 +182,7 @@ void CChainStats::update(CSnapshot &snapshot, BlockInMemoryIndex &blockIndex, co
   snapshot.Tip_ = prev;
   if (prev) {
     snapshot.Open_.Work = workBetween(snapshot.BeforeOpen_, prev);
-    requireAlgos(snapshot, snapshot.Open_, prev, chainParams);
+    requireAlgos(snapshot.LastOfAlgo_, snapshot.Open_.Algos, prev, chainParams);
   }
 }
 
@@ -256,7 +256,7 @@ void CChainStats::closeHour(CSnapshot &snapshot,
   // an hour without blocks needed what the hour did
   if (!snapshot.Open_.Blocks)
     snapshot.Open_.Required = nextDifficulty;
-  requireAlgos(snapshot, snapshot.Open_, last, chainParams);
+  requireAlgos(snapshot.LastOfAlgo_, snapshot.Open_.Algos, last, chainParams);
   snapshot.Store_.get()->set(snapshot.Closed_, snapshot.Open_);
   snapshot.Closed_++;
   snapshot.BeforeOpen_ = last;
@@ -264,16 +264,16 @@ void CChainStats::closeHour(CSnapshot &snapshot,
   snapshot.Open_.FirstHeight = nextHeight;
 }
 
-void CChainStats::requireAlgos([[maybe_unused]] const CSnapshot &snapshot,
-                               [[maybe_unused]] CHour &hour,
+void CChainStats::requireAlgos([[maybe_unused]] const CLastOfAlgo &lastOfAlgo,
+                               [[maybe_unused]] std::array<CAlgoHour, AlgoSlots> &algos,
                                [[maybe_unused]] const BC::Common::BlockIndex *last,
                                [[maybe_unused]] const BC::Common::ChainParams &chainParams)
 {
   if constexpr (AlgoSlots > 0) {
     for (unsigned a = 0; a < AlgoSlots; a++) {
-      CAlgoHour &algo = hour.Algos[a];
+      CAlgoHour &algo = algos[a];
       algo.Enabled = algo.Blocks || algoEnabled<CPowAlgos>(last, a, chainParams);
-      algo.Required = !algo.Blocks && algo.Enabled && last ? requiredDifficulty<CPowAlgos>(last, a, snapshot.LastOfAlgo_[a], chainParams) : 0;
+      algo.Required = !algo.Blocks && algo.Enabled && last ? requiredDifficulty<CPowAlgos>(last, a, lastOfAlgo[a], chainParams) : 0;
     }
   }
 }
@@ -326,8 +326,8 @@ std::string CChainStats::chainRange(const CSnapshot &table,
                                     std::optional<uint64_t> to,
                                     CRange &range)
 {
-  if (step < HourSeconds || step % HourSeconds != 0)
-    return "a multiple of " + std::to_string(HourSeconds) + " expected";
+  if (step != 0 && (step < HourSeconds || step % HourSeconds != 0))
+    return "0 or a multiple of " + std::to_string(HourSeconds) + " expected";
 
   const uint64_t end = to ? *to : (table.tip() ? blockTime(table.tip()->Header) : 0) + 1;
   uint64_t begin = static_cast<uint64_t>(table.firstHour()) * HourSeconds;
@@ -335,6 +335,25 @@ std::string CChainStats::chainRange(const CSnapshot &table,
     begin = end > *span ? end - *span : 0;
   else if (from)
     begin = *from;
+
+  if (step == 0) {
+    // A block a point where the hours of the range hold few enough of them, all of an hour at its
+    // ends: the blocks of the range itself are no more
+    const int64_t top = static_cast<int64_t>(table.hours()) - 1;
+    const int64_t firstHour = std::clamp<int64_t>(static_cast<int64_t>(begin / HourSeconds) - table.firstHour(), 0, top);
+    const int64_t lastHour = std::clamp<int64_t>(static_cast<int64_t>((end ? end - 1 : 0) / HourSeconds) - table.firstHour(), 0, top);
+    uint64_t blocks = 0;
+    for (int64_t i = firstHour; i <= lastHour && blocks <= MaxBlockPoints; i++)
+      blocks += table.hour(i).Blocks;
+    if (blocks <= MaxBlockPoints) {
+      range.Blocks = true;
+      range.From = begin;
+      range.To = end;
+      return std::string();
+    }
+    step = HourSeconds;
+  }
+
   range.Step = step;
   range.From = begin / step * step;
   range.Count = end > range.From ? (end - range.From + step - 1) / step : 0;
@@ -343,40 +362,52 @@ std::string CChainStats::chainRange(const CSnapshot &table,
   return std::string();
 }
 
-void CChainStats::writeChain(xmstream &stream, const CSnapshot &table, const CRange &range, const BC::Common::ChainParams &chainParams)
+// The size of the hours before this one, summed over the shorter side of it: a recent range of a
+// long chain reads only its own hours
+uint64_t CChainStats::bytesBefore(const CSnapshot &table, int64_t hour)
+{
+  const int64_t hours = table.hours();
+  const int64_t split = std::clamp<int64_t>(hour, 0, hours);
+  uint64_t bytes = 0;
+  if (split <= hours - split) {
+    for (int64_t i = 0; i < split; i++)
+      bytes += table.hour(i).Bytes;
+  } else {
+    bytes = table.chainBytes();
+    for (int64_t i = split; i < hours; i++)
+      bytes -= table.hour(i).Bytes;
+  }
+  return bytes;
+}
+
+std::string CChainStats::blockRange(const CSnapshot &table, uint64_t from, uint64_t to, CRange &range)
+{
+  const uint64_t end = std::min<uint64_t>(to, table.tip() ? table.tip()->Height + 1 : 0);
+  if (from >= end)
+    return "no blocks between the heights";
+  if (end - from > MaxBlockPoints)
+    return "more than " + std::to_string(MaxBlockPoints) + " blocks";
+  range.Blocks = true;
+  range.ByHeight = true;
+  range.From = from;
+  range.To = end;
+  return std::string();
+}
+
+CChainStats::CBefore CChainStats::hourPoints(const CSnapshot &table, const CRange &range, std::vector<CPoint> &points)
 {
   // Hours of the table from the unix hour; the ones out of it have no blocks
   const int64_t hours = table.hours();
   const uint64_t hoursPerPoint = range.Step / HourSeconds;
   const int64_t firstIndex = static_cast<int64_t>(range.From / HourSeconds) - static_cast<int64_t>(table.firstHour());
-  // The size before the range, summed over the shorter side of it: a recent range of a long
-  // chain reads only its own hours
-  const int64_t split = std::clamp<int64_t>(firstIndex, 0, hours);
-  uint64_t bytesBefore = 0;
-  if (split <= hours - split) {
-    for (int64_t i = 0; i < split; i++)
-      bytesBefore += table.hour(i).Bytes;
-  } else {
-    bytesBefore = table.chainBytes();
-    for (int64_t i = split; i < hours; i++)
-      bytesBefore -= table.hour(i).Bytes;
-  }
-  uint32_t firstHeight = 0;
+  CBefore before;
+  before.Bytes = bytesBefore(table, firstIndex);
   if (firstIndex >= hours)
-    firstHeight = table.tip() ? table.tip()->Height + 1 : 0;
+    before.Height = table.tip() ? table.tip()->Height + 1 : 0;
   else if (firstIndex > 0)
-    firstHeight = table.hour(firstIndex).FirstHeight;
+    before.Height = table.hour(firstIndex).FirstHeight;
 
-  struct CPoint {
-    uint32_t Blocks = 0;
-    uint64_t Bytes = 0;
-    double Work = 0;
-    double Difficulty = 0;
-    // Of the last hour of the point: what its end required
-    double Required = 0;
-    [[no_unique_address]] std::array<CAlgoHour, AlgoSlots> Algos;
-  };
-  std::vector<CPoint> points(range.Count);
+  points.resize(range.Count);
   for (uint64_t p = 0; p < range.Count; p++) {
     CPoint &point = points[p];
     const int64_t begin = firstIndex + static_cast<int64_t>(p * hoursPerPoint);
@@ -397,18 +428,129 @@ void CChainStats::writeChain(xmstream &stream, const CSnapshot &table, const CRa
       }
     }
   }
+  return before;
+}
+
+CChainStats::CBefore CChainStats::blockPoints(BlockInMemoryIndex &blockIndex,
+                                              const CSnapshot &table,
+                                              const CRange &range,
+                                              const BC::Common::ChainParams &chainParams,
+                                              std::vector<CPoint> &points,
+                                              std::vector<uint32_t> &times)
+{
+  // From the first block of the hour that holds the start: the blocks before it have earlier times
+  // made monotonic, so there a block's time is its own or the start of the hour
+  int64_t hour = std::clamp<int64_t>(static_cast<int64_t>(range.From / HourSeconds) - table.firstHour(), 0, table.hours() - 1);
+  if (range.ByHeight) {
+    // The last hour that starts at or below the height
+    uint32_t low = 0, high = table.hours();
+    while (low < high) {
+      const uint32_t middle = (low + high) / 2;
+      if (table.hour(middle).FirstHeight <= range.From)
+        low = middle + 1;
+      else
+        high = middle;
+    }
+    hour = low ? low - 1 : 0;
+  }
+  CBefore before;
+  before.Bytes = bytesBefore(table, hour);
+  uint32_t timeMax = static_cast<uint32_t>((table.firstHour() + hour) * HourSeconds - 1);
+  uint32_t height = table.hour(hour).FirstHeight;
+  const BC::Common::BlockIndex *prev = height ? blockIndex.indexByHeight(height - 1) : nullptr;
+
+  // An algorithm that may be mined has a retarget from its last block, which may be years back:
+  // the hours say which one holds it
+  [[maybe_unused]] CLastOfAlgo lastOfAlgo = {};
+  if constexpr (AlgoSlots > 0) {
+    for (unsigned a = 0; a < AlgoSlots && prev; a++) {
+      if (!algoEnabled<CPowAlgos>(prev, a, chainParams))
+        continue;
+      for (int64_t i = hour - 1; i >= 0; i--) {
+        if (!table.hour(i).Algos[a].Blocks)
+          continue;
+        for (uint32_t k = table.hour(i).FirstHeight, end = table.hour(i + 1).FirstHeight; k < end; k++) {
+          const BC::Common::BlockIndex *block = blockIndex.indexByHeight(k);
+          if (block && CPowAlgos::of(block->Header) == a)
+            lastOfAlgo[a] = block;
+        }
+        break;
+      }
+    }
+  }
+
+  const BC::Common::BlockIndex *tip = table.tip();
+  before.Height = height;
+  for (; tip && height <= tip->Height && points.size() < MaxBlockPoints; height++) {
+    const BC::Common::BlockIndex *block = blockIndex.indexByHeight(height);
+    // The chain is being reorganized under the walk: the rest is for the next request
+    if (!block || block->Prev != prev)
+      break;
+    const uint32_t time = std::max(timeMax, blockTime(block->Header));
+    if ((range.ByHeight ? height : time) >= range.To)
+      break;
+    if ((range.ByHeight ? height : time) < range.From) {
+      before.Bytes += block->SerializedBlockSize;
+      before.Height = height + 1;
+    } else {
+      if (points.empty())
+        before.Time = timeMax;
+      CPoint &point = points.emplace_back();
+      point.Blocks = 1;
+      point.Bytes = block->SerializedBlockSize;
+      point.Work = workBetween(prev, block);
+      point.Difficulty = BC::Common::GetDifficulty(block->Header, chainParams);
+      times.push_back(blockTime(block->Header));
+      if constexpr (AlgoSlots > 0) {
+        CAlgoHour &own = point.Algos[CPowAlgos::of(block->Header)];
+        own.Blocks = 1;
+        own.Work = CPowAlgos::work(block->Header);
+        own.Difficulty = point.Difficulty;
+      }
+    }
+    if constexpr (AlgoSlots > 0) {
+      lastOfAlgo[CPowAlgos::of(block->Header)] = block;
+      if ((range.ByHeight ? height : time) >= range.From)
+        requireAlgos(lastOfAlgo, points.back().Algos, block, chainParams);
+    }
+    timeMax = time;
+    prev = block;
+  }
+  return before;
+}
+
+void CChainStats::writeChain(xmstream &stream,
+                             BlockInMemoryIndex &blockIndex,
+                             const CSnapshot &table,
+                             const CRange &range,
+                             const BC::Common::ChainParams &chainParams)
+{
+  std::vector<CPoint> points;
+  std::vector<uint32_t> times;
+  const CBefore before = range.Blocks ? blockPoints(blockIndex, table, range, chainParams, points, times) : hourPoints(table, range, points);
 
   JSON::Object reply(stream);
   reply.addInt("from", range.From);
   reply.addInt("step", range.Step);
-  reply.addInt("count", range.Count);
+  reply.addInt("count", points.size());
   reply.addInt("now", time(nullptr));
   reply.addInt("tip_height", table.tip() ? table.tip()->Height : 0);
   reply.addInt("tip_time", table.tip() ? blockTime(table.tip()->Header) : 0);
-  reply.addInt("first_height", firstHeight);
-  reply.addInt("size_before", bytesBefore);
+  reply.addInt("first_height", before.Height);
+  reply.addInt("size_before", before.Bytes);
   addNumber(reply, "hashrate_scale", BC::Common::hashrateScale(chainParams));
   reply.addString("hashrate_unit", BC::Common::hashrateUnit());
+  // A point a block: the end asked for, a time or a height, the blocks' own times - a range of times
+  // counts them made monotonic, from the time of the block before them on
+  if (range.Blocks) {
+    reply.addBoolean("by_height", range.ByHeight);
+    reply.addInt("to", range.To);
+    reply.addInt("time_before", before.Time);
+    reply.addField("time");
+    JSON::Array array(stream);
+    for (uint32_t time: times)
+      array.addInt(time);
+  }
   reply.addField("blocks");
   {
     JSON::Array array(stream);

@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 class BlockInMemoryIndex;
 class xmstream;
@@ -35,6 +36,8 @@ public:
   static constexpr uint32_t HourSeconds = 3600;
   // The algorithms counted apart: none for a coin mined by one, its totals say it all
   static constexpr unsigned AlgoSlots = CPowAlgos::Count > 1 ? CPowAlgos::Count : 0;
+  // The last block of each algorithm: a retarget starts from it
+  using CLastOfAlgo = std::array<const BC::Common::BlockIndex*, AlgoSlots>;
 
   // The blocks of one algorithm: its own work, from its own difficulty
   struct CAlgoHour {
@@ -115,9 +118,8 @@ public:
     // The last block before the open hour, null when the open hour is the first
     const BC::Common::BlockIndex *BeforeOpen_ = nullptr;
     const BC::Common::BlockIndex *Tip_ = nullptr;
-    // The last block of each algorithm up to the tip: a retarget starts from it, and an algorithm
-    // out of use has it millions of blocks back
-    [[no_unique_address]] std::array<const BC::Common::BlockIndex*, AlgoSlots> LastOfAlgo_ = {};
+    // Up to the tip: an algorithm out of use has it millions of blocks back
+    [[no_unique_address]] CLastOfAlgo LastOfAlgo_ = {};
     uint64_t ChainBytes_ = 0;
 
     friend class CChainStats;
@@ -134,15 +136,22 @@ public:
     uint32_t Seconds = 0;
   };
 
-  // The points stats/chain replies with: Count of them, Step seconds each from From
+  // The points stats/chain replies with: Count of them, Step seconds each from From; with Blocks,
+  // a point for each block of [From, To), heights with ByHeight
   struct CRange {
     uint64_t From = 0;
+    uint64_t To = 0;
     uint64_t Step = 0;
     uint64_t Count = 0;
+    bool Blocks = false;
+    bool ByHeight = false;
   };
 
   // A chart is a few hundred points: the limit keeps a reply in tens of kilobytes
   static constexpr uint64_t MaxPoints = 5000;
+  // Step 0 asks for the finest points there are: a block each up to this many in the range, an
+  // hour each above. A block point of a coin of several algorithms has a difficulty of each
+  static constexpr uint64_t MaxBlockPoints = 2000;
 
   CChainStats();
   ~CChainStats();
@@ -155,14 +164,23 @@ public:
 
   // The API of an HTTP server, whichever coin's it is. stats/chain: the range ends at the best
   // block unless `to` says otherwise and starts `span` seconds before its end, or at `from`, or at
-  // the genesis block, aligned to the step. Empty, or why the step makes no range
+  // the genesis block, aligned to the step; step 0 for the finest points. Empty, or why the step
+  // makes no range
   static std::string chainRange(const CSnapshot &table,
                                 uint64_t step,
                                 std::optional<uint64_t> span,
                                 std::optional<uint64_t> from,
                                 std::optional<uint64_t> to,
                                 CRange &range);
-  static void writeChain(xmstream &stream, const CSnapshot &table, const CRange &range, const BC::Common::ChainParams &chainParams);
+  // stats/chain by heights: a point for each block of [from, to), no more than MaxBlockPoints. A
+  // chart by height moves by whole blocks, which times can't say: blocks out of time order share one
+  static std::string blockRange(const CSnapshot &table, uint64_t from, uint64_t to, CRange &range);
+  // Points of a block each are computed here, from the hour that holds the start of the range
+  static void writeChain(xmstream &stream,
+                         BlockInMemoryIndex &blockIndex,
+                         const CSnapshot &table,
+                         const CRange &range,
+                         const BC::Common::ChainParams &chainParams);
   // The fields of system/summary on the chain: difficulty, hashrate, blocks a day and size
   static void writeSummary(JSON::Object &object,
                            BlockInMemoryIndex &blockIndex,
@@ -170,6 +188,34 @@ public:
                            const BC::Common::ChainParams &chainParams);
 
 private:
+  // A point of a reply: the sums of its hours, or of its one block
+  struct CPoint {
+    uint32_t Blocks = 0;
+    uint64_t Bytes = 0;
+    double Work = 0;
+    double Difficulty = 0;
+    // Of the last hour of the point: what its end required
+    double Required = 0;
+    [[no_unique_address]] std::array<CAlgoHour, AlgoSlots> Algos;
+  };
+
+  // What comes before the points: the first block of them, the bytes before it and the time of the
+  // block before it, made monotonic
+  struct CBefore {
+    uint32_t Height = 0;
+    uint64_t Bytes = 0;
+    uint32_t Time = 0;
+  };
+
+  static uint64_t bytesBefore(const CSnapshot &table, int64_t hour);
+  static CBefore hourPoints(const CSnapshot &table, const CRange &range, std::vector<CPoint> &points);
+  static CBefore blockPoints(BlockInMemoryIndex &blockIndex,
+                             const CSnapshot &table,
+                             const CRange &range,
+                             const BC::Common::ChainParams &chainParams,
+                             std::vector<CPoint> &points,
+                             std::vector<uint32_t> &times);
+
   void update(CSnapshot &snapshot, BlockInMemoryIndex &blockIndex, const BC::Common::ChainParams &chainParams);
   // Back to the start of the hour that holds this block: the hours from there are counted again
   void rewind(CSnapshot &snapshot, const BC::Common::BlockIndex *fork);
@@ -179,9 +225,9 @@ private:
                  uint32_t nextHeight,
                  double nextDifficulty,
                  const BC::Common::ChainParams &chainParams);
-  // The difficulties of the hour's algorithms without a block in it, after its last block
-  static void requireAlgos(const CSnapshot &snapshot,
-                           CHour &hour,
+  // The difficulties of the algorithms without a block in an hour, or a block, after its last block
+  static void requireAlgos(const CLastOfAlgo &lastOfAlgo,
+                           std::array<CAlgoHour, AlgoSlots> &algos,
                            const BC::Common::BlockIndex *last,
                            const BC::Common::ChainParams &chainParams);
 

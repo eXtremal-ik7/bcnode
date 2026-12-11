@@ -820,6 +820,10 @@ void BC::Network::HttpApiConnection::onStatsChain(rapidjson::Document &request)
   jsonParseUInt64(request, "span", span, &isValid, errorField);
   jsonParseUInt64(request, "from", from, &isValid, errorField);
   jsonParseUInt64(request, "to", to, &isValid, errorField);
+  std::optional<uint64_t> fromHeight;
+  std::optional<uint64_t> toHeight;
+  jsonParseUInt64(request, "from_height", fromHeight, &isValid, errorField);
+  jsonParseUInt64(request, "to_height", toHeight, &isValid, errorField);
   if (!isValid) {
     replyWithError("REQUEST_FORMAT_ERROR", "", errorField, "");
     return;
@@ -831,16 +835,18 @@ void BC::Network::HttpApiConnection::onStatsChain(rapidjson::Document &request)
     return;
   }
   CChainStats::CRange range;
-  std::string reason = CChainStats::chainRange(*stats.get(), step, span, from, to, range);
+  const bool byHeight = fromHeight && toHeight;
+  std::string reason = byHeight ? CChainStats::blockRange(*stats.get(), *fromHeight, *toHeight, range)
+                                : CChainStats::chainRange(*stats.get(), step, span, from, to, range);
   if (!reason.empty()) {
-    replyWithError("REQUEST_FORMAT_ERROR", "", "step", reason);
+    replyWithError("REQUEST_FORMAT_ERROR", "", byHeight ? "from_height" : "step", reason);
     return;
   }
 
   xmstream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
-  CChainStats::writeChain(stream, *stats.get(), range, ChainParams_);
+  CChainStats::writeChain(stream, BlockIndex_, *stats.get(), range, ChainParams_);
   finishChunk(stream, offset);
   aioWrite(Socket_, stream.data(), stream.sizeOf(), afWaitAll, 0, writeCb, this);
 }

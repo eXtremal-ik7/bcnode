@@ -8,6 +8,8 @@
 
 #include "common/chainStats.h"
 #include "common/blockDataBase.h"
+#include "p2putils/xmstream.h"
+#include "rapidjson/document.h"
 
 #include <gtest/gtest.h>
 
@@ -228,4 +230,104 @@ TEST(ChainStats, RecentDay)
   EXPECT_LE(day.Blocks, 150u);
   const BlockIndex *base = chain.Index.indexByHeight(tip->Height - day.Blocks);
   EXPECT_DOUBLE_EQ(day.Work, (tip->ChainWork - base->ChainWork).getDouble());
+}
+
+// A point a block where the range holds few enough of them: the blocks whose time made monotonic is
+// in the range, in height order, with their own sizes and times, and what comes before them
+TEST(ChainStats, BlockPointsMatchChain)
+{
+  CChain chain(7);
+  chain.extend(3000);
+  CChainStats stats;
+  CChainStats::CSnapshotRef table = stats.current(chain.Index, chain.Params);
+  const BlockIndex *best = chain.Index.best();
+
+  std::vector<uint32_t> times;
+  uint32_t timeMax = 0;
+  for (uint32_t height = 0; height <= best->Height; height++) {
+    timeMax = std::max(timeMax, chain.Index.indexByHeight(height)->Header.Time);
+    times.push_back(timeMax);
+  }
+  // A day in the middle of the chain, from a time inside an hour
+  const uint64_t from = times[1000] + 1234;
+  const uint64_t to = from + 86400;
+
+  CChainStats::CRange range;
+  ASSERT_EQ(CChainStats::chainRange(*table.get(), 0, std::nullopt, from, to, range), "");
+  ASSERT_TRUE(range.Blocks);
+  xmstream stream;
+  CChainStats::writeChain(stream, chain.Index, *table.get(), range, chain.Params);
+  rapidjson::Document reply;
+  reply.Parse(static_cast<const char*>(stream.data()), stream.sizeOf());
+  ASSERT_FALSE(reply.HasParseError());
+
+  uint32_t first = 0;
+  while (times[first] < from)
+    first++;
+  uint32_t end = first;
+  uint64_t bytesBefore = 0;
+  for (uint32_t height = 0; height < first; height++)
+    bytesBefore += chain.Index.indexByHeight(height)->SerializedBlockSize;
+  while (end <= best->Height && times[end] < to)
+    end++;
+  ASSERT_GT(end - first, 50u);
+
+  EXPECT_EQ(reply["step"].GetUint64(), 0u);
+  EXPECT_EQ(reply["first_height"].GetUint(), first);
+  EXPECT_EQ(reply["size_before"].GetUint64(), bytesBefore);
+  EXPECT_EQ(reply["time_before"].GetUint(), times[first - 1]);
+  ASSERT_EQ(reply["count"].GetUint(), end - first);
+  const rapidjson::Value &time = reply["time"];
+  const rapidjson::Value &bytes = reply["bytes"];
+  const rapidjson::Value &blocks = reply["blocks"];
+  ASSERT_EQ(time.Size(), end - first);
+  for (uint32_t i = 0; i < end - first; i++) {
+    const BlockIndex *block = chain.Index.indexByHeight(first + i);
+    EXPECT_EQ(time[i].GetUint(), block->Header.Time) << "block " << first + i;
+    EXPECT_EQ(bytes[i].GetUint64(), block->SerializedBlockSize) << "block " << first + i;
+    EXPECT_EQ(blocks[i].GetUint(), 1u);
+  }
+
+  // The whole chain has more blocks than that: hours
+  CChainStats::CRange wide;
+  ASSERT_EQ(CChainStats::chainRange(*table.get(), 0, std::nullopt, std::nullopt, std::nullopt, wide), "");
+  EXPECT_FALSE(wide.Blocks);
+  EXPECT_EQ(wide.Step, CChainStats::HourSeconds);
+}
+
+// By heights: the blocks of [from, to) exactly, ties of time or not
+TEST(ChainStats, BlockPointsByHeight)
+{
+  CChain chain(8);
+  chain.extend(3000);
+  CChainStats stats;
+  CChainStats::CSnapshotRef table = stats.current(chain.Index, chain.Params);
+
+  CChainStats::CRange range;
+  ASSERT_EQ(CChainStats::blockRange(*table.get(), 1234, 1734, range), "");
+  xmstream stream;
+  CChainStats::writeChain(stream, chain.Index, *table.get(), range, chain.Params);
+  rapidjson::Document reply;
+  reply.Parse(static_cast<const char*>(stream.data()), stream.sizeOf());
+  ASSERT_FALSE(reply.HasParseError());
+
+  uint64_t bytesBefore = 0;
+  uint32_t timeBefore = 0;
+  for (uint32_t height = 0; height < 1234; height++) {
+    bytesBefore += chain.Index.indexByHeight(height)->SerializedBlockSize;
+    timeBefore = std::max(timeBefore, chain.Index.indexByHeight(height)->Header.Time);
+  }
+  EXPECT_TRUE(reply["by_height"].GetBool());
+  EXPECT_EQ(reply["first_height"].GetUint(), 1234u);
+  EXPECT_EQ(reply["size_before"].GetUint64(), bytesBefore);
+  EXPECT_EQ(reply["time_before"].GetUint(), timeBefore);
+  ASSERT_EQ(reply["count"].GetUint(), 500u);
+  for (uint32_t i = 0; i < 500; i++) {
+    const BlockIndex *block = chain.Index.indexByHeight(1234 + i);
+    EXPECT_EQ(reply["time"][i].GetUint(), block->Header.Time);
+    EXPECT_EQ(reply["bytes"][i].GetUint64(), block->SerializedBlockSize);
+  }
+
+  CChainStats::CRange tooMany;
+  EXPECT_NE(CChainStats::blockRange(*table.get(), 0, CChainStats::MaxBlockPoints + 1, tooMany), "");
 }
