@@ -31,6 +31,35 @@ static inline void addNonce(JSON::Object &object, const T &nonce)
     object.addString("nonce", nonce.getHexLE());
 }
 
+// What a transaction did to the address: "in" when none of its inputs is the address's, else
+// "out" when any output goes elsewhere (one without an address counts as elsewhere), else "self"
+static const char *addressTxDirection(const BC::Script::CAddress &address,
+                                      const BC::Proto::CTransaction &tx,
+                                      const BC::Proto::CTxLinkedOutputs &txOutputs,
+                                      bool isCoinbase)
+{
+  bool spends = false;
+  if (!isCoinbase) {
+    for (const auto &linkedTxin: txOutputs.TxIn) {
+      BC::Script::CAddress inputAddress;
+      if (BC::Script::extractAddress(*(const BC::Script::CUnspentOutputInfo*)linkedTxin.data(), inputAddress) &&
+          inputAddress == address) {
+        spends = true;
+        break;
+      }
+    }
+  }
+  if (!spends)
+    return "in";
+
+  for (const auto &txOut: tx.TxOut) {
+    BC::Script::CAddress outputAddress;
+    if (!BC::Script::extractAddress(txOut, outputAddress) || !(outputAddress == address))
+      return "out";
+  }
+  return "self";
+}
+
 namespace BC {
 namespace Network {
 
@@ -286,11 +315,13 @@ void BC::Network::HttpApiConnection::onAddressesTxs(rapidjson::Document &request
       count = pagination.limit;
   }
 
+  // balance_change is an item's balance minus the one before it: a page that does not start
+  // the history reads one item more, below its first
+  const size_t below = from > 0 ? 1 : 0;
   DB::CQueryAddrHistory history;
   if (count)
-    Storage_->AddrHistoryDb_->queryAddrHistory(addressHash, from, count, history);
-
-  const BC::Common::BlockIndex *best = BlockIndex_.best();
+    Storage_->AddrHistoryDb_->queryAddrHistory(addressHash, from - below, count + below, history);
+  const size_t shown = history.Items.size() > below ? history.Items.size() - below : 0;
 
   xmstream stream;
   reply200(stream);
@@ -302,9 +333,11 @@ void BC::Network::HttpApiConnection::onAddressesTxs(rapidjson::Document &request
     reply.addField("items");
     {
       JSON::Array itemsArray(stream);
-      for (size_t i = 0; i < history.Items.size(); i++) {
+      for (size_t i = 0; i < shown; i++) {
         // Descending order shows the newest transaction first
-        const auto &item = history.Items[isAscending ? i : history.Items.size() - 1 - i];
+        const size_t k = below + (isAscending ? i : shown - 1 - i);
+        const auto &item = history.Items[k];
+        const BC::Proto::BalanceType before = k ? history.Items[k - 1].Aggregate : BC::Proto::BalanceType{};
 
         // The element itself says which block paid the address, so a BIP30 repeat
         // needs no special case: both of its inclusions are elements of this history
@@ -320,8 +353,13 @@ void BC::Network::HttpApiConnection::onAddressesTxs(rapidjson::Document &request
           return;
         }
 
+        const bool isCoinbase = queryResult.TxNum == 0;
         itemsArray.addField();
-        serializeTx(stream, queryResult.Tx, queryResult.LinkedOutputs, index, queryResult.TxNum == 0, best->Height - index->Height + 1, &item.Aggregate);
+        JSON::Object txObject(stream);
+        serializeTxSummary(txObject, queryResult.Tx.getTxId(), queryResult.Tx, queryResult.LinkedOutputs, index, isCoinbase, item.TxSpan.Size);
+        txObject.addString("balance_change", FormatMoney(BC::Proto::BalanceType(item.Aggregate - before), BC::Configuration::RationalPartSize));
+        txObject.addString("balance_after", FormatMoney(item.Aggregate, BC::Configuration::RationalPartSize));
+        txObject.addString("direction", addressTxDirection(addressHash, queryResult.Tx, queryResult.LinkedOutputs, isCoinbase));
       }
     }
 
@@ -570,9 +608,14 @@ void BC::Network::HttpApiConnection::onBlocksTxs(rapidjson::Document &request)
     return;
   }
 
-  const BC::Common::BlockIndex *best = BlockIndex_.best();
   const BC::Proto::CBlock &block = *object.get()->block();
   const BC::Proto::CBlockLinkedOutputs &blockOutputs = object.get()->linkedOutputs();
+  // Every block object carries the txids and the byte layout of its transactions
+  const BC::Proto::CBlockValidationData &validation = object.get()->validationDataConst();
+  if (validation.TxIds.size() != block.Vtx.size() || validation.TxLayout.size() != block.Vtx.size()) {
+    replyWithError("DATABASE_CORRUPTED", "", "" ,"");
+    return;
+  }
 
   xmstream stream;
   reply200(stream);
@@ -594,10 +637,9 @@ void BC::Network::HttpApiConnection::onBlocksTxs(rapidjson::Document &request)
       JSON::Array itemsArray(stream);
 
       for (size_t i = pagination.offset; i < block.Vtx.size() && i - pagination.offset < pagination.limit; i++) {
-        const BC::Proto::CTransaction &tx = block.Vtx[i];
-        const BC::Proto::CTxLinkedOutputs &txOutputs = blockOutputs.Tx[i];
         itemsArray.addField();
-        serializeTx(stream, tx, txOutputs, index, i == 0, best->Height - index->Height + 1);
+        JSON::Object txObject(stream);
+        serializeTxSummary(txObject, validation.TxIds[i], block.Vtx[i], blockOutputs.Tx[i], index, i == 0, validation.TxLayout[i].Size);
       }
     }
 
@@ -725,7 +767,10 @@ void BC::Network::HttpApiConnection::onMempoolTxs(rapidjson::Document &request)
         if (!snapshot.visible(record))
           continue;
         txs.addField();
-        serializeMempoolTx(stream, record);
+        {
+          JSON::Object txObject(stream);
+          serializeMempoolTxSummary(txObject, record);
+        }
         last = record.Body->Sequence;
         count++;
       }
@@ -1290,8 +1335,7 @@ void BC::Network::HttpApiConnection::serializeTx(xmstream &stream,
                                                  const BC::Proto::CTxLinkedOutputs &txOutputs,
                                                  const BC::Common::BlockIndex *index,
                                                  bool isCoinbase,
-                                                 uint64_t confirmations,
-                                                 const BC::Proto::BalanceType *balanceAfter)
+                                                 uint64_t confirmations)
 {
   JSON::Object txObject(stream);
 
@@ -1329,9 +1373,6 @@ void BC::Network::HttpApiConnection::serializeTx(xmstream &stream,
   txObject.addString("value_in", FormatMoney(valueIn, BC::Configuration::RationalPartSize));
   txObject.addString("value_out", FormatMoney(valueOut, BC::Configuration::RationalPartSize));
   txObject.addString("fee", FormatMoney(fee, BC::Configuration::RationalPartSize));
-  // Set for the addresses/txs context only: the address balance right after this tx
-  if (balanceAfter)
-    txObject.addString("balance_after", FormatMoney(*balanceAfter, BC::Configuration::RationalPartSize));
 
   // Only a BIP30 repeat has more than one place in the chain: the same transaction
   // sits in two blocks, and the coins of the earlier copy are dead - the later one
@@ -1430,6 +1471,56 @@ void BC::Network::HttpApiConnection::serializeTx(xmstream &stream,
       }
     }
   }
+}
+
+void BC::Network::HttpApiConnection::serializeTxSummary(JSON::Object &txObject,
+                                                        const BC::Proto::TxHashTy &txid,
+                                                        const BC::Proto::CTransaction &tx,
+                                                        const BC::Proto::CTxLinkedOutputs &txOutputs,
+                                                        const BC::Common::BlockIndex *index,
+                                                        bool isCoinbase,
+                                                        uint32_t sizeBytes)
+{
+  int64_t valueOut = 0;
+  for (const auto &txOut: tx.TxOut)
+    valueOut += txOut.Value;
+
+  txObject.addString("txid", txid.getHexLE());
+  txObject.addInt("block_height", index->Height);
+  txObject.addInt("timestamp", index->Header.Time);
+  txObject.addInt("size_bytes", sizeBytes);
+  txObject.addInt("input_count", tx.TxIn.size());
+  txObject.addInt("output_count", tx.TxOut.size());
+  txObject.addString("value_out", FormatMoney(valueOut, BC::Configuration::RationalPartSize));
+  if (!isCoinbase) {
+    int64_t valueIn = 0;
+    for (const auto &linkedTxin: txOutputs.TxIn)
+      valueIn += ((const BC::Script::CUnspentOutputInfo*)linkedTxin.data())->Value;
+    txObject.addString("fee", FormatMoney(valueIn - valueOut, BC::Configuration::RationalPartSize));
+  } else {
+    txObject.addNull("fee");
+  }
+  txObject.addBoolean("coinbase", isCoinbase);
+}
+
+void BC::Network::HttpApiConnection::serializeMempoolTxSummary(JSON::Object &txObject, const BC::Mempool::CRecord &record)
+{
+  const BC::Mempool::CTxBody &body = *record.Body;
+  const BC::Proto::CTransaction &tx = *body.Tx;
+  int64_t valueOut = 0;
+  for (const auto &txOut: tx.TxOut)
+    valueOut += txOut.Value;
+
+  txObject.addString("txid", body.TxId.getHexLE());
+  txObject.addNull("block_height");
+  txObject.addInt("timestamp", body.Time);
+  txObject.addInt("size_bytes", body.Size);
+  txObject.addInt("vsize", body.VSize);
+  txObject.addInt("input_count", tx.TxIn.size());
+  txObject.addInt("output_count", tx.TxOut.size());
+  txObject.addString("value_out", FormatMoney(valueOut, BC::Configuration::RationalPartSize));
+  txObject.addString("fee", FormatMoney(body.Fee, BC::Configuration::RationalPartSize));
+  txObject.addBoolean("coinbase", false);
 }
 
 // What a mempool body knows: the inputs without the values and addresses of what they spend
