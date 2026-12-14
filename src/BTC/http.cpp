@@ -85,6 +85,21 @@ int BC::Network::HttpApiConnection::onParse(HttpRequestComponent *component)
       Context.Method = component->method;
       break;
     }
+    case httpRequestDtVersion : {
+      Context.KeepAlive = component->version.majorVersion == 1 && component->version.minorVersion >= 1;
+      break;
+    }
+    case httpRequestDtHeaderEntry : {
+      if (component->header.entryType == hhConnection) {
+        std::string value(component->header.stringValue.data, component->header.stringValue.size);
+        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
+        if (value.find("close") != std::string::npos)
+          Context.KeepAlive = false;
+        else if (value.find("keep-alive") != std::string::npos)
+          Context.KeepAlive = true;
+      }
+      break;
+    }
     case httpRequestDtUriPathElement : {
       if (!Context.Path.empty())
         Context.Path.push_back('/');
@@ -96,53 +111,10 @@ int BC::Network::HttpApiConnection::onParse(HttpRequestComponent *component)
       break;
     }
     case httpRequestDtDataLast : {
-      // Response here
-      // Append last request data
+      // The reply goes out after the parser returns (onRead): its write may complete on another
+      // thread, which starts the next request of a kept connection
       Context.Request.append(component->data.data, component->data.data + component->data.size);
-
-      // Search function
-      // All functions uses POST method
-      auto It = FunctionNameMap_.find(Context.Path);
-      if (It == FunctionNameMap_.end() || Context.Method != hmPost) {
-        reply404();
-        return 0;
-      }
-      Context.Function = It->second;
-
-      // Parse request (must be object)
-      rapidjson::Document document;
-      document.Parse(!Context.Request.empty() ? Context.Request.c_str() : "{}");
-      if (document.HasParseError() || !document.IsObject()) {
-        replyWithError("INVALID_JSON", "", "", "");
-        return 1;
-      }
-
-      switch (Context.Function) {
-        case fnAddressesInfo: onAddressesInfo(document); break;
-        case fnAddressesTxs : onAddressesTxs(document); break;
-        case fnAddressesUtxo : onAddressesUtxo(document); break;
-        case fnBlocksByHash : onBlocksByHash(document); break;
-        case fnBlocksByHeight : onBlocksByHeight(document); break;
-        case fnBlocksLatest : onBlocksLatest(document); break;
-        case fnBlocksList : onBlocksList(document); break;
-        case fnBlocksRaw : onBlocksRaw(document); break;
-        case fnBlocksTxs : onBlocksTxs(document); break;
-        case fnMempoolSummary : onMempoolSummary(document); break;
-        case fnMempoolTxs : onMempoolTxs(document); break;
-        case fnSearch : onSearch(document); break;
-        case fnStatsChain : onStatsChain(document); break;
-        case fnStatsRichList : onStatsRichList(document); break;
-        case fnSystemHealth : onSystemHealth(document); break;
-        case fnSystemSummary : onSystemSummary(document); break;
-        case fnTxsByBlockHash : onTxsByBlockHash(document); break;
-        case fnTxsByBlockHeight : onTxsByBlockHeight(document); break;
-        case fnTxsByTxid : onTxsByTxid(document); break;
-        case fnTxsLatest : onTxsLatest(document); break;
-        case fnTxsRaw : onTxsRaw(document); break;
-        case fnTxsSend : onTxsSend(document); break;
-        default: reply404(); return 1;
-      }
-
+      Context.Complete = true;
       break;
     }
     default :
@@ -150,6 +122,51 @@ int BC::Network::HttpApiConnection::onParse(HttpRequestComponent *component)
   }
 
   return 1;
+}
+
+void BC::Network::HttpApiConnection::handleRequest()
+{
+  // All functions use the POST method
+  auto It = FunctionNameMap_.find(Context.Path);
+  if (It == FunctionNameMap_.end() || Context.Method != hmPost) {
+    reply404();
+    return;
+  }
+  Context.Function = It->second;
+
+  // Parse request (must be object)
+  rapidjson::Document document;
+  document.Parse(!Context.Request.empty() ? Context.Request.c_str() : "{}");
+  if (document.HasParseError() || !document.IsObject()) {
+    replyWithError("INVALID_JSON", "", "", "");
+    return;
+  }
+
+  switch (Context.Function) {
+    case fnAddressesInfo: onAddressesInfo(document); break;
+    case fnAddressesTxs : onAddressesTxs(document); break;
+    case fnAddressesUtxo : onAddressesUtxo(document); break;
+    case fnBlocksByHash : onBlocksByHash(document); break;
+    case fnBlocksByHeight : onBlocksByHeight(document); break;
+    case fnBlocksLatest : onBlocksLatest(document); break;
+    case fnBlocksList : onBlocksList(document); break;
+    case fnBlocksRaw : onBlocksRaw(document); break;
+    case fnBlocksTxs : onBlocksTxs(document); break;
+    case fnMempoolSummary : onMempoolSummary(document); break;
+    case fnMempoolTxs : onMempoolTxs(document); break;
+    case fnSearch : onSearch(document); break;
+    case fnStatsChain : onStatsChain(document); break;
+    case fnStatsRichList : onStatsRichList(document); break;
+    case fnSystemHealth : onSystemHealth(document); break;
+    case fnSystemSummary : onSystemSummary(document); break;
+    case fnTxsByBlockHash : onTxsByBlockHash(document); break;
+    case fnTxsByBlockHeight : onTxsByBlockHeight(document); break;
+    case fnTxsByTxid : onTxsByTxid(document); break;
+    case fnTxsLatest : onTxsLatest(document); break;
+    case fnTxsRaw : onTxsRaw(document); break;
+    case fnTxsSend : onTxsSend(document); break;
+    default: reply404(); break;
+  }
 }
 
 void BC::Network::HttpApiConnection::onAddressesInfo(rapidjson::Document &request)
@@ -1109,7 +1126,13 @@ void BC::Network::HttpApiConnection::onRead(AsyncOpStatus status, size_t bytesRe
 
   switch (httpRequestParse(&ParserState, nullptr, parseCb, this)) {
     case ParserResultOk : {
-      // TODO: check keep-alive
+      // What follows the request is the start of the next one on a kept connection
+      oldDataSize = httpRequestDataRemaining(&ParserState);
+      if (oldDataSize)
+        memmove(buffer, httpRequestDataPtr(&ParserState), oldDataSize);
+      // Last: the reply's write may complete on another thread and go on with this connection
+      if (Context.Complete)
+        handleRequest();
       break;
     }
 
@@ -1117,7 +1140,7 @@ void BC::Network::HttpApiConnection::onRead(AsyncOpStatus status, size_t bytesRe
       // copy 'tail' to begin of buffer
       oldDataSize = httpRequestDataRemaining(&ParserState);
       if (oldDataSize)
-        memcpy(buffer, httpRequestDataPtr(&ParserState), oldDataSize);
+        memmove(buffer, httpRequestDataPtr(&ParserState), oldDataSize);
 
       aioRead(Socket_, buffer+oldDataSize, sizeof(buffer)-oldDataSize, afNone, 0, readCb, this);
       break;
@@ -1137,27 +1160,39 @@ void BC::Network::HttpApiConnection::onRead(AsyncOpStatus status, size_t bytesRe
 
 void BC::Network::HttpApiConnection::onWrite()
 {
-  // TODO: check keep alive
-  socketShutdown(aioObjectSocket(this->Socket_), SOCKET_SHUTDOWN_READWRITE);
-  // The read below lands at the head of the buffer, so nothing is retained in
-  // front of it: the tail of the request just answered is not one
-  oldDataSize = 0;
-  aioRead(Socket_, buffer, sizeof(buffer), afNone, 0, readCb, this);
+  if (!Context.KeepAlive) {
+    socketShutdown(aioObjectSocket(this->Socket_), SOCKET_SHUTDOWN_READWRITE);
+    // The read below lands at the head of the buffer, so nothing is retained in
+    // front of it: the tail of the request just answered is not one
+    oldDataSize = 0;
+    aioRead(Socket_, buffer, sizeof(buffer), afNone, 0, readCb, this);
+    return;
+  }
+
+  // The next request: a pipelined one already waits at the head of the buffer
+  Context = CContext();
+  httpRequestParserInit(&ParserState);
+  if (oldDataSize)
+    onRead(aosSuccess, 0);
+  else
+    aioRead(Socket_, buffer, sizeof(buffer), afNone, 0, readCb, this);
 }
 
 void BC::Network::HttpApiConnection::reply200(xmstream &stream)
 {
-  const char reply200[] = "HTTP/1.1 200 OK\r\nServer: bcnode\r\nTransfer-Encoding: chunked\r\n\r\n";
+  const char reply200[] = "HTTP/1.1 200 OK\r\nServer: bcnode\r\nTransfer-Encoding: chunked\r\n";
   stream.write(reply200, sizeof(reply200)-1);
+  stream.write(Context.KeepAlive ? "\r\n" : "Connection: close\r\n\r\n");
 }
 
 void BC::Network::HttpApiConnection::reply404()
 {
-  const char reply404[] = "HTTP/1.1 404 Not Found\r\nServer: bcnode\r\nTransfer-Encoding: chunked\r\n\r\n";
+  const char reply404[] = "HTTP/1.1 404 Not Found\r\nServer: bcnode\r\nTransfer-Encoding: chunked\r\n";
   const char html[] = "<html><head><title>Not Found</title></head><body><h1>404 Not Found</h1></body></html>";
 
   SmallStream<4096> stream;
   stream.write(reply404, sizeof(reply404)-1);
+  stream.write(Context.KeepAlive ? "\r\n" : "Connection: close\r\n\r\n");
 
   size_t offset = startChunk(stream);
   stream.write(html);
@@ -1466,7 +1501,7 @@ void BC::Network::HttpApiConnection::finishChunk(xmstream &stream, size_t offset
   char finishData[] = "\r\n0\r\n\r\n";
   snprintf(hex, sizeof(hex), "%08x", static_cast<unsigned>(stream.offsetOf() - offset - 10));
   memcpy(stream.data<uint8_t>() + offset, hex, 8);
-  stream.write(finishData, sizeof(finishData));
+  stream.write(finishData, sizeof(finishData) - 1);
 }
 
 // HttpApiNode

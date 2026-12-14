@@ -76,11 +76,14 @@ private:
   std::atomic<unsigned> Deleted_ = 0;
 
   // RPC context
-  struct {
+  struct CContext {
     int Method = hmUnknown;
     FunctionTy Function = fnUnknown;
     std::string Path;
     std::string Request;
+    // HTTP/1.1 keeps the connection unless the client asks to close it; HTTP/1.0 only on request
+    bool KeepAlive = false;
+    bool Complete = false;
   } Context;
 
   static void socketDestructorCb(aioObjectRoot*, void *arg);
@@ -100,6 +103,7 @@ public:
   void start();
   int onParse(HttpRequestComponent *component);
   void onRead(AsyncOpStatus status, size_t size);
+  void handleRequest();
   void onWrite();
 
   // Functions
