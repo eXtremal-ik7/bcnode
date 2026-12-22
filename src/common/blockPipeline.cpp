@@ -159,9 +159,12 @@ void CBlockPipeline::submitReplaySegment(std::unique_ptr<CSegment> segment)
 
 bool CBlockPipeline::throttled() const
 {
-  return Storage_->utxodb().pipelineFull() ||
-         Storage_->archive().pipelineFull() ||
-         Storage_->cache().size() >= Params_.PreparedSizeLimit;
+  return databasesFull() || Storage_->cache().size() >= Params_.PreparedSizeLimit;
+}
+
+bool CBlockPipeline::databasesFull() const
+{
+  return Storage_->utxodb().pipelineFull() || Storage_->archive().pipelineFull();
 }
 
 void CBlockPipeline::waitAll()

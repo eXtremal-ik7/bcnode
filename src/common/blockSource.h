@@ -87,6 +87,8 @@ private:
   BC::Common::BlockIndex *ProgressLastKnown_ = nullptr;
   uint32_t ProgressBestHeight_ = 0;
   size_t ProgressQueueSize_ = 0;
+  // Lost blocks were asked again at the last stall and nothing has moved since
+  bool StallRetried_ = false;
 
 private:
   void processTask(Task *task);
@@ -117,10 +119,19 @@ public:
   bool downloadFinished();
 
   // Nothing times out an idle source by itself: a hole in the headers (a dropped message) or a peer
-  // that went quiet leaves it neither finished nor moving. Whoever calls this releases such a source.
-  // A busy pipeline is progress: a segment heavy with signatures connects for over a minute, and the
-  // full block cache stops the downloads all that time
-  bool stalled(uint32_t bestHeight, bool pipelineBusy, std::chrono::time_point<std::chrono::steady_clock> now);
+  // that went quiet leaves it neither finished nor moving. With the headers done the blocks not
+  // received are asked again first (RetryBlocks); a source still standing after that, or with the
+  // headers not done, is to be released by the caller (Restart). A busy pipeline is progress: a
+  // segment heavy with signatures connects for over a minute, the databases behind hold downloads
+  enum class EStall {
+    None,
+    RetryBlocks,
+    Restart
+  };
+  EStall stalled(uint32_t bestHeight,
+                 bool pipelineBusy,
+                 BC::Common::BlockIndex *frontier,
+                 std::chrono::time_point<std::chrono::steady_clock> now);
 
   void enqueue(std::vector<BC::Common::BlockIndex*> &&indexes,
                BC::Common::BlockIndex *prev, bool counted);

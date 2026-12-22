@@ -147,6 +147,8 @@ public:
 
   // Whether to hold on: a database or the cache of decoded blocks is over its limit
   bool throttled() const;
+  // The databases alone: they always drain, the cache may wait for a block not yet asked for
+  bool databasesFull() const;
   // Returns when nothing waits to be handled and nothing is in work: all that was submitted is
   // connected, except a tail the sync mode holds for more
   void waitAll();

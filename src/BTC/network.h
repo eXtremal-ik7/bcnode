@@ -153,7 +153,7 @@ private:
   static void eventDestructorCb(aioUserEvent*, void *arg);
   static void blockDownloadCb(aioUserEvent*, void *arg);
   static void pingEventCb(aioUserEvent*, void *arg);
-  static void servedBlockSentCb(AsyncOpStatus, BTCSocket*, void *arg);
+  static void uploadSentCb(AsyncOpStatus, BTCSocket*, void *arg);
 
   static void onConnectCb(AsyncOpStatus status, aioObject*, void *arg) { static_cast<Peer*>(arg)->onConnect(status); }
   static void onMessageCb(AsyncOpStatus status, BTCSocket*, char*, xmstream*, void *arg) { static_cast<Peer*>(arg)->onMessage(status); }
@@ -169,6 +169,8 @@ private:
   void onHeaders(BC::Proto::CMessageHeaders &getheaders, HeadersMessageToken &&token);
   void onGetBlocks(BC::Proto::CMessageGetBlocks &getblocks);
   void onGetData(BC::Proto::CMessageGetData &getdata);
+  void uploadInventory(const BC::Proto::CInventoryVector *begin, const BC::Proto::CInventoryVector *end);
+  void resumeUpload();
   void onGetHeaders(BC::Proto::CMessageGetHeaders &getheaders);
   void onPing(BC::Proto::CMessagePing &ping);
   void onPong(BC::Proto::CMessagePong &pong);
@@ -236,7 +238,7 @@ private:
   // The first protocol version with feefilter (BIP133)
   static constexpr uint32_t FeeFilterVersion = 70013;
   // Blocks sent on the peer's request and not yet taken by its socket
-  static constexpr size_t MaxServedQueuedBytes = Limit;
+  static constexpr size_t MaxUploadQueuedBytes = Limit;
 
   template<typename T, size_t size> T avg(const std::array<T, size> &data, unsigned currentIdx, T defaultValue) const {
     T sum = 0;
@@ -304,11 +306,20 @@ private:
   size_t LastBatchSize_ = 1;
 
   // What asyncio keeps for a peer that reads slower than it asks: the send queue has no bound
-  struct CServedBlock {
+  struct CUploadMessage {
     Peer *Source;
     size_t Size;
   };
-  std::atomic<size_t> ServedQueuedBytes_ = 0;
+  std::atomic<size_t> UploadQueuedBytes_ = 0;
+  // The rest of a getdata met with a full send queue: uploaded when the queue drains. A stack, as
+  // two getdata of one peer may be in work at once
+  struct CPausedGetData {
+    std::vector<BC::Proto::CInventoryVector> Inventory;
+    CPausedGetData *Next;
+  };
+  std::atomic<CPausedGetData*> PausedGetData_ = nullptr;
+  // Entries put aside, the stack is bounded by them
+  std::atomic<size_t> PausedInventory_ = 0;
 
   // Statistics area
   unsigned DownloadTimesIdx_ = 0;
@@ -457,6 +468,8 @@ private:
   unsigned OutgoingConnectionsLimit_;
   unsigned IncomingConnectionsLimit_;
   bool MempoolEnabled_ = false;
+  // Set by Sync() once in a run
+  bool SyncFinished_ = false;
   tbb::concurrent_unordered_map<HostAddress, AtomicPeerPtr*, HostAddressCompare, HostAddressEqual> Peers;
 
   aioObject *bcNodeSocket = nullptr;
@@ -579,6 +592,8 @@ public:
             bool downloadFinished);
   void Sync(std::vector<BC::Proto::BlockHashTy> &hashes);
   void setMode(EBlockPipelineMode mode) { Pipeline_->setMode(mode); }
+  // The peer downloads no more: back to the live mode, unless others still do
+  void leaveSyncMode(Peer *source);
 
   // API
   void enumeratePeers(std::function<void(Peer*)> callback) {

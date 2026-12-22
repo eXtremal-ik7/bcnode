@@ -144,7 +144,10 @@ void BlockSource::cancelHeadersMessage()
   Combiner_.call(task, [this](Task *task) { processTask(task); });
 }
 
-bool BlockSource::stalled(uint32_t bestHeight, bool pipelineBusy, std::chrono::time_point<std::chrono::steady_clock> now)
+BlockSource::EStall BlockSource::stalled(uint32_t bestHeight,
+                                        bool pipelineBusy,
+                                        BC::Common::BlockIndex *frontier,
+                                        std::chrono::time_point<std::chrono::steady_clock> now)
 {
   // Chain moved, headers moved or blocks left the queue - all three stand still only if the source
   // does
@@ -156,10 +159,22 @@ bool BlockSource::stalled(uint32_t bestHeight, bool pipelineBusy, std::chrono::t
     ProgressBestHeight_ = bestHeight;
     ProgressLastKnown_ = lastKnown;
     ProgressQueueSize_ = queueSize;
-    return false;
+    StallRetried_ = false;
+    return EStall::None;
   }
 
-  return std::chrono::duration_cast<std::chrono::seconds>(now - ProgressTime_).count() >= StallTimeoutInSeconds;
+  if (std::chrono::duration_cast<std::chrono::seconds>(now - ProgressTime_).count() < StallTimeoutInSeconds)
+    return EStall::None;
+
+  // The known headers stay: only the blocks asked for and lost are asked again, a minute more given
+  if (HeadersFinished_ && !StallRetried_) {
+    StallRetried_ = true;
+    ProgressTime_ = now;
+    processStalledBlocks(frontier);
+    return EStall::RetryBlocks;
+  }
+
+  return EStall::Restart;
 }
 
 bool BlockSource::downloadFinished()

@@ -495,18 +495,14 @@ int main(int argc, char **argv)
     }
   }
 
-  // Both ways in are behind us: the replay for the databases above, and the
-  // reindex that feeds them from the block files. A node that had nothing to
-  // catch up with went through neither, and its new databases still hold what
-  // they put off for one
-  if (!context.Archive.finishInitialBuild()) {
-    context.Pipeline.stop();
-    postQuitOperation(context.MainBase);
-    return 1;
-  }
-
   if (gExitAfterResync) {
+    // No network sync follows to build what an unfinished one has put off
+    const bool built = context.Archive.finishInitialBuild();
     context.Pipeline.stop();
+    if (!built) {
+      postQuitOperation(context.MainBase);
+      return 1;
+    }
     LOG_F(INFO, "Resync done, exiting");
     return 0;
   }

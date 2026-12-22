@@ -188,6 +188,7 @@ private:
 
 class BlockSearcher {
 private:
+  // Adjacent blocks merge into one read up to this size: the caller sees what was read before the next add
   static constexpr unsigned MaxIoSize = 4*1048576;
 
 private:

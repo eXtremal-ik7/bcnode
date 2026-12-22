@@ -26,7 +26,8 @@ enum ActionTy {
   Connect = 0,
   Disconnect,
   WriteData,
-  Drain
+  Drain,
+  FinishSync
 };
 
 struct Task {
@@ -83,14 +84,17 @@ public:
   CAllocationInfo &cache() { return BlockCache; }
   void flush();
 
-  // Compaction in the archive databases is off over a sync from the disk (reindex, startup
-  // catch-up): a file written then spans the whole key range, so merging files as they come
-  // rewrites a base over and over. A download from the network leaves it on: compaction keeps up
-  // with that. The utxo database is read all along the sync and keeps it on: over a pile of
-  // unmerged files every lookup of an old coin goes through all of them
+  // Compaction in the archive databases is off over a sync (reindex, startup catch-up, the first
+  // sync of a run from the network): a file written then spans the whole key range, so merging
+  // files as they come rewrites a base over and over. What is read all along the sync keeps it on,
+  // the utxo database and addrdb with its indexes: over a pile of unmerged files every lookup of
+  // an old key goes through all of them
   void holdCompaction();
   // Starts it again and does not wait for it
   void releaseCompaction();
+  // The sync from the network is over, once in a run: the storage thread starts the compaction and
+  // builds the indexes put off. Blocks that come meanwhile wait in the queue
+  void finishSync();
 
 private:
   static void timerCb(aioUserEvent*, void *arg) { static_cast<Storage*>(arg)->onTimer(); }

@@ -74,7 +74,7 @@ struct CInFlightBatch {
   BC::DB::Archive::CConnectTask Task;
 };
 
-bool dbFinishSync(BC::DB::Storage &storage)
+bool dbFinishSync(BC::DB::Storage &storage, bool buildIndexes)
 {
   BC::DB::Archive &archive = storage.archive();
 
@@ -82,7 +82,7 @@ bool dbFinishSync(BC::DB::Storage &storage)
 
   // Before the compaction wait, so the rows it writes are part of the same debt - and inside
   // the caller's measure, because the archive is not caught up until what it put off is built
-  if (!archive.finishInitialBuild())
+  if (buildIndexes && !archive.finishInitialBuild())
     return false;
 
   // The databases still owe the backend a compaction here, and until it is paid the caller's
@@ -124,6 +124,9 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
       firstNeededHeight = first->Height;
     }
   }
+
+  // Less than the whole chain may be the restart of an unfinished sync: its indexes wait for the end
+  const bool wholeChain = firstNeeded == blockIndex.genesis();
 
   // A database opened empty asks to start at the genesis block, which is in no block file and
   // which no path ever connects - the chain starts above it
@@ -249,7 +252,7 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
 
   LOG_F(INFO, "100%% done");
 
-  if (!dbFinishSync(storage))
+  if (!dbFinishSync(storage, wholeChain))
     return false;
 
   // Same measure the reindex prints: block bytes over the wall time, final waits included

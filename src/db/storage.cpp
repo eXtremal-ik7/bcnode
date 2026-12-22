@@ -225,6 +225,10 @@ void Storage::onQueuePush()
         Archive_->disconnect(task.Index, *object.get()->block(), object.get()->linkedOutputs(), object.get()->validationDataConst(), *BlockIndex_, *BlockDb_);
       } else if (task.Type == Drain) {
         Drained_.release();
+      } else if (task.Type == FinishSync) {
+        releaseCompaction();
+        if (!Archive_->finishInitialBuild())
+          ErrorHandler_();
       } else {
         if (!BlockDb_->writeBlock(task.Index, &needFlush))
           ErrorHandler_();
@@ -267,6 +271,12 @@ void Storage::releaseCompaction()
 {
   LOG_F(INFO, "Sync is over: compaction runs again");
   Archive_->setAutoCompaction(true);
+}
+
+void Storage::finishSync()
+{
+  Queue_.emplace(FinishSync, nullptr);
+  wakeUp();
 }
 
 void Storage::flush()

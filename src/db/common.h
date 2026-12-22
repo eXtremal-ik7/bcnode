@@ -116,7 +116,7 @@ public:
   // off, a speed measured over them counts bytes nobody finished writing
   virtual void settle() = 0;
 
-  // Off over a sync from the disk, see Storage::holdCompaction
+  // Off over a sync, see Storage::holdCompaction
   virtual void setAutoCompaction(bool) {}
 };
 

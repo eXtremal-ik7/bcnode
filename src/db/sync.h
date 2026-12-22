@@ -33,7 +33,7 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
 // How every way of bringing the databases up to date ends, the replay above and the reindex
 // alike: what the databases put off is built and, if the config asks for it, the compaction is
 // waited for - before the caller prints its speed
-bool dbFinishSync(BC::DB::Storage &storage);
+bool dbFinishSync(BC::DB::Storage &storage, bool buildIndexes);
 
 }
 }

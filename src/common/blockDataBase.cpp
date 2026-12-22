@@ -964,7 +964,7 @@ bool reindex(BlockInMemoryIndex &blockIndex,
   LOG_F(INFO, "Best block is %s (%u)", best->Header.GetHash().getHexLE().c_str(), best->Height);
 
   // The same end the replay has, inside the measure below
-  if (!BC::DB::dbFinishSync(storage))
+  if (!BC::DB::dbFinishSync(storage, true))
     return false;
 
   const double elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1116,7 +1116,8 @@ BC::Common::BlockIndex *BlockSearcher::add(BC::Common::BlockIndex *index)
       fileNo = index->FileNo;
       fileOffsetBegin = index->FileOffset;
       fileOffsetCurrent = fileOffsetBegin + index->SerializedBlockSize + 8;
-    } else if (fileNo == index->FileNo && fileOffsetCurrent == index->FileOffset) {
+    } else if (fileNo == index->FileNo && fileOffsetCurrent == index->FileOffset &&
+               fileOffsetCurrent + index->SerializedBlockSize + 8 - fileOffsetBegin <= MaxIoSize) {
       fileOffsetCurrent = index->FileOffset + index->SerializedBlockSize + 8;
     } else {
       fetchPending();

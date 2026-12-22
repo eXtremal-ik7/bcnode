@@ -227,7 +227,14 @@ public:
     // The rows went to the disk past the engine: without this top() reads the snapshot of the
     // flush above and finds no index at all
     this->Engine_.refreshDisk();
+    IndexesReady_.store(true, std::memory_order_release);
     return true;
+  }
+
+  // An index reads the old value of every key flushed: with one the compaction is never held
+  void setAutoCompaction(bool enabled) {
+    if (enabled || ActiveIndexes_.empty())
+      CKvStore<CKey>::setAutoCompaction(enabled);
   }
 
   // The deferred indexes of one shard: families, rows, then the marker
@@ -295,8 +302,24 @@ public:
 
     // Indexes of a database built from nothing wait for the catch-up: a rank
     // row kept block by block costs four writes against one, and one scan at
-    // the end gives the same rows. Until "xcfg" they look never built
-    if (this->FreshAtOpen_ && !ActiveIndexes_.empty()) {
+    // the end gives the same rows. Without "xcfg" the catch-up has not ended yet, whatever the
+    // number of restarts. A shard that has it was built before a crash and goes stale from here
+    bool unfinished = this->FreshAtOpen_;
+    for (const auto &storage: this->OnDiskStorage_) {
+      std::string storedCfg;
+      unfinished |= !storage->Get(rocksdb::ReadOptions(), rocksdb::Slice("xcfg"), &storedCfg).ok();
+    }
+    if (unfinished && !ActiveIndexes_.empty()) {
+      for (size_t shardIndex = 0; shardIndex < this->BaseCfg_.ShardsNum; shardIndex++) {
+        if (!this->OnDiskStorage_[shardIndex]->Delete(rocksdb::WriteOptions(), rocksdb::Slice("xcfg")).ok())
+          return false;
+        std::vector<std::string> names;
+        this->columnFamilyNames(shardIndex, names);
+        for (const std::string &name: names) {
+          if (isIndexCfName(name) && !this->dropColumnFamily(shardIndex, name))
+            return false;
+        }
+      }
       LOG_F(INFO, "%s: %zu indexes deferred until the initial catch-up is over",
             this->Name_.c_str(), ActiveIndexes_.size());
       DeferredIndexes_.swap(ActiveIndexes_);
@@ -366,6 +389,7 @@ public:
         return false;
     }
 
+    IndexesReady_.store(true, std::memory_order_release);
     return true;
   }
 
@@ -446,6 +470,9 @@ public:
   // row read bounds every key the scan missed, so a layer key outside the
   // selection can only matter if tail + delta reaches the cut
   bool top(const std::string &indexName, size_t offset, size_t limit, std::vector<std::pair<CKey, CValue>> &result) const {
+    // The end of the sync fills the list while the API is running
+    if (!IndexesReady_.load(std::memory_order_acquire))
+      return false;
     const CActiveIndex *active = nullptr;
     for (const auto &index: ActiveIndexes_) {
       if (index.Def.Name == indexName) {
@@ -925,6 +952,8 @@ private:
   // Configured but not maintained yet: the initial catch-up runs without them
   std::vector<CActiveIndex> DeferredIndexes_;
   std::string DeferredCfg_;
+  // ActiveIndexes_ is final and may be read by any thread
+  std::atomic<bool> IndexesReady_ = false;
   CSegmentBuilder SegmentBuilder_;
 };
 

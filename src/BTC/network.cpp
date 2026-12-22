@@ -103,10 +103,23 @@ void Peer::eventDestructorCb(aioUserEvent*, void *arg) { objectDecrementReferenc
 void Peer::blockDownloadCb(aioUserEvent*, void *arg) { static_cast<Peer*>(arg)->ParentNode->Sync(static_cast<Peer*>(arg)); }
 void Peer::pingEventCb(aioUserEvent*, void *arg) { static_cast<Peer*>(arg)->ping(); }
 
-void Peer::servedBlockSentCb(AsyncOpStatus, BTCSocket*, void *arg)
+void Peer::uploadSentCb(AsyncOpStatus status, BTCSocket*, void *arg)
 {
-  std::unique_ptr<CServedBlock> served(static_cast<CServedBlock*>(arg));
-  served->Source->ServedQueuedBytes_.fetch_sub(served->Size, std::memory_order_relaxed);
+  std::unique_ptr<CUploadMessage> message(static_cast<CUploadMessage*>(arg));
+  Peer *peer = message->Source;
+  size_t queued = peer->UploadQueuedBytes_.fetch_sub(message->Size) - message->Size;
+  // A failed send has not drained the queue: the peer is gone, and what was put aside goes with
+  // it. The load pairs with the check in resumeUpload: a rest put aside after it is seen there
+  if (status != aosSuccess || queued > MaxUploadQueuedBytes || !peer->PausedGetData_.load())
+    return;
+
+  bool heavyOperation = false;
+  bool heavyOperationStarted = false;
+  if (peer->startHeavyOperation(&heavyOperation, &heavyOperationStarted))
+    peer->resumeUpload();
+  else
+    MessageQueue_.push(new InternalMessage(peer, MessageTy::getdata, nullptr, 0, 0));
+  peer->finishHeavyOperation(heavyOperation);
 }
 
 
@@ -185,6 +198,11 @@ Peer::Peer(BlockInMemoryIndex &blockIndex,
 
 Peer::~Peer()
 {
+  for (CPausedGetData *paused = PausedGetData_.load(); paused; ) {
+    std::unique_ptr<CPausedGetData> current(paused);
+    paused = paused->Next;
+  }
+
   std::vector<BC::Proto::BlockHashTy> hashes;
   uint32_t sub = 0x10;
   bool downloadActive = (blockDownloading.fetch_add(sub) & 0xF) == 2;
@@ -195,7 +213,7 @@ Peer::~Peer()
 
   blockDownloading.fetch_sub(sub);
   if (downloadActive)
-    ParentNode->setMode(EBlockPipelineMode::Live);
+    ParentNode->leaveSyncMode(this);
   if (!hashes.empty())
     ParentNode->Sync(hashes);
 }
@@ -443,7 +461,11 @@ void Peer::processMessageQueue()
         peer->onGetBlocks(*static_cast<BC::Proto::CMessageGetBlocks*>(internalMsg->Data));
         break;
       case MessageTy::getdata :
-        peer->onGetData(*static_cast<BC::Proto::CMessageGetData*>(internalMsg->Data));
+        // No message: a paused getdata to go on with
+        if (internalMsg->Data)
+          peer->onGetData(*static_cast<BC::Proto::CMessageGetData*>(internalMsg->Data));
+        else
+          peer->resumeUpload();
         break;
 
       // Special handlers
@@ -605,9 +627,32 @@ void Peer::onGetData(BC::Proto::CMessageGetData &getdata)
     return;
   }
 
+  uploadInventory(getdata.Inventory.data(), getdata.Inventory.data() + getdata.Inventory.size());
+  resumeUpload();
+}
+
+void Peer::resumeUpload()
+{
+  // Each pass takes the whole stack; what meets a full queue again goes back to it, and the send
+  // callbacks of that queue resume it
+  while (UploadQueuedBytes_.load() <= MaxUploadQueuedBytes) {
+    CPausedGetData *paused = PausedGetData_.exchange(nullptr);
+    if (!paused)
+      break;
+    while (paused) {
+      std::unique_ptr<CPausedGetData> current(paused);
+      paused = paused->Next;
+      PausedInventory_.fetch_sub(current->Inventory.size());
+      uploadInventory(current->Inventory.data(), current->Inventory.data() + current->Inventory.size());
+    }
+  }
+}
+
+void Peer::uploadInventory(const BC::Proto::CInventoryVector *begin, const BC::Proto::CInventoryVector *end)
+{
   auto handler = [this](void *data, size_t size) {
-    ServedQueuedBytes_.fetch_add(size, std::memory_order_relaxed);
-    sendMessage(MessageTy::block, data, size, servedBlockSentCb, new CServedBlock{this, size});
+    UploadQueuedBytes_.fetch_add(size, std::memory_order_relaxed);
+    sendMessage(MessageTy::block, data, size, uploadSentCb, new CUploadMessage{this, size});
   };
 
   // Transactions come from the published mempool, the writer has no part in it. One that was
@@ -616,12 +661,27 @@ void Peer::onGetData(BC::Proto::CMessageGetData &getdata)
   BC::Proto::CMessageInv notFound;
   size_t transactions = 0;
   bool blocksRequested = false;
+  bool paused = false;
   {
     BlockSearcher searcher(Storage_.blockDb(), handler, [this](){ postQuitOperation(Base); });
-    for (const auto &inv: getdata.Inventory) {
-      // The rest of the request is dropped: the peer does not read what it has asked for already
-      if (ServedQueuedBytes_.load(std::memory_order_relaxed) > MaxServedQueuedBytes)
+    for (const BC::Proto::CInventoryVector *it = begin; it != end; ++it) {
+      const auto &inv = *it;
+      // Nothing is uploaded to a removed peer: its sends fail at once and never fill the queue
+      if (deleted())
         break;
+      // The peer has not read what it asked for already: the rest waits for the queue to drain.
+      // Beyond one full message put aside it is dropped: a peer that reads has no such backlog
+      if (UploadQueuedBytes_.load() > MaxUploadQueuedBytes) {
+        const size_t restSize = end - it;
+        if (PausedInventory_.fetch_add(restSize) + restSize <= MaxInventorySize) {
+          CPausedGetData *rest = new CPausedGetData{std::vector<BC::Proto::CInventoryVector>(it, end), PausedGetData_.load()};
+          while (!PausedGetData_.compare_exchange_weak(rest->Next, rest)) {}
+        } else {
+          PausedInventory_.fetch_sub(restSize);
+        }
+        paused = true;
+        break;
+      }
       if (inv.Type == BC::Proto::CInventoryVector::MSG_BLOCK || inv.Type == BC::Proto::CInventoryVector::MSG_WITNESS_BLOCK) {
         // TODO: don't send witness data on MSG_BLOCK request
         searcher.add(BlockIndex_, inv.Hash);
@@ -634,8 +694,8 @@ void Peer::onGetData(BC::Proto::CMessageGetData &getdata)
         }
         xmstream stream(record->Body->Size + 16);
         serializeTransaction(stream, *record->Body->Tx, inv.Type == BC::Proto::CInventoryVector::MSG_WITNESS_TX);
-        ServedQueuedBytes_.fetch_add(stream.sizeOf(), std::memory_order_relaxed);
-        sendMessage(MessageTy::tx, stream.data(), stream.sizeOf(), servedBlockSentCb, new CServedBlock{this, stream.sizeOf()});
+        UploadQueuedBytes_.fetch_add(stream.sizeOf(), std::memory_order_relaxed);
+        sendMessage(MessageTy::tx, stream.data(), stream.sizeOf(), uploadSentCb, new CUploadMessage{this, stream.sizeOf()});
         transactions++;
       } else {
         // Other data types not supported now
@@ -651,7 +711,7 @@ void Peer::onGetData(BC::Proto::CMessageGetData &getdata)
   if (transactions || !notFound.Inventory.empty())
     ParentNode->txRelay().served(transactions, notFound.Inventory.size());
 
-  if (blocksRequested && ProtocolVersion == 70001) {
+  if (blocksRequested && !paused && ProtocolVersion == 70001) {
     SmallStream<16384> stream;
     BC::Proto::CMessageInv inv;
     inv.Inventory.resize(1);
@@ -829,7 +889,8 @@ void Peer::onBlockData(void *data, size_t size, size_t memorySize, std::chrono::
   }
 
   // All scheduled handlers enter the sync mode before dropping their in-flight count. Therefore the
-  // handler that observes zero below is also the last one that can precede the final switch to live.
+  // handler that observes zero below is also the last one that can precede the switch to live, made
+  // once the source has nothing more to give.
   if (scheduledBlock)
     ParentNode->setMode(EBlockPipelineMode::Sync);
   bool downloadFinished = (blockDownloading.fetch_sub(sub) - sub) == 0;
@@ -963,7 +1024,7 @@ void Peer::cancelDownloadBlocks()
 {
   // The loop flag only: block handlers in flight keep their counts, and take them back themselves
   blockDownloading.fetch_and(~0xFu);
-  ParentNode->setMode(EBlockPipelineMode::Live);
+  ParentNode->leaveSyncMode(this);
 }
 
 void Peer::ping()
@@ -1124,6 +1185,17 @@ void Node::connectSeedAddresses(std::chrono::time_point<std::chrono::steady_cloc
   }
 }
 
+void Node::leaveSyncMode(Peer *source)
+{
+  // A peer with a download loop, a batch or a block in work comes to the end of it and decides then
+  bool othersDownload = false;
+  enumeratePeers([source, &othersDownload](Peer *peer) {
+    othersDownload |= peer != source && peer->Deleted_.load() == 0 && peer->blockDownloading.load() != 0;
+  });
+  if (!othersDownload)
+    setMode(EBlockPipelineMode::Live);
+}
+
 void Node::RemovePeer(Peer *peer)
 {
   if (peer->Deleted_++ == 0) {
@@ -1143,7 +1215,7 @@ void Node::RemovePeer(Peer *peer)
     // Its batch will not end. The destructor says the same after the last handler, but it runs
     // when the last reference goes, and blocks held for the sync minimum should not wait for that
     if ((peer->blockDownloading.load() & 0xF) == 2)
-      setMode(EBlockPipelineMode::Live);
+      leaveSyncMode(peer);
 
     peer->deleteEvents();
     TxRelay_.peerGone(peer);
@@ -1218,6 +1290,7 @@ void Node::Start()
   if (MempoolEnabled_ && !Mempool_.start(*BlockIndex_, *ChainParams_, *Storage_, Config_, &TxRelay_))
     LOG_F(ERROR, "Mempool is not started");
 
+  Storage_->holdCompaction();
   Sync();
 }
 
@@ -1251,7 +1324,13 @@ void Node::Sync()
     intrusive_ptr<BlockSource> activeSource = BlockSources_.head(0, false, newSourceCreated);
     BlockSource *source = activeSource.get();
     bool restart = false;
-    if (source && source->stalled(best->Height, Pipeline_->busy(), now)) {
+    // Waiting for the databases is progress too: downloads are held until they drain
+    BlockSource::EStall stall = source ?
+      source->stalled(best->Height, Pipeline_->busy() || Pipeline_->databasesFull(), ReceivedFrontier_.load(std::memory_order_acquire), now) :
+      BlockSource::EStall::None;
+    if (stall == BlockSource::EStall::RetryBlocks) {
+      LOG_F(WARNING, "Block source made no progress for a minute, asking for the blocks not received again");
+    } else if (stall == BlockSource::EStall::Restart) {
       LOG_F(WARNING, "Block source made no progress for a minute, restarting headers download");
       restart = true;
     } else if (source && !source->headersDownloadingFinished()) {
@@ -1346,6 +1425,16 @@ void Node::Sync()
   } else {
     if (!hasConnectedPeers)
       interval = 500*1000;
+  }
+
+  // The sync is over once in a run, and a chain that never stands still is no obstacle: what is left
+  // is less than a peer gives for one request of headers
+  if (!SyncFinished_ &&
+      hasConnectedPeers &&
+      !BlockSources_.hasActiveBlockSource() &&
+      peersHeight <= best->Height + Peer::MaxHeadersSize) {
+    SyncFinished_ = true;
+    Storage_->finishSync();
   }
 
   // The mempool switches on once and for good when the node has caught up: nothing to download,
@@ -1520,8 +1609,6 @@ void Node::Sync(Peer *peer,
     operator delete(block);
     operator delete(data);
   }
-  if (scheduledBlock && downloadFinished)
-    Pipeline_->setMode(EBlockPipelineMode::Live);
 
   if (result == EBlockDataResult::Invalid) {
     // Nothing of the block survived and its index is as it was: the peer goes, and what it was
@@ -1529,6 +1616,9 @@ void Node::Sync(Peer *peer,
     LOG_F(ERROR, "%s: block %s %s", peer->Name.c_str(), hash.getHexLE().c_str(),
           unpacked ? "does not match its header" : "can't be unserialized");
     RemovePeer(peer);
+    // The batch ended with this block, so the removal has not seen it
+    if (downloadFinished)
+      leaveSyncMode(peer);
     return;
   }
 
@@ -1538,7 +1628,7 @@ void Node::Sync(Peer *peer,
     peer->noteHeight(attachedHeight);
 
     // Anchor for the stalled-block collector: survives source restarts, so holes below anything
-    // ever received stay requestable during cache overflow. Scheduled blocks only: a relayed tip
+    // ever received stay requestable while downloads are held. Scheduled blocks only: a relayed tip
     // during catch-up sits far above the download window and would turn the walk into the whole chain
     if (scheduledBlock && attachedHeight != std::numeric_limits<uint32_t>::max()) {
       BC::Common::BlockIndex *frontier = ReceivedFrontier_.load(std::memory_order_acquire);
@@ -1563,8 +1653,14 @@ void Node::Sync(Peer *peer,
 
     // The batch is over whatever the pipeline said about its last block: a duplicate delivered
     // by a faster peer first must not kill the download loop. A synced peer has no source
-    if (peer->BlockSource_.get() && peer->startDownloadBlocks())
-      scheduleBlocksDownload(peer);
+    if (peer->BlockSource_.get()) {
+      if (peer->startDownloadBlocks())
+        scheduleBlocksDownload(peer);
+    } else {
+      // The batch outlived its source: no loop is left to end the sync mode it has set. The last
+      // handler of the peer may be that of a block nobody scheduled
+      leaveSyncMode(peer);
+    }
   }
 
   if (result == EBlockDataResult::Accepted) {
@@ -1592,7 +1688,7 @@ void Node::Sync(Peer *peer,
 void Node::Sync(std::vector<BC::Proto::BlockHashTy> &hashes)
 {
   // What a removed peer was asked for and did not send goes back to the front of the download:
-  // left alone, the hole is looked for only when the cache has filled up above it
+  // left alone, the hole is looked for only when the downloads above it are held
   bool newSourceCreated;
   intrusive_ptr<BlockSource> blockSource = BlockSources_.head(0, false, newSourceCreated);
   if (!blockSource.get())
@@ -1762,14 +1858,15 @@ bool Node::scheduleBlocksDownload(Peer *slave)
     }
   }
 
+  // The same limits as for a reindex: what is held past them would only wait in memory. Blocks lost
+  // below are still asked for, the cache may wait for one of them
+  bool throttled = Pipeline_->throttled();
+
   // Calculate coefficient for adjusting batch size
-  bool blockCacheOverflow = Storage_->cache().overflow();
   double coeff = (300.0+slave->averagePing()) / slave->averageDownloadTime();
   // Normalize coefficient
   coeff = std::max(coeff, 0.25);
   coeff = std::min(coeff, 4.0);
-  if (blockCacheOverflow)
-    coeff /= 16.0;
   // Calculate batch size
   size_t batchSize = static_cast<size_t>(slave->LastBatchSize_ * coeff);
   // Normalize batch size
@@ -1777,18 +1874,28 @@ bool Node::scheduleBlocksDownload(Peer *slave)
   batchSize = std::min(batchSize, static_cast<size_t>(1024));
 
   std::vector<BC::Common::BlockIndex*> indexes;
-  if (!blockSource.dequeue(indexes, batchSize, blockCacheOverflow)) {
+  if (!blockSource.dequeue(indexes, batchSize, throttled)) {
     // Block source is empty at this moment
-    if (blockSource.headersDownloadingFinished() || blockCacheOverflow) {
+    if (blockSource.headersDownloadingFinished() || throttled) {
       // Collect stalled blocks
       blockSource.processStalledBlocks(ReceivedFrontier_.load(std::memory_order_acquire));
-      if (!blockSource.dequeue(indexes, batchSize, blockCacheOverflow)) {
-        slave->scheduleBlocksDownload(1*1000000);
+      if (!blockSource.dequeue(indexes, batchSize, throttled)) {
+        // Nothing to ask for and nothing asked is on its way: the source has given all it had. It
+        // ends only with its last block connected, so what the pipeline holds for the sync minimum
+        // has to go on from here
+        if (!throttled) {
+          bool inFlight = false;
+          enumeratePeers([&blockSource, &inFlight](Peer *peer) {
+            inFlight |= peer->BlockSource_.get() == &blockSource && (peer->blockDownloading.load() & 0xF) == 2;
+          });
+          if (!inFlight)
+            Pipeline_->setMode(EBlockPipelineMode::Live);
+        }
+
+        // Held by the limits: look again soon, the databases drain fast
+        slave->scheduleBlocksDownload(throttled ? 100*1000 : 1*1000000);
         return false;
       }
-
-      if (blockCacheOverflow)
-        LOG_F(WARNING, "Block cache overflow, retry download stalled blocks");
     } else {
       // Block source downloads headers too slow, wait it
       slave->scheduleBlocksDownload(5*1000000);
