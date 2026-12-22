@@ -24,6 +24,7 @@ add_bc_unittest(BTC
   bip34Test.cpp
   blockFactsTest.cpp
   chainStatsTest.cpp
+  elementReaderTest.cpp
   fastpathTest.cpp
   interpreterTest.cpp
   interpreterTxTest.cpp

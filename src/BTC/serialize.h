@@ -550,4 +550,52 @@ template<typename T> static inline T *unpack2(xmstream &src, size_t *size, std::
   });
 }
 
+// The elements of a stored vector one at a time, from its count on: a skipped element is walked
+// and nothing of it is built
+template<typename T>
+class CElementReader {
+public:
+  explicit CElementReader(xmstream &src) : Src_(src) {
+    // Not checked against the data left: nothing is allocated by it, and the data may be only the
+    // beginning of the vector
+    unserializeVarSize(Src_, Count_);
+  }
+
+  uint64_t count() const { return Count_; }
+
+  // False when there are fewer elements left or the data is broken
+  bool skip(uint64_t elementsNum) {
+    size_t unused = 0;
+    Reader op(Src_, Status_, &unused);
+    for (; elementsNum && next(); elementsNum--) {
+      T throwaway;
+      op.io(throwaway);
+    }
+    return elementsNum == 0 && !broken();
+  }
+
+  bool read(T &element) {
+    if (!next())
+      return false;
+    Reader op(Src_, Status_);
+    op.io(element);
+    return !broken();
+  }
+
+private:
+  bool broken() const { return Status_.Failed || Src_.eof(); }
+  bool next() {
+    if (broken() || Index_ == Count_)
+      return false;
+    Index_++;
+    return true;
+  }
+
+private:
+  xmstream &Src_;
+  Ser::CIoStatus Status_;
+  uint64_t Count_ = 0;
+  uint64_t Index_ = 0;
+};
+
 }

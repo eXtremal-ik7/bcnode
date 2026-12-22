@@ -46,8 +46,7 @@ bool readTransactionAt(BC::Common::BlockIndex *index,
     return false;
   }
 
-  // Linked outputs are one blob per block, so this one is read whole and indexed
-  BC::Proto::CBlockLinkedOutputs linkedOutputs;
+  // Linked outputs are one blob per block: read whole, and walked up to the transaction
   stream.reset();
   if (!blockDb.linkedOutputsReader().read(index->LinkedOutputsFileNo,
                                           index->LinkedOutputsFileOffset + 4,
@@ -59,15 +58,12 @@ bool readTransactionAt(BC::Common::BlockIndex *index,
 
   stream.seekSet(0);
   // The engine's own form, always in Bitcoin's encoding; see the writer in blockDataBase
-  size_t size = 0;
-  BC::Proto::CBlockLinkedOutputs *unpacked = BTC::unpack2<BC::Proto::CBlockLinkedOutputs>(stream, &size);
-  if (!unpacked) {
+  BTC::CElementReader<BC::Proto::CTxLinkedOutputs> linkedOutputs(stream);
+  if (!linkedOutputs.skip(txIndex) || !linkedOutputs.read(result.LinkedOutputs)) {
     result.DataCorrupted = true;
     return false;
   }
 
-  linkedOutputs.adopt(unpacked, size);
-  result.LinkedOutputs = linkedOutputs.Tx[txIndex];
   return true;
 }
 

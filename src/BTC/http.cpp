@@ -63,6 +63,48 @@ static const char *addressTxDirection(const BC::Script::CAddress &address,
 namespace BC {
 namespace Network {
 
+// The coinbase and the number of transactions, without the rest of the block: out of the block still
+// held in memory, or out of the beginning of the stored one
+static bool readCoinbase(BC::Common::BlockIndex *index, BlockDatabase &blockDb, BC::Proto::CTransaction &coinbase, uint64_t &txCount)
+{
+  if (!index->ready())
+    return false;
+
+  intrusive_ptr<BC::Common::CIndexCacheObject> object(index->Serialized);
+  if (object.get()) {
+    const BC::Proto::CBlock &block = *object.get()->block();
+    coinbase = block.Vtx[0];
+    txCount = block.Vtx.size();
+    return true;
+  }
+
+  if (!index->blockStored())
+    return false;
+
+  // The 8 bytes are the magic and the length in front of every stored block
+  const uint32_t offset = index->FileOffset + 8;
+  SmallStream<8192> stream;
+  auto read = [&](uint32_t size) {
+    stream.reset();
+    if (!blockDb.blockReader().read(index->FileNo, offset, stream.reserve(size), size))
+      return false;
+
+    stream.seekSet(0);
+    BC::Proto::CBlockHeader header;
+    BTC::unserialize(stream, header);
+    if (stream.eof())
+      return false;
+    BTC::CElementReader<BC::Proto::CTransaction> transactions(stream);
+    txCount = transactions.count();
+    return transactions.read(coinbase);
+  };
+
+  // Up to the end of the second page of the file: the disk gives whole pages, and a block begins
+  // anywhere in the first one. The rare coinbase that is longer takes the whole block
+  const uint32_t beginning = std::min<uint32_t>(8192 - offset % 4096, index->SerializedBlockSize);
+  return read(beginning) || (beginning < index->SerializedBlockSize && read(index->SerializedBlockSize));
+}
+
 std::unordered_map<std::string, HttpApiConnection::FunctionTy> HttpApiConnection::FunctionNameMap_ = {
   {"api/v1/addresses/info", fnAddressesInfo},
   {"api/v1/addresses/txs", fnAddressesTxs},
@@ -399,8 +441,9 @@ void BC::Network::HttpApiConnection::onBlocksByHash(rapidjson::Document &request
     return;
   }
 
-  auto object = objectByIndex(index, ChainParams_, *BlockDb_);
-  if (!object.get()) {
+  BC::Proto::CTransaction coinbase;
+  uint64_t txCount;
+  if (!readCoinbase(index, *BlockDb_, coinbase, txCount)) {
     replyWithError("DATABASE_CORRUPTED", "", "" ,"");
     return;
   }
@@ -412,7 +455,7 @@ void BC::Network::HttpApiConnection::onBlocksByHash(rapidjson::Document &request
   {
     JSON::Object reply(stream);
     reply.addField("block");
-    serializeBlock(stream, index, object.get(), hash);
+    serializeBlock(stream, index, coinbase, txCount, hash);
   }
   finishChunk(stream, offset);
   aioWrite(Socket_, stream.data(), stream.sizeOf(), afWaitAll, 0, writeCb, this);
@@ -436,8 +479,9 @@ void BC::Network::HttpApiConnection::onBlocksByHeight(rapidjson::Document &reque
     return;
   }
 
-  auto object = objectByIndex(index, ChainParams_, *BlockDb_);
-  if (!object.get()) {
+  BC::Proto::CTransaction coinbase;
+  uint64_t txCount;
+  if (!readCoinbase(index, *BlockDb_, coinbase, txCount)) {
     replyWithError("DATABASE_CORRUPTED", "", "" ,"");
     return;
   }
@@ -449,7 +493,7 @@ void BC::Network::HttpApiConnection::onBlocksByHeight(rapidjson::Document &reque
   {
     JSON::Object reply(stream);
     reply.addField("block");
-    serializeBlock(stream, index, object.get(), index->Header.GetHash());
+    serializeBlock(stream, index, coinbase, txCount, index->Header.GetHash());
   }
   finishChunk(stream, offset);
   aioWrite(Socket_, stream.data(), stream.sizeOf(), afWaitAll, 0, writeCb, this);
@@ -463,8 +507,9 @@ void BC::Network::HttpApiConnection::onBlocksLatest(rapidjson::Document&)
     return;
   }
 
-  auto object = objectByIndex(index, ChainParams_, *BlockDb_);
-  if (!object.get()) {
+  BC::Proto::CTransaction coinbase;
+  uint64_t txCount;
+  if (!readCoinbase(index, *BlockDb_, coinbase, txCount)) {
     replyWithError("DATABASE_CORRUPTED", "", "" ,"");
     return;
   }
@@ -476,7 +521,7 @@ void BC::Network::HttpApiConnection::onBlocksLatest(rapidjson::Document&)
   {
     JSON::Object reply(stream);
     reply.addField("block");
-    serializeBlock(stream, index, object.get(), index->Header.GetHash());
+    serializeBlock(stream, index, coinbase, txCount, index->Header.GetHash());
   }
   finishChunk(stream, offset);
   aioWrite(Socket_, stream.data(), stream.sizeOf(), afWaitAll, 0, writeCb, this);
@@ -535,14 +580,15 @@ void BC::Network::HttpApiConnection::onBlocksList(rapidjson::Document &request)
       JSON::Array itemsArray(stream);
       uint64_t i = 0;
       while (current && i < pagination.limit) {
-        auto object = objectByIndex(current, ChainParams_, *BlockDb_);
-        if (!object.get()) {
+        BC::Proto::CTransaction coinbase;
+        uint64_t txCount;
+        if (!readCoinbase(current, *BlockDb_, coinbase, txCount)) {
           replyWithError("DATABASE_CORRUPTED", "", "" ,"");
           return;
         }
 
         itemsArray.addField();
-        serializeBlock(stream, current, object.get(), current->Header.GetHash());
+        serializeBlock(stream, current, coinbase, txCount, current->Header.GetHash());
 
         i++;
         current = isAscending ? current->Next : current->Prev;
@@ -602,58 +648,105 @@ void BC::Network::HttpApiConnection::onBlocksTxs(rapidjson::Document &request)
     return;
   }
 
-  auto object = objectByIndex(index, ChainParams_, *BlockDb_);
-  if (!object.get()) {
+  if (!index->ready()) {
     replyWithError("DATABASE_CORRUPTED", "", "" ,"");
     return;
   }
 
-  const BC::Proto::CBlock &block = *object.get()->block();
-  const BC::Proto::CBlockLinkedOutputs &blockOutputs = object.get()->linkedOutputs();
-  // Every block object carries the txids and the byte layout of its transactions
-  const BC::Proto::CBlockValidationData &validation = object.get()->validationDataConst();
-  if (validation.TxIds.size() != block.Vtx.size() || validation.TxLayout.size() != block.Vtx.size()) {
-    replyWithError("DATABASE_CORRUPTED", "", "" ,"");
-    return;
-  }
-
-  xmstream stream;
-  reply200(stream);
-  size_t offset = startChunk(stream);
-
-  {
-    JSON::Object reply(stream);
-    reply.addField("block");
-    {
-      JSON::Object blockObject(stream);
-      blockObject.addString("hash", index->Header.GetHash().getHexLE());
-      blockObject.addInt("height", index->Height);
-      blockObject.addInt("timestamp", index->Header.Time);
-      blockObject.addInt("tx_count", block.Vtx.size());
-    }
-    reply.addField("items");
+  // writeItem(i, txObject) is called for the transactions of the page in order
+  auto writeReply = [&](uint64_t txCount, auto writeItem) {
+    xmstream stream;
+    reply200(stream);
+    size_t offset = startChunk(stream);
 
     {
-      JSON::Array itemsArray(stream);
+      JSON::Object reply(stream);
+      reply.addField("block");
+      {
+        JSON::Object blockObject(stream);
+        blockObject.addString("hash", index->Header.GetHash().getHexLE());
+        blockObject.addInt("height", index->Height);
+        blockObject.addInt("timestamp", index->Header.Time);
+        blockObject.addInt("tx_count", txCount);
+      }
+      reply.addField("items");
 
-      for (size_t i = pagination.offset; i < block.Vtx.size() && i - pagination.offset < pagination.limit; i++) {
-        itemsArray.addField();
-        JSON::Object txObject(stream);
-        serializeTxSummary(txObject, validation.TxIds[i], block.Vtx[i], blockOutputs.Tx[i], index, i == 0, validation.TxLayout[i].Size);
+      {
+        JSON::Array itemsArray(stream);
+        for (uint64_t i = pagination.offset; i < txCount && i - pagination.offset < pagination.limit; i++) {
+          itemsArray.addField();
+          JSON::Object txObject(stream);
+          if (!writeItem(i, txObject)) {
+            replyWithError("DATABASE_CORRUPTED", "", "" ,"");
+            return;
+          }
+        }
+      }
+
+      reply.addField("pagination");
+      {
+        JSON::Object paginationObject(stream);
+        paginationObject.addInt("total", txCount);
+        paginationObject.addInt("limit", pagination.limit);
+        paginationObject.addInt("offset", pagination.offset);
       }
     }
 
-    reply.addField("pagination");
-    {
-      JSON::Object paginationObject(stream);
-      paginationObject.addInt("total", block.Vtx.size());
-      paginationObject.addInt("limit", pagination.limit);
-      paginationObject.addInt("offset", pagination.offset);
+    finishChunk(stream, offset);
+    aioWrite(Socket_, stream.data(), stream.sizeOf(), afWaitAll, 0, writeCb, this);
+  };
+
+  // Still in memory: parsed, with the txids and the byte layout of its transactions
+  intrusive_ptr<BC::Common::CIndexCacheObject> object(index->Serialized);
+  if (object.get()) {
+    const BC::Proto::CBlock &block = *object.get()->block();
+    const BC::Proto::CBlockLinkedOutputs &blockOutputs = object.get()->linkedOutputs();
+    const BC::Proto::CBlockValidationData &validation = object.get()->validationDataConst();
+    if (validation.TxIds.size() != block.Vtx.size() || validation.TxLayout.size() != block.Vtx.size()) {
+      replyWithError("DATABASE_CORRUPTED", "", "" ,"");
+      return;
     }
+
+    writeReply(block.Vtx.size(), [&](uint64_t i, JSON::Object &txObject) {
+      serializeTxSummary(txObject, validation.TxIds[i], block.Vtx[i], blockOutputs.Tx[i], index, i == 0, validation.TxLayout[i].Size);
+      return true;
+    });
+    return;
   }
 
-  finishChunk(stream, offset);
-  aioWrite(Socket_, stream.data(), stream.sizeOf(), afWaitAll, 0, writeCb, this);
+  // Stored: the block and its linked outputs are walked side by side up to the page
+  xmstream blockData;
+  xmstream linkedOutputsData;
+  if (!index->blockStored() || !index->indexStored() ||
+      !BlockDb_->blockReader().read(index->FileNo, index->FileOffset + 8,
+                                    blockData.reserve(index->SerializedBlockSize), index->SerializedBlockSize) ||
+      !BlockDb_->linkedOutputsReader().read(index->LinkedOutputsFileNo, index->LinkedOutputsFileOffset + 4,
+                                            linkedOutputsData.reserve(index->LinkedOutputsSerializedSize), index->LinkedOutputsSerializedSize)) {
+    replyWithError("DATABASE_CORRUPTED", "", "" ,"");
+    return;
+  }
+
+  blockData.seekSet(0);
+  linkedOutputsData.seekSet(0);
+  BC::Proto::CBlockHeader header;
+  BTC::unserialize(blockData, header);
+  BTC::CElementReader<BC::Proto::CTransaction> transactions(blockData);
+  BTC::CElementReader<BC::Proto::CTxLinkedOutputs> linkedOutputs(linkedOutputsData);
+  const uint64_t before = std::min(pagination.offset, transactions.count());
+  if (!transactions.skip(before) || !linkedOutputs.skip(before)) {
+    replyWithError("DATABASE_CORRUPTED", "", "" ,"");
+    return;
+  }
+
+  writeReply(transactions.count(), [&](uint64_t i, JSON::Object &txObject) {
+    BC::Proto::CTransaction tx;
+    BC::Proto::CTxLinkedOutputs txOutputs;
+    const size_t begin = blockData.offsetOf();
+    if (!transactions.read(tx) || !linkedOutputs.read(txOutputs))
+      return false;
+    serializeTxSummary(txObject, tx.getTxId(), tx, txOutputs, index, i == 0, static_cast<uint32_t>(blockData.offsetOf() - begin));
+    return true;
+  });
 }
 
 void BC::Network::HttpApiConnection::onMempoolSummary(rapidjson::Document&)
@@ -1277,7 +1370,8 @@ void BC::Network::HttpApiConnection::replyWithError(const std::string &code,
 
 void BC::Network::HttpApiConnection::serializeBlock(xmstream &stream,
                                                     const BC::Common::BlockIndex *index,
-                                                    const BC::Common::CIndexCacheObject *object,
+                                                    const BC::Proto::CTransaction &coinbase,
+                                                    uint64_t txCount,
                                                     const BC::Proto::BlockHashTy &hash)
 {
   uint32_t bits = xhtobe(index->Header.Bits);
@@ -1302,7 +1396,7 @@ void BC::Network::HttpApiConnection::serializeBlock(xmstream &stream,
   addNonce(blockObject, index->Header.Nonce);
   blockObject.addInt("size_bytes", index->SerializedBlockSize);
   blockObject.addNull("weight");
-  blockObject.addInt("tx_count", object->block()->Vtx.size());
+  blockObject.addInt("tx_count", txCount);
   blockObject.addDouble("difficulty", BC::Common::GetDifficulty(index->Header, ChainParams_));
   if constexpr (CPowAlgos::Count > 1)
     blockObject.addString("pow_algo", CPowAlgos::name(CPowAlgos::of(index->Header)));
@@ -1310,7 +1404,6 @@ void BC::Network::HttpApiConnection::serializeBlock(xmstream &stream,
   blockObject.addInt("confirmations", BlockIndex_.best()->Height - index->Height + 1);
 
   int64_t reward = 0;
-  BC::Proto::CTransaction &coinbase = object->block()->Vtx[0];
   for (const auto &txOut : coinbase.TxOut)
     reward += txOut.Value;
 

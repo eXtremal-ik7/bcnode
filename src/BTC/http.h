@@ -145,7 +145,7 @@ public:
   // transaction: the databases keyed by txid hold one of its two inclusions
   const BTC::Common::CBIP30Repeat *bip30Repeat(const BC::Proto::TxHashTy &txid) const;
 
-  void serializeBlock(xmstream &stream, const BC::Common::BlockIndex *index, const BC::Common::CIndexCacheObject *object, const BC::Proto::BlockHashTy &hash);
+  void serializeBlock(xmstream &stream, const BC::Common::BlockIndex *index, const BC::Proto::CTransaction &coinbase, uint64_t txCount, const BC::Proto::BlockHashTy &hash);
   void serializeTx(xmstream &stream, const BC::Proto::CTransaction &tx, const BC::Proto::CTxLinkedOutputs &txOutputs, const BC::Common::BlockIndex *index, bool isCoinbase, uint64_t confirmations);
   // The short form of a transaction in the lists (block, address, mempool): no inputs and
   // outputs, so no address encoding and no spentdb. The full form is txs/by_txid
