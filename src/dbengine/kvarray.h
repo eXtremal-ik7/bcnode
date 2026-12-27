@@ -56,7 +56,7 @@ private:
 
   struct CChunkKey {
     CKey Key;
-    uint64_t Index;
+    uint32_t Index;
   };
 
   // Per-key metadata row: element count plus the aggregate of the last durable
@@ -302,12 +302,12 @@ public:
       for (size_t chunkId = firstChunk; chunkId <= lastChunk; chunkId++) {
         CChunkKey &k = chunkKeys.emplace_back();
         k.Key = key;
-        k.Index = xhtobe<uint64_t>(chunkId);
+        k.Index = xhtobe<uint32_t>(static_cast<uint32_t>(chunkId));
       }
       if (needChunkZero) {
         CChunkKey &k = chunkKeys.emplace_back();
         k.Key = key;
-        k.Index = xhtobe<uint64_t>(0);
+        k.Index = xhtobe<uint32_t>(0);
       }
       for (const auto &k: chunkKeys)
         allKeySlices.push_back(slice(k));
@@ -521,7 +521,7 @@ private:
       missIndex.push_back(static_cast<uint32_t>(i));
       CChunkKey &chunkKey = missChunkKeys.emplace_back();
       chunkKey.Key = *allKeys[i];
-      chunkKey.Index = xhtobe<uint64_t>(0);
+      chunkKey.Index = xhtobe<uint32_t>(0);
       missSlices.push_back(slice(chunkKey));
     }
 
@@ -639,7 +639,7 @@ private:
       if (headerBaseTrim && newCount > 0 && !wantRow) {
         CChunkKey chunkKey;
         chunkKey.Key = *allKeys[i];
-        chunkKey.Index = xhtobe<uint64_t>(0);
+        chunkKey.Index = xhtobe<uint32_t>(0);
 
         scratch.resize(static_cast<size_t>(newCount) * sizeof(CItem));
         if (baseCount) {
@@ -672,7 +672,7 @@ private:
 
           CChunkKey chunkKey;
           chunkKey.Key = *allKeys[i];
-          chunkKey.Index = xhtobe<uint64_t>(offset / ChunkSize_);
+          chunkKey.Index = xhtobe<uint32_t>(static_cast<uint32_t>(offset / ChunkSize_));
           sink.merge(slice(chunkKey), rocksdb::Slice(reinterpret_cast<const char*>(scratch.data()), scratch.size()));
 
           taken += writeSize;
@@ -687,7 +687,7 @@ private:
 
           CChunkKey chunkKey;
           chunkKey.Key = *allKeys[i];
-          chunkKey.Index = xhtobe<uint64_t>(offset / ChunkSize_);
+          chunkKey.Index = xhtobe<uint32_t>(static_cast<uint32_t>(offset / ChunkSize_));
           sink.put(slice(chunkKey), rocksdb::Slice(reinterpret_cast<const char*>(scratch.data()), scratch.size()));
 
           taken += writeSize;
@@ -702,7 +702,7 @@ private:
       for (int64_t chunkIdx = chunksFor(newCount); chunkIdx < chunksFor(durableCount); chunkIdx++) {
         CChunkKey chunkKey;
         chunkKey.Key = *allKeys[i];
-        chunkKey.Index = xhtobe<uint64_t>(chunkIdx);
+        chunkKey.Index = xhtobe<uint32_t>(static_cast<uint32_t>(chunkIdx));
         sink.del(slice(chunkKey));
       }
     }
@@ -797,7 +797,7 @@ private:
   bool aggregateAt(rocksdb::DB *storage, const rocksdb::ReadOptions &readOptions, const CKey &key, int64_t index, CAggregate &aggregate) const {
     CChunkKey chunkKey;
     chunkKey.Key = key;
-    chunkKey.Index = xhtobe<uint64_t>(index / static_cast<int64_t>(ChunkSize_));
+    chunkKey.Index = xhtobe<uint32_t>(static_cast<uint32_t>(index / static_cast<int64_t>(ChunkSize_)));
     size_t offsetInChunk = static_cast<size_t>(index % static_cast<int64_t>(ChunkSize_));
 
     std::string chunkData;

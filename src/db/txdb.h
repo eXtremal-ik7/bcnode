@@ -10,14 +10,23 @@
 #include "db/chaindb.h"
 #include "dbengine/kvbase.h"
 
+namespace config4cpp {
+class Configuration;
+}
+
 namespace BC {
 namespace DB {
+
+class Archive;
 
 class TxDb :
   public CChainDb<dbengine::CKvBase<BC::Proto::TxHashTy>>,
   public ITransactionDb {
 public:
-  TxDb() : CChainDb<dbengine::CKvBase<BC::Proto::TxHashTy>>("txdb.full") {}
+  static constexpr unsigned MinimalBatchSize = 8192;
+
+public:
+  TxDb() : CChainDb<dbengine::CKvBase<BC::Proto::TxHashTy>>("txdb") {}
   virtual ~TxDb() {}
 
   void *interface(int interface) {
@@ -26,7 +35,7 @@ public:
       default: return nullptr;
     }
   }
-
+  
   bool queryTransaction(const BC::Proto::TxHashTy &txid,
                         BlockInMemoryIndex &blockIndex,
                         BlockDatabase &blockDb,
@@ -49,16 +58,18 @@ private:
   struct CLogData {
     uint32_t Height;
     uint32_t Index;
+    CDataSpan32 TxSpan;
   };
 
   uint32_t version() final { return 1; }
   bool initializeImpl(config4cpp::Configuration *cfg);
 
-  // The records of a block, to the live era or to a segment layer
+  // The writes of one block; the sink is the live era or a segment layer under construction
   template<dbengine::KvSink<BC::Proto::TxHashTy> CSink> void walkBlock(const CBlockRef &ref, CSink &sink);
+  // The layer of a batch, built by a wave; the database is not touched
   std::unique_ptr<dbengine::CKvSegmentLayers<BC::Proto::TxHashTy>> buildSegmentLayer(CBlockBatch batch, CParallelRunner &runner);
 
-  dbengine::CKvSegmentBlobWrites<BC::Proto::TxHashTy> SegmentWrites_;
+  dbengine::CKvSegmentWrites<BC::Proto::TxHashTy, CLogData> SegmentWrites_;
 };
 
 }

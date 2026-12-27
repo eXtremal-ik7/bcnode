@@ -148,7 +148,6 @@ set(BASE_SOURCES
   db/spentdb.cpp
   db/storage.cpp
   db/txdb.cpp
-  db/txdbRef.cpp
   db/txread.cpp
   db/utxodb.cpp
   db/sync.cpp

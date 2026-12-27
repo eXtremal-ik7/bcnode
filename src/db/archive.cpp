@@ -8,7 +8,6 @@
 #include "addrHistoryDb.h"
 #include "blockStatsDb.h"
 #include "spentdb.h"
-#include "txdbRef.h"
 #include "txdb.h"
 #include "storage.h"
 
@@ -320,11 +319,9 @@ bool Archive::init(BlockInMemoryIndex &blockIndex,
       AllDb_.emplace_back(new AddrHistoryDb());
     } else if (strcmp(enabledDatabases[i], "addrdb") == 0) {
       AllDb_.emplace_back(new AddrDb());
-    } else if (strcmp(enabledDatabases[i], "txdb.ref") == 0) {
-      AllDb_.emplace_back(new TxDbRef());
-    } else if (strcmp(enabledDatabases[i], "txdb.full") == 0) {
+    } else if (strcmp(enabledDatabases[i], "txdb") == 0) {
       AllDb_.emplace_back(new TxDb());
-    } else if (strcmp(enabledDatabases[i], "spentdb") == 0) {
+    } else if (strcmp(enabledDatabases[i], "spentdb.denorm") == 0) {
       AllDb_.emplace_back(new SpentDb());
     } else if (strcmp(enabledDatabases[i], "blockstatsdb") == 0) {
       if (!CBlockFactsOf<BC::Configuration>::Known) {

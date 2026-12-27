@@ -25,7 +25,7 @@ namespace DB {
 // already holds and reads nothing back
 class SpentDb : public CChainDb<dbengine::CKvBase<COutpointKey>>, public ISpentDb {
 public:
-  SpentDb() : CChainDb<dbengine::CKvBase<COutpointKey>>("spentdb") {}
+  SpentDb() : CChainDb<dbengine::CKvBase<COutpointKey>>("spentdb.denorm") {}
   virtual ~SpentDb() {}
 
   void *interface(int interface) final {
