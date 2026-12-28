@@ -99,6 +99,9 @@ public:
   // Whether connect reads CBlockRef::AddrTouches
   virtual bool needsAddrTouches() const { return false; }
 
+  // Whether the database refers to transactions by their numbers in txinfo
+  virtual bool needsTxInfo() const { return false; }
+
   // Windows attached but not flushed yet, over the admission limit: attach
   // cannot refuse, so whoever feeds connects must ask this before starting work
   virtual bool pipelineFull() const { return false; }

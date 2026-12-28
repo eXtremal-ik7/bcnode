@@ -36,23 +36,25 @@ void Archive::startConnectWorkers()
     ConnectWorkers_.emplace_back([this, i]() { connectWorker(i); });
 }
 
-void Archive::connect(CBlockBatch batch, BlockInMemoryIndex &blockIndex, BlockDatabase &blockDb)
+bool Archive::connect(CBlockBatch batch, BlockInMemoryIndex &blockIndex, BlockDatabase &blockDb)
 {
   if (batch.empty())
-    return;
+    return true;
 
-  submit(batch, blockIndex, blockDb);
+  if (!submit(batch, blockIndex, blockDb))
+    return false;
   wait();
+  return true;
 }
 
-void Archive::submit(CBlockBatch batch, BlockInMemoryIndex &blockIndex, BlockDatabase &blockDb)
+bool Archive::submit(CBlockBatch batch, BlockInMemoryIndex &blockIndex, BlockDatabase &blockDb)
 {
   CConnectTask &task = ConnectTask_;
   task.Batch = batch;
   task.BlockIndex = &blockIndex;
   task.BlockDb = &blockDb;
   task.FirstHeight = batch.front().Index->Height;
-  submit(task);
+  return submit(task);
 }
 
 // The touches of one block, appended in transaction order. An address a transaction meets again
@@ -174,8 +176,117 @@ void Archive::buildAddrTouches(CConnectTask &task)
   task.Batch = task.Refs;
 }
 
-void Archive::submit(CConnectTask &task)
+// The rows of one block, in transaction order
+static void blockTxInfo(const CBlockRef &ref, CTxInfo *rows)
 {
+  const BC::Proto::CBlock &block = *ref.Block;
+  const BC::Proto::CBlockLinkedOutputs &linkedOutputs = *ref.LinkedOutputs;
+  const BC::Proto::CBlockValidationData &validationData = *ref.ValidationData;
+  const size_t txCount = block.Vtx.size();
+  assert(validationData.TxIds.size() == txCount);
+  assert(linkedOutputs.Tx.size() == txCount);
+
+  // The numbers of the block are given all the same: without its place a transaction reads as
+  // corrupted, and the rest of the chain is fine
+  const bool layoutKnown = txLayoutMatchesStored(block, validationData.TxLayout, ref.Index->SerializedBlockSize);
+  if (!layoutKnown) {
+    LOG_F(ERROR,
+          "txinfo: transaction layout of block %s does not add up to its stored size",
+          ref.Index->Header.GetHash().getHexLE().c_str());
+  }
+
+  // The record starts with the number of transactions (CBlockLinkedOutputs::io)
+  size_t linkedOffset = BTC::getSerializedVarSizeSize(txCount);
+  for (size_t i = 0; i < txCount; i++) {
+    CTxInfo &row = rows[i];
+    row.Height = ref.Index->Height;
+    row.TxIndex = static_cast<uint32_t>(i);
+    row.Tx = layoutKnown ? validationData.TxLayout[i] : CDataSpan32{0, 0};
+    row.LinkedOutputs.Offset = static_cast<uint32_t>(linkedOffset);
+    row.LinkedOutputs.Size = static_cast<uint32_t>(BTC::getSerializedSize(linkedOutputs.Tx[i]));
+    row.TxId = validationData.TxIds[i];
+    linkedOffset += row.LinkedOutputs.Size;
+  }
+}
+
+bool Archive::appendTxInfo(const CConnectTask &task)
+{
+  CTxInfoStorage &txInfo = task.BlockDb->txInfo();
+
+  // A block of a branch the chain has come back to keeps the numbers it had
+  std::vector<const CBlockRef*> refs;
+  std::vector<CTxInfoBlock> blocks;
+  const uint64_t firstTxNum = txInfo.rowsNum();
+  uint64_t txNum = firstTxNum;
+  for (const CBlockRef &ref: task.Batch) {
+    if (ref.Index->FirstTxNum.load(std::memory_order_relaxed) != std::numeric_limits<uint64_t>::max())
+      continue;
+    refs.push_back(&ref);
+    blocks.push_back(CTxInfoBlock{ref.Index->Header.GetHash(), txNum, ref.Block->Vtx.size()});
+    txNum += ref.Block->Vtx.size();
+  }
+  if (refs.empty())
+    return true;
+
+  // Raw memory: the pool is the first to touch it
+  const size_t rowsNum = txNum - firstTxNum;
+  std::unique_ptr<uint8_t[]> memory(new uint8_t[rowsNum * sizeof(CTxInfo)]);
+  CTxInfo *rows = reinterpret_cast<CTxInfo*>(memory.get());
+  Runner_->run(refs.size(), [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; i++)
+      blockTxInfo(*refs[i], rows + (blocks[i].FirstTxNum - firstTxNum));
+  }, false, 1);
+
+  if (!txInfo.append(rows, rowsNum, blocks.data(), blocks.size()))
+    return false;
+  for (size_t i = 0; i < refs.size(); i++)
+    refs[i]->Index->FirstTxNum.store(blocks[i].FirstTxNum, std::memory_order_relaxed);
+  return true;
+}
+
+bool Archive::checkTxInfo(BaseInterface &db,
+                          BC::Common::BlockIndex *firstNeeded,
+                          BC::Common::BlockIndex *firstWithoutNumbers,
+                          BlockInMemoryIndex &blockIndex,
+                          BC::Common::ChainParams &chainParams,
+                          BlockDatabase &blockDb)
+{
+  BC::Common::BlockIndex *last = firstNeeded ? firstNeeded->Prev : blockIndex.best();
+  if (!last || (last == blockIndex.genesis() && !chainParams.ConnectGenesis))
+    return true;
+
+  bool valid = !firstWithoutNumbers || firstWithoutNumbers->Height > last->Height;
+  if (valid) {
+    auto object = objectByIndex(last, chainParams, blockDb);
+    if (!object.get())
+      return false;
+    const CBlockRef ref{last, object.get()->block(), &object.get()->linkedOutputs(), &object.get()->validationDataConst()};
+    const size_t txCount = ref.Block->Vtx.size();
+    std::vector<CTxInfo> expected(txCount);
+    std::vector<CTxInfo> stored(txCount);
+    blockTxInfo(ref, expected.data());
+    valid = blockDb.txInfo().read(last->FirstTxNum.load(std::memory_order_relaxed), stored.data(), txCount) &&
+            memcmp(expected.data(), stored.data(), txCount * sizeof(CTxInfo)) == 0;
+  }
+
+  if (!valid) {
+    LOG_F(ERROR,
+          "%s does not match txinfo at block %u: delete it together with %s, both are built again from the blocks",
+          db.name().c_str(),
+          last->Height,
+          pathToUtf8(blockDb.indexDir() / "txinfo").c_str());
+  }
+  return valid;
+}
+
+bool Archive::submit(CConnectTask &task)
+{
+  // A database must not step over a block whose transactions have no numbers
+  if (NeedTxInfo_ && (TxInfoFailed_ || !appendTxInfo(task))) {
+    TxInfoFailed_ = true;
+    return false;
+  }
+
   if (NeedAddrTouches_)
     buildAddrTouches(task);
 
@@ -183,7 +294,7 @@ void Archive::submit(CConnectTask &task)
   if (ConnectWorkers_.empty()) {
     for (size_t i = 0; i < AllDb_.size(); i++)
       connectSlot(i, task);
-    return;
+    return true;
   }
 
   {
@@ -196,6 +307,7 @@ void Archive::submit(CConnectTask &task)
       queue.push_back(&task);
   }
   ConnectStartCv_.notify_all();
+  return true;
 }
 
 void Archive::wait(CConnectTask &task)
@@ -343,6 +455,7 @@ bool Archive::init(BlockInMemoryIndex &blockIndex,
   for (const auto &db: AllDb_) {
     db->setSegmentRunner(Runner_);
     NeedAddrTouches_ |= db->needsAddrTouches();
+    NeedTxInfo_ |= db->needsTxInfo();
   }
 
   // Sized before anything can connect; the workers themselves start below
@@ -378,6 +491,25 @@ bool Archive::init(BlockInMemoryIndex &blockIndex,
 
     if (!AllDb_[i]->initialize(blockIndex, dbPath, cfg, &archiveFirstBlocks[i], archiveDisconnect[i]))
       return false;
+  }
+
+  // Blocks that came while nothing needed txinfo have no numbers: the catch-up below starts at the
+  // first of them, reading a block once for txinfo and for the databases
+  if (NeedTxInfo_) {
+    BlockDatabase &blockDb = storage.blockDb();
+    if (!blockDb.txInfo().init(blockDb.indexDir() / "txinfo", blockIndex, runner))
+      return false;
+
+    BC::Common::BlockIndex *firstWithoutNumbers = chainParams.ConnectGenesis ? blockIndex.genesis() : blockIndex.genesis()->Next;
+    while (firstWithoutNumbers && firstWithoutNumbers->FirstTxNum.load(std::memory_order_relaxed) != std::numeric_limits<uint64_t>::max())
+      firstWithoutNumbers = firstWithoutNumbers->Next;
+
+    for (size_t i = 0; i < AllDb_.size(); i++) {
+      if (AllDb_[i]->needsTxInfo() &&
+          !checkTxInfo(*AllDb_[i], archiveFirstBlocks[i], firstWithoutNumbers, blockIndex, chainParams, blockDb))
+        return false;
+    }
+    archiveFirstBlocks.push_back(firstWithoutNumbers);
   }
 
   // The hours of the block statistics, before the disconnects and the catch-up below move them

@@ -9,6 +9,7 @@
 #include "common/blockPipeline.h"
 #include "common/linearDataStorage.h"
 #include "common/loadedFile.h"
+#include "common/txInfoStorage.h"
 #include "dbengine/swmrarray.h"
 #include <tbb/concurrent_unordered_map.h>
 #include <filesystem>
@@ -159,6 +160,8 @@ public:
   const std::filesystem::path &indexDir() const { return IndexDir_; }
   LinearDataStorage &blockReader() { return BlockStorage_; }
   LinearDataStorage &linkedOutputsReader() { return LinkedOutputsStorage_; }
+  // Open only when a database of the archive refers to transactions by number
+  CTxInfoStorage &txInfo() { return TxInfo_; }
 
   // linkedOutputs: the block's linked outputs serialized already (serializeLinkedOutputs) by a
   // caller that did a batch of them in parallel; nullptr to have it done here
@@ -180,6 +183,7 @@ private:
   LinearDataStorage BlockStorage_;
   LinearDataStorage IndexStorage_;
   LinearDataStorage LinkedOutputsStorage_;
+  CTxInfoStorage TxInfo_;
   std::filesystem::path BlocksDir_;
   std::filesystem::path IndexDir_;
   // NOTE: bitcoin core compatibility

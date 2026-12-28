@@ -18,7 +18,8 @@ bool dbDisconnectBlocks(BC::DB::BaseInterface &db,
 // nothing is selected, validated or written back: the walk starts at the lowest block anyone
 // still needs, the reader decodes each wave and the pipeline returns batches in order. Databases
 // wake up at different heights and each takes its own tail of a batch
-// (Archive::setConnectFrom); archive may be null - the utxo-only path has none
+// (Archive::setConnectFrom); archiveFirstBlocks holds the first block of txinfo too when the
+// archive needs it; archive may be null - the utxo-only path has none
 bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
                      BC::Common::BlockIndex *utxoFirstBlock,
                      const std::vector<BC::Common::BlockIndex*> &archiveFirstBlocks,

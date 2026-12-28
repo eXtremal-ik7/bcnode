@@ -119,7 +119,8 @@ void Storage::applyBatch()
 
   // The archive databases chew the batch on their own threads while this one serializes its
   // block data and puts it on the disk: both only read the batch
-  Archive_->submit(Batch_, *BlockIndex_, *BlockDb_);
+  if (!Archive_->submit(Batch_, *BlockIndex_, *BlockDb_))
+    ErrorHandler_();
 
   // A thread strings the blocks it serializes into one stream of its own, emptied when it meets
   // a new batch; the bytes stay put until the loop below has written them

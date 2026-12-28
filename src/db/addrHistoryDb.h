@@ -35,6 +35,7 @@ public:
 
   uint32_t version() final { return 1; }
   bool needsAddrTouches() const final { return true; }
+  bool needsTxInfo() const final { return true; }
   bool initializeImpl(config4cpp::Configuration *cfg);
 
   void connect(CBlockBatch batch,

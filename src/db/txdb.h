@@ -29,6 +29,8 @@ public:
   TxDb() : CChainDb<dbengine::CKvBase<BC::Proto::TxHashTy>>("txdb") {}
   virtual ~TxDb() {}
 
+  bool needsTxInfo() const final { return true; }
+
   void *interface(int interface) {
     switch (interface) {
       case EIQueryTransaction : return static_cast<ITransactionDb*>(this);

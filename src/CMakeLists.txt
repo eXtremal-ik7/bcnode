@@ -139,6 +139,7 @@ set(BASE_SOURCES
   common/utxoBatchValidation.cpp
   common/blockSource.cpp
   common/linearDataStorage.cpp
+  common/txInfoStorage.cpp
   BTC/merkleTree.cpp
   common/thread.cpp
   db/archive.cpp

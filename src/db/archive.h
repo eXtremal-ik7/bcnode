@@ -70,14 +70,15 @@ public:
   // The databases are independent over one read-only batch (each writes only
   // its own engine), so the batch fans out to a thread per database. Post and
   // wait: the caller has nothing else to do, and the batch dies with it
-  void connect(CBlockBatch batch, BlockInMemoryIndex &blockIndex, BlockDatabase &blockDb);
+  bool connect(CBlockBatch batch, BlockInMemoryIndex &blockIndex, BlockDatabase &blockDb);
 
   // The same fan-out for a feeder that has work of its own while the databases
-  // chew - the catch-up prepares the next batch between these two calls
-  void submit(CConnectTask &task);
+  // chew - the catch-up prepares the next batch between these two calls. False when the numbers of
+  // the transactions could not be written: no database gets this batch or any after it
+  bool submit(CConnectTask &task);
   void wait(CConnectTask &task);
   // The same pair over the archive's own task, for a feeder with one batch in flight
-  void submit(CBlockBatch batch, BlockInMemoryIndex &blockIndex, BlockDatabase &blockDb);
+  bool submit(CBlockBatch batch, BlockInMemoryIndex &blockIndex, BlockDatabase &blockDb);
   void wait() { wait(ConnectTask_); }
 
   // Where a database wakes up: everything below is already in it, so it gets
@@ -92,6 +93,9 @@ public:
                   const BC::Proto::CBlockValidationData &validationData,
                   BlockInMemoryIndex &blockIndex,
                   BlockDatabase &blockDb) {
+    // The databases stand where the numbers ended, below this block
+    if (TxInfoFailed_)
+      return;
     for (auto &db: AllDb_)
       db->disconnect(index, block, linkedOutputs, validationData, blockIndex, blockDb);
   }
@@ -155,6 +159,17 @@ private:
   void connectSlot(size_t slot, CConnectTask &task);
   // What the databases share is built once, before any of them takes the batch
   void buildAddrTouches(CConnectTask &task);
+  // Gives numbers to the transactions of the blocks that have none yet and writes their rows
+  bool appendTxInfo(const CConnectTask &task);
+  // Whether the numbers a database holds are those of txinfo: every block below the first one it
+  // needs must have them, and the rows of the last such block must be its own.
+  // firstWithoutNumbers: null when every block of the chain has them
+  bool checkTxInfo(BaseInterface &db,
+                   BC::Common::BlockIndex *firstNeeded,
+                   BC::Common::BlockIndex *firstWithoutNumbers,
+                   BlockInMemoryIndex &blockIndex,
+                   BC::Common::ChainParams &chainParams,
+                   BlockDatabase &blockDb);
 
 private:
   std::vector<std::unique_ptr<BC::DB::BaseInterface>> AllDb_;
@@ -175,6 +190,8 @@ private:
   // The pool of the waves: the common work here and the segment layers of the databases
   CParallelRunner *Runner_ = nullptr;
   bool NeedAddrTouches_ = false;
+  bool NeedTxInfo_ = false;
+  bool TxInfoFailed_ = false;
   // The task of connect(): kept, so the touches of a batch reuse the memory of the previous one
   CConnectTask ConnectTask_;
 

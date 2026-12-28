@@ -56,9 +56,7 @@ static bool dbConnectGenesis(BC::DB::UTXODb &utxoDb,
     utxoDb.connect(BC::DB::CBlockBatch(&ref, 1), blockIndex, storage.blockDb());
   // The archive databases wake up at heights of their own and those are already set, so a
   // batch of one at height zero reaches exactly the ones that start from the genesis
-  if (archive)
-    archive->connect(BC::DB::CBlockBatch(&ref, 1), blockIndex, storage.blockDb());
-  return true;
+  return !archive || archive->connect(BC::DB::CBlockBatch(&ref, 1), blockIndex, storage.blockDb());
 }
 
 // A database wakes up at its own height; heights inside a batch are contiguous
@@ -159,6 +157,9 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
   unsigned portionNum = 0;
   unsigned portionSize = count / 20 + 1;
 
+  // Set by the connect thread: the archive takes no more blocks
+  std::atomic<bool> archiveFailed = false;
+
   // Called on the connect thread, in chain order, one batch at a time
   pipeline.setReplaySink([&](std::unique_ptr<CSegment> segment) {
     auto entry = std::make_unique<CInFlightBatch>();
@@ -183,7 +184,8 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
       entry->Task.BlockDb = &storage.blockDb();
       entry->Task.Segment = data;
       entry->Task.FirstHeight = firstHeight;
-      archive->submit(entry->Task);
+      if (!archive->submit(entry->Task))
+        archiveFailed.store(true, std::memory_order_relaxed);
     }
 
     // utxo has no worker of its own: it belongs to this thread
@@ -222,7 +224,7 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
                         params.SegmentSizeLimit,
                         params.SegmentBlocksLimit,
                         params.WaveThreads);
-  for (;;) {
+  while (!archiveFailed.load(std::memory_order_relaxed)) {
     // The same limits the reindex reader obeys: any engine over its admission limit, and
     // decoded blocks the chain has not taken yet
     while (pipeline.throttled())
@@ -247,7 +249,7 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
   }
   pipeline.setReplaySink(nullptr);
 
-  if (reader.failed())
+  if (reader.failed() || archiveFailed.load(std::memory_order_relaxed))
     return false;
 
   LOG_F(INFO, "100%% done");

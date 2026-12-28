@@ -116,6 +116,10 @@ public:
   uint32_t LinkedOutputsFileOffset = std::numeric_limits<uint32_t>::max();
   uint32_t LinkedOutputsSerializedSize = std::numeric_limits<uint32_t>::max();
 
+  // The number of the block's first transaction in txinfo (common/txInfoStorage.h), which keeps it
+  // on the disk; max if not given yet. Given once, before a database gets the block
+  std::atomic<uint64_t> FirstTxNum = std::numeric_limits<uint64_t>::max();
+
   BlockIndexTy *Prev = nullptr;
   BlockIndexTy *Next = nullptr;
 
