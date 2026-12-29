@@ -6,6 +6,7 @@
 #pragma once
 
 #include "BC/script.h"
+#include "common/intrusive_ptr.h"
 #include "db/common.h"
 #include "db/queries.h"
 #include "db/chaindb.h"
@@ -58,6 +59,30 @@ public:
                   BlockDatabase &blockDb) final;
 
 private:
+  // The top of an index at one position of the database, MaxTopDepth rows of it.
+  // Aligned for the reference count atomic_intrusive_ptr keeps in the low bits of the pointer
+  struct alignas(512) CTopList {
+    BaseBlob<256> Stamp;
+    std::vector<std::pair<BC::Script::CAddress, CAddrValue>> Rows;
+
+    mutable std::atomic<uintptr_t> Refs_{0};
+    uintptr_t ref_fetch_add(uintptr_t count) const { return Refs_.fetch_add(count); }
+    uintptr_t ref_fetch_sub(uintptr_t count) const { return Refs_.fetch_sub(count); }
+  };
+
+  // Every query of the engine folds all that is in memory into the answer, whatever the page: the
+  // list is made once a block. While a request makes it the others take the one before it
+  struct CTopCache {
+    std::string Index;
+    atomic_intrusive_ptr<CTopList> Current{};
+    std::atomic<bool> Updating = false;
+  };
+
+  CTopCache TopCaches_[3] = {{"balance"}, {"tx_count"}, {"total_received"}};
+
+  // Null without the index, or when the disk could not be read
+  intrusive_ptr<CTopList> topList(CTopCache &cache);
+
   // The deltas of one block, a delta per address touch; the sink is the live era or a segment
   // layer under construction
   template<dbengine::KvMergeSink<BC::Script::CAddress, CAddrValue> CSink> void walkBlock(const CBlockRef &ref, CSink &sink);

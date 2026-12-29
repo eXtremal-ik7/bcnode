@@ -844,8 +844,8 @@ void BC::Network::HttpApiConnection::onStatsRichList(rapidjson::Document &reques
 
   if (pagination.limit > 500)
     pagination.limit = 500;
-  if (pagination.offset + pagination.limit > 1000) {
-    replyWithError("REQUEST_FORMAT_ERROR", "", "offset", "rich list depth is limited to 1000");
+  if (pagination.offset > DB::IAddrDb::MaxTopDepth - pagination.limit) {
+    replyWithError("REQUEST_FORMAT_ERROR", "", "offset", "rich list depth is limited to " + std::to_string(DB::IAddrDb::MaxTopDepth));
     return;
   }
 

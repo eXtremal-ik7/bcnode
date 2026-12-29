@@ -468,8 +468,10 @@ public:
   // deltas folded in - exact as of the revision, the same list a find() per
   // key would give. The scan goes deeper than the answer on purpose: the last
   // row read bounds every key the scan missed, so a layer key outside the
-  // selection can only matter if tail + delta reaches the cut
-  bool top(const std::string &indexName, size_t offset, size_t limit, std::vector<std::pair<CKey, CValue>> &result) const {
+  // selection can only matter if tail + delta reaches the cut. 'stamp' takes the
+  // position of that revision. False without the index, or when the disk could not be read
+  bool top(const std::string &indexName, size_t offset, size_t limit, std::vector<std::pair<CKey, CValue>> &result,
+           BaseBlob<256> *stamp = nullptr) const {
     // The end of the sync fills the list while the API is running
     if (!IndexesReady_.load(std::memory_order_acquire))
       return false;
@@ -496,8 +498,10 @@ public:
       CKvGuard<CKey> guard = this->Engine_.guard();
       std::vector<std::pair<CKey, CValue>> candidates;
       std::vector<UInt<128>> tails;
-      for (size_t shardIndex = 0; shardIndex < this->BaseCfg_.ShardsNum; shardIndex++)
-        topFromShard(guard, *active, order, shardIndex, depth, need, candidates, tails);
+      for (size_t shardIndex = 0; shardIndex < this->BaseCfg_.ShardsNum; shardIndex++) {
+        if (!topFromShard(guard, *active, order, shardIndex, depth, need, candidates, tails))
+          return false;
+      }
 
       std::sort(candidates.begin(), candidates.end(), order);
       UInt<128> cut = candidates.size() >= need ? metricOf(active->Def, candidates[need-1].second) : UInt<128>();
@@ -516,8 +520,16 @@ public:
 
       for (size_t i = offset; i < candidates.size() && result.size() < limit; i++)
         result.push_back(candidates[i]);
+      if (stamp)
+        *stamp = guard.view()->Stamp;
       return true;
     }
+  }
+
+  // The position of the published revision: the same position is the same data
+  BaseBlob<256> publishedStamp() const {
+    CKvGuard<CKey> guard = this->Engine_.guard();
+    return guard.view()->Stamp;
   }
 
 protected:
@@ -694,8 +706,9 @@ private:
   // into it, and the window keys from below the head that the cut still lets in.
   // Everything is read at one revision, so a row and the deltas above it are
   // the pair find() would have built. Appends the shard's candidates; a shard
-  // with rows left unread appends its tail, the metric bound for all of them
-  void topFromShard(const CKvGuard<CKey> &guard, const CActiveIndex &index, const CMetricOrder &order, size_t shardIndex,
+  // with rows left unread appends its tail, the metric bound for all of them.
+  // False when the disk could not be read
+  bool topFromShard(const CKvGuard<CKey> &guard, const CActiveIndex &index, const CMetricOrder &order, size_t shardIndex,
                     size_t depth, size_t need,
                     std::vector<std::pair<CKey, CValue>> &candidates,
                     std::vector<UInt<128>> &tails) const {
@@ -738,6 +751,12 @@ private:
       memcpy(static_cast<void*>(&row.first), key.data() + index.Def.Width, sizeof(CKey));
       memcpy(&row.second, It->value().data(), sizeof(CValue));
       position.emplace(row.first, selection.size() - 1);
+    }
+    // An iterator stops at an error the way it does at the end
+    if (!It->status().ok()) {
+      LOG_F(ERROR, "%s: can't read index '%s' of shard %zu: %s",
+            this->Name_.c_str(), index.Def.Name.c_str(), shardIndex, It->status().ToString().c_str());
+      return false;
     }
 
     // The layers hold a delta per key each. Summed aside instead of in place:
@@ -817,6 +836,10 @@ private:
       std::vector<rocksdb::Status> readResult = shard.Disk.get()->Db->MultiGet(readOptions, families, keySlices, &values);
 
       for (size_t i = 0; i < extras.size(); i++) {
+        if (!readResult[i].ok() && !readResult[i].IsNotFound()) {
+          LOG_F(ERROR, "%s: can't read shard %zu: %s", this->Name_.c_str(), shardIndex, readResult[i].ToString().c_str());
+          return false;
+        }
         // Nothing on disk is a legal base: the key is new in the windows
         CValue value;
         if (readResult[i].ok() && values[i].size() == sizeof(CValue))
@@ -834,6 +857,7 @@ private:
     candidates.insert(candidates.end(), merged.begin(), merged.end());
     if (!exhausted)
       tails.push_back(tail);
+    return true;
   }
 
   // Build the rows of the given indexes by one pass over the data family, a chunk of it at a

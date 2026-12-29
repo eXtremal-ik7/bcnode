@@ -99,7 +99,45 @@ bool AddrDb::queryAddr(const BC::Script::CAddress &address, CAddrValue &result)
 bool AddrDb::queryTop(const std::string &index, size_t offset, size_t limit,
                       std::vector<std::pair<BC::Script::CAddress, CAddrValue>> &result)
 {
-  return this->top(index, offset, limit, result);
+  assert(limit <= MaxTopDepth && offset <= MaxTopDepth - limit);
+  for (CTopCache &cache: TopCaches_) {
+    if (cache.Index != index)
+      continue;
+    intrusive_ptr<CTopList> list = topList(cache);
+    if (!list.get())
+      return false;
+    const auto &rows = list.get()->Rows;
+    const size_t begin = std::min(offset, rows.size());
+    const size_t end = std::min(offset + limit, rows.size());
+    result.assign(rows.begin() + begin, rows.begin() + end);
+    return true;
+  }
+  return false;
+}
+
+intrusive_ptr<AddrDb::CTopList> AddrDb::topList(CTopCache &cache)
+{
+  intrusive_ptr<CTopList> list(cache.Current);
+  if (list.get() && list.get()->Stamp == this->publishedStamp())
+    return list;
+
+  // Only the very first list has nothing before it: each request makes its own then
+  const bool updating = !cache.Updating.exchange(true, std::memory_order_acquire);
+  if (!updating && list.get())
+    return list;
+
+  // Another request may have made it between the two checks above
+  list = cache.Current;
+  if (!list.get() || list.get()->Stamp != this->publishedStamp()) {
+    list = new CTopList;
+    if (!this->top(cache.Index, 0, MaxTopDepth, list.get()->Rows, &list.get()->Stamp))
+      list = nullptr;
+    else if (updating)
+      cache.Current.reset(list.get());
+  }
+  if (updating)
+    cache.Updating.store(false, std::memory_order_release);
+  return list;
 }
 
 template<dbengine::KvMergeSink<BC::Script::CAddress, CAddrValue> CSink>

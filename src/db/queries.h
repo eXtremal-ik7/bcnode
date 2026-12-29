@@ -150,6 +150,9 @@ struct CAddrValue {
 
 class IAddrDb {
 public:
+  // How deep queryTop goes
+  static constexpr size_t MaxTopDepth = 1000;
+
   virtual bool queryAddr(const BC::Script::CAddress &address, CAddrValue &result) = 0;
   virtual bool queryTop(const std::string &index, size_t offset, size_t limit,
                         std::vector<std::pair<BC::Script::CAddress, CAddrValue>> &result) = 0;
