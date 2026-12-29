@@ -38,6 +38,8 @@ public:
   std::filesystem::path getFilePath(uint32_t fileNo);
 
   bool read(uint32_t fileNo, uint32_t offset, void *data, uint32_t size);
+  // A hint of a read() to come
+  void prefetch(uint32_t fileNo, uint32_t offset, uint32_t size) { file(fileNo).prefetch(offset, size); }
   bool write(uint32_t fileNo, uint32_t offset, const void *data, size_t size);
   bool allocate(uint32_t size, std::pair<uint32_t, uint32_t> &position);
   bool copy(uint32_t srcFileNo, uint32_t srcOffset, uint32_t dstFileNo, uint32_t dstOffset, uint32_t size);

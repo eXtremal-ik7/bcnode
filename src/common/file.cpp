@@ -59,6 +59,13 @@ ssize_t FileDescriptor::read(void *data, size_t offset, size_t size)
   return pread64ReturnValue == 0 ? ptr - static_cast<uint8_t*>(data) : -1;
 }
 
+void FileDescriptor::prefetch([[maybe_unused]] size_t offset, [[maybe_unused]] size_t size)
+{
+#ifdef POSIX_FADV_WILLNEED
+  posix_fadvise(Fd_, offset, size, POSIX_FADV_WILLNEED);
+#endif
+}
+
 ssize_t FileDescriptor::write(const void *data, size_t offset, size_t size, bool sync)
 {
   const uint8_t *ptr = static_cast<const uint8_t*>(data);
@@ -228,6 +235,10 @@ ssize_t FileDescriptor::read(void *data, size_t offset, size_t size)
   }
 
   return size - remaining;
+}
+
+void FileDescriptor::prefetch(size_t, size_t)
+{
 }
 
 // write() does not sync here, so there is nothing a later sync() owes

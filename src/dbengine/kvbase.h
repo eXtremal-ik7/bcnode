@@ -52,6 +52,13 @@ protected:
     }
   }
 
+  // See CKvEngine::findRun
+  template<typename F>
+  bool findRun(const std::vector<CKey> &keys, size_t prefixSize, F &&callback) const requires std::is_void_v<CValueCodec> {
+    CKvGuard<CKey> guard = this->Engine_.guard();
+    return this->Engine_.findRun(guard, keys.data(), keys.size(), prefixSize, callback);
+  }
+
   void writeLayer(rocksdb::DB *db, size_t shardIndex, const CLayer<CKey> *layer, const BaseBlob<256> &stamp) final {
     writeFolded(db, shardIndex, &layer, 1, stamp);
   }

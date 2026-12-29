@@ -55,14 +55,6 @@ public:
                   BlockDatabase &blockDb) final;
 
 private:
-  // The height and not the block hash: this database only ever holds rows of the
-  // connected chain (disconnect erases them), so a height names one block
-  struct CLogData {
-    uint32_t Height;
-    uint32_t Index;
-    CDataSpan32 TxSpan;
-  };
-
   uint32_t version() final { return 1; }
   bool initializeImpl(config4cpp::Configuration *cfg);
 
@@ -71,7 +63,7 @@ private:
   // The layer of a batch, built by a wave; the database is not touched
   std::unique_ptr<dbengine::CKvSegmentLayers<BC::Proto::TxHashTy>> buildSegmentLayer(CBlockBatch batch, CParallelRunner &runner);
 
-  dbengine::CKvSegmentWrites<BC::Proto::TxHashTy, CLogData> SegmentWrites_;
+  dbengine::CKvSegmentWrites<BC::Proto::TxHashTy, CTxNum> SegmentWrites_;
 };
 
 }

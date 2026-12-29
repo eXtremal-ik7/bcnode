@@ -17,6 +17,7 @@
 #include "common/blockDataBase.h"
 #include "libpow/uint.h"
 
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,34 +43,44 @@ struct CQueryTransactionResult {
   bool DataCorrupted = false;
 };
 
-// Reads what a stored position points at: the transaction out of the block still
-// held in memory, or exactly its bytes out of the block file, plus the linked
-// outputs of that block. Everything the databases keep besides the position is
-// in the block index already, so this is the whole read path behind a position
+// The block a row of txinfo belongs to; null when it is not on the chain: the number was taken from
+// a database before a reorganization, and the height has another block now
+BC::Common::BlockIndex *blockByTxInfo(BlockInMemoryIndex &blockIndex, uint64_t txNum, const CTxInfo &txInfo);
+
+// The transaction a row of txinfo describes and its linked outputs: out of the block still held in
+// memory, or exactly their bytes out of the files
 bool readTransactionAt(BC::Common::BlockIndex *index,
-                       uint32_t txIndex,
-                       CDataSpan32 txSpan,
+                       const CTxInfo &txInfo,
                        BlockDatabase &blockDb,
                        CQueryTransactionResult &result);
 
-// History element of addrhistorydb: where the transaction lies plus the running
-// balance maintained by CKvArrayBase - the address balance right after this tx.
-// A position and not a txid: the reader takes the transaction straight out of
-// the block file, so the transaction database drops out of this path entirely,
-// and the txid is recomputed for the reply anyway (serializeTx). TxIndex stays
-// because the linked outputs of a block are one blob indexed by it
-#pragma pack(push, 1)
-struct CAddrHistoryItem {
-  uint32_t Height;
-  uint32_t TxIndex;
-  CDataSpan32 TxSpan;  // from the start of the serialized block
-  BC::Proto::BalanceType Aggregate;
+// What a transaction did to an address: none of its inputs is the address's; some are, and an
+// output goes elsewhere (one without an address counts as elsewhere); every output comes back
+enum class EAddrTxDirection : uint8_t {
+  In = 0,
+  Out,
+  Self
 };
-#pragma pack(pop)
+
+// A transaction in the history of an address
+struct CAddrHistoryTx {
+  BC::Proto::TxHashTy TxId;
+  uint32_t Height;
+  bool Coinbase;
+  // Where the transaction lies; addrhistorydb.denorm does not know it
+  std::optional<CTxInfo> TxInfo;
+  // Null when the transaction has just left the chain. addrhistorydb.denorm finds the block by the
+  // height alone: right after a reorganization it may be the one that took the place
+  BC::Common::BlockIndex *Index;
+  EAddrTxDirection Direction;
+  // The balance of the address before the transaction and right after it
+  BC::Proto::BalanceType Before;
+  BC::Proto::BalanceType After;
+};
 
 struct CQueryAddrHistory {
-  std::vector<CAddrHistoryItem> Items;
-  size_t TotalTxCount;
+  std::vector<CAddrHistoryTx> Items;
+  size_t TotalTxCount = 0;
 };
 
 class ITransactionDb {
@@ -82,7 +93,15 @@ public:
 
 class IAddrHistoryDb {
 public:
-  virtual bool queryAddrHistory(const BC::Script::CAddress &address, size_t from, size_t count, CQueryAddrHistory &result) = 0;
+  // A page of the history: from its beginning when ascending, from the newest transaction otherwise.
+  // An unknown address has an empty history; false when the history could not be read
+  virtual bool queryAddrHistory(const BC::Script::CAddress &address,
+                                uint64_t offset,
+                                uint64_t limit,
+                                bool ascending,
+                                BlockInMemoryIndex &blockIndex,
+                                BlockDatabase &blockDb,
+                                CQueryAddrHistory &result) = 0;
 };
 
 // Cumulative per-address counters; also serves as the in-memory delta
@@ -136,8 +155,8 @@ public:
                         std::vector<std::pair<BC::Script::CAddress, CAddrValue>> &result) = 0;
 };
 
-// What spentdb stores per spent outpoint: the input that took it. The height
-// bounds a walk down the spend graph without reading the spending transaction
+// The input that took an output. The height bounds a walk down the spend graph without reading the
+// spending transaction. spentdb.denorm stores it as it is
 #pragma pack(push, 1)
 struct CSpentValue {
   BC::Proto::TxHashTy SpentBy;  // txid of the spending transaction
@@ -156,10 +175,13 @@ struct CQuerySpentResult {
 
 class ISpentDb {
 public:
-  virtual bool querySpent(const BC::Proto::TxHashTy &txid, uint32_t index, CQuerySpentResult &result) = 0;
   // Every output of one transaction, result sized to count: what a transaction
-  // page needs, one call instead of a lookup per output
-  virtual bool querySpentOutputs(const BC::Proto::TxHashTy &txid, uint32_t count, std::vector<CQuerySpentResult> &result) = 0;
+  // page needs, one call instead of a lookup per output. False when the spenders
+  // could not be read
+  virtual bool querySpentOutputs(const BC::Proto::TxHashTy &txid,
+                                 uint32_t count,
+                                 BlockDatabase &blockDb,
+                                 std::vector<CQuerySpentResult> &result) = 0;
 };
 
 // The facts of a block as its connect found them (common/blockFacts.h)

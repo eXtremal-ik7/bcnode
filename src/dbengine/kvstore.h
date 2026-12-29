@@ -325,7 +325,8 @@ public:
 
   // What a named family wants that the database-wide options do not give it.
   // Called both at open and at create, so a family is the same however it came
-  // to be; the default one carries the service keys and needs nothing
+  // to be. The default one carries the service keys beside the data, so a prefix extractor has to
+  // take keys shorter than its prefix
   virtual void columnFamilyOptions(const std::string&, rocksdb::ColumnFamilyOptions&,
                                    const std::shared_ptr<rocksdb::Cache>&) {}
   virtual bool initializeImpl(config4cpp::Configuration *cfg) = 0;

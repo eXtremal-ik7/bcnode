@@ -4,7 +4,6 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "txdb.h"
-#include "common/smallStream.h"
 #include "config4cpp/Configuration.h"
 
 namespace BC {
@@ -17,24 +16,34 @@ bool TxDb::queryTransaction(const BC::Proto::TxHashTy &txid,
 {
   result.DataCorrupted = false;
   result.Found = false;
-  find(txid, [&result, &blockIndex, &blockDb](const void *data, size_t size) {
+  CTxNum stored{};
+  find(txid, [&result, &stored](const void *data, size_t size) {
     // A record of another width belongs to a database built by another version:
     // report the transaction as missing rather than read somebody else's bytes
-    if (size != sizeof(CLogData))
+    if (size != sizeof(stored))
       return;
-    CLogData logData;
-    memcpy(&logData, data, sizeof(logData));
+    memcpy(&stored, data, sizeof(stored));
     result.Found = true;
-
-    BC::Common::BlockIndex *index = blockIndex.indexByHeight(logData.Height);
-    if (!index) {
-      result.DataCorrupted = true;
-      return;
-    }
-
-    readTransactionAt(index, logData.Index, logData.TxSpan, blockDb, result);
   });
+  if (!result.Found)
+    return true;
 
+  CTxInfo txInfo;
+  if (!blockDb.txInfo().read(stored.get(), &txInfo, 1)) {
+    result.DataCorrupted = true;
+    return true;
+  }
+  // The database was built over another txinfo: its numbers mean other transactions here
+  if (!(txInfo.TxId == txid)) {
+    result.DataCorrupted = true;
+    return true;
+  }
+
+  BC::Common::BlockIndex *index = blockByTxInfo(blockIndex, stored.get(), txInfo);
+  if (index)
+    readTransactionAt(index, txInfo, blockDb, result);
+  else
+    result.Found = false;
   return true;
 }
 
@@ -50,20 +59,11 @@ void TxDb::walkBlock(const CBlockRef &ref, CSink &sink)
   const BC::Proto::CBlockValidationData &validationData = *ref.ValidationData;
   assert(validationData.TxIds.size() == block.Vtx.size());
 
-  if (!txLayoutMatchesStored(block, validationData.TxLayout, ref.Index->SerializedBlockSize)) {
-    LOG_F(ERROR,
-          "TxDb: transaction layout of block %s does not add up to its stored size",
-          ref.Index->Header.GetHash().getHexLE().c_str());
-    return;
-  }
-
   // A BIP30 repeat brings a coinbase this database already holds; see firstTx
+  const uint64_t firstTxNum = ref.Index->FirstTxNum.load(std::memory_order_relaxed);
   for (size_t i = firstTx(validationData), ie = block.Vtx.size(); i != ie; i++) {
-    CLogData data;
-    data.Height = ref.Index->Height;
-    data.Index = i;
-    data.TxSpan = validationData.TxLayout[i];
-    sink.putNew(validationData.TxIds[i], &data, sizeof(data));
+    const CTxNum txNum(firstTxNum + i);
+    sink.putNew(validationData.TxIds[i], &txNum, sizeof(txNum));
   }
 }
 

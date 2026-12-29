@@ -264,10 +264,14 @@ public:
   }
 
   bool query(const CKey &key, size_t from, size_t count, xmstream &result, size_t *totalCount) {
+    return query(this->Engine_.guard(), key, from, count, result, totalCount);
+  }
+
+  // Several reads under one guard see the same array
+  bool query(const CKvGuard<CKey> &guard, const CKey &key, size_t from, size_t count, xmstream &result, size_t *totalCount) {
     if (count == 0)
       return false;
 
-    CKvGuard<CKey> guard = this->Engine_.guard();
     const size_t hash = std::hash<CKey>()(key);
     const auto &shard = this->Engine_.shard(guard, fastrange(hash, this->BaseCfg_.ShardsNum));
     rocksdb::DB *storage = shard.Disk.get()->Db;
@@ -313,6 +317,12 @@ public:
         allKeySlices.push_back(slice(k));
 
       auto metadataReadResult = storage->MultiGet(readOptions, allKeySlices, &readResult);
+      for (const rocksdb::Status &status: metadataReadResult) {
+        if (!status.ok() && !status.IsNotFound()) {
+          LOG_F(ERROR, "%s: can't read an array: %s", this->Name_.c_str(), status.ToString().c_str());
+          return false;
+        }
+      }
       // Missing metadata is not an error: the key may live only in the windows
       if (!metadataReadResult[0].ok())
         readResult[0].clear();

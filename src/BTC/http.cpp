@@ -31,33 +31,13 @@ static inline void addNonce(JSON::Object &object, const T &nonce)
     object.addString("nonce", nonce.getHexLE());
 }
 
-// What a transaction did to the address: "in" when none of its inputs is the address's, else
-// "out" when any output goes elsewhere (one without an address counts as elsewhere), else "self"
-static const char *addressTxDirection(const BC::Script::CAddress &address,
-                                      const BC::Proto::CTransaction &tx,
-                                      const BC::Proto::CTxLinkedOutputs &txOutputs,
-                                      bool isCoinbase)
+static const char *addressTxDirection(BC::DB::EAddrTxDirection direction)
 {
-  bool spends = false;
-  if (!isCoinbase) {
-    for (const auto &linkedTxin: txOutputs.TxIn) {
-      BC::Script::CAddress inputAddress;
-      if (BC::Script::extractAddress(*(const BC::Script::CUnspentOutputInfo*)linkedTxin.data(), inputAddress) &&
-          inputAddress == address) {
-        spends = true;
-        break;
-      }
-    }
+  switch (direction) {
+    case BC::DB::EAddrTxDirection::In : return "in";
+    case BC::DB::EAddrTxDirection::Out : return "out";
+    default : return "self";
   }
-  if (!spends)
-    return "in";
-
-  for (const auto &txOut: tx.TxOut) {
-    BC::Script::CAddress outputAddress;
-    if (!BC::Script::extractAddress(txOut, outputAddress) || !(outputAddress == address))
-      return "out";
-  }
-  return "self";
 }
 
 namespace BC {
@@ -325,45 +305,16 @@ void BC::Network::HttpApiConnection::onAddressesTxs(rapidjson::Document &request
     return;
   }
 
-  // The transaction database is not on this path: a history element carries the
-  // position of its transaction and the block file is read directly
   if (!Storage_->AddrHistoryDb_) {
     replyWithError("DATABASE_NOT_ENABLED", "", "", "");
     return;
   }
 
-  // The address tx count arrives with any range read; a probe read of the first
-  // element gets it before the page position can be computed
-  uint64_t total = 0;
-  {
-    DB::CQueryAddrHistory probe;
-    if (Storage_->AddrHistoryDb_->queryAddrHistory(addressHash, 0, 1, probe))
-      total = probe.TotalTxCount;
-  }
-
-  bool isAscending = pagination.sort == "asc";
-  uint64_t from = 0;
-  uint64_t count = 0;
-  if (pagination.offset < total) {
-    if (isAscending) {
-      from = pagination.offset;
-      count = total - pagination.offset;
-    } else {
-      uint64_t end = total - pagination.offset;
-      from = end > pagination.limit ? end - pagination.limit : 0;
-      count = end - from;
-    }
-    if (count > pagination.limit)
-      count = pagination.limit;
-  }
-
-  // balance_change is an item's balance minus the one before it: a page that does not start
-  // the history reads one item more, below its first
-  const size_t below = from > 0 ? 1 : 0;
   DB::CQueryAddrHistory history;
-  if (count)
-    Storage_->AddrHistoryDb_->queryAddrHistory(addressHash, from - below, count + below, history);
-  const size_t shown = history.Items.size() > below ? history.Items.size() - below : 0;
+  if (!Storage_->AddrHistoryDb_->queryAddrHistory(addressHash, pagination.offset, pagination.limit, pagination.sort == "asc", BlockIndex_, *BlockDb_, history)) {
+    replyWithError("DATABASE_CORRUPTED", "", "", "");
+    return;
+  }
 
   xmstream stream;
   reply200(stream);
@@ -375,40 +326,29 @@ void BC::Network::HttpApiConnection::onAddressesTxs(rapidjson::Document &request
     reply.addField("items");
     {
       JSON::Array itemsArray(stream);
-      for (size_t i = 0; i < shown; i++) {
-        // Descending order shows the newest transaction first
-        const size_t k = below + (isAscending ? i : shown - 1 - i);
-        const auto &item = history.Items[k];
-        const BC::Proto::BalanceType before = k ? history.Items[k - 1].Aggregate : BC::Proto::BalanceType{};
-
-        // The element itself says which block paid the address, so a BIP30 repeat
-        // needs no special case: both of its inclusions are elements of this history
-        BC::Common::BlockIndex *index = BlockIndex_.indexByHeight(item.Height);
-        if (!index) {
+      // A BIP30 repeat needs no special case: both of its inclusions are elements of the history
+      for (const DB::CAddrHistoryTx &item: history.Items) {
+        if (!item.Index) {
           replyWithError("BLOCK_NOT_FOUND", "", "", std::to_string(item.Height));
           return;
         }
 
-        DB::CQueryTransactionResult queryResult;
-        if (!DB::readTransactionAt(index, item.TxIndex, item.TxSpan, *BlockDb_, queryResult)) {
-          replyWithError("DATABASE_CORRUPTED", "", "", index->Header.GetHash().getHexLE());
-          return;
-        }
-
-        const bool isCoinbase = queryResult.TxNum == 0;
         itemsArray.addField();
         JSON::Object txObject(stream);
-        serializeTxSummary(txObject, queryResult.Tx.getTxId(), queryResult.Tx, queryResult.LinkedOutputs, index, isCoinbase, item.TxSpan.Size);
-        txObject.addString("balance_change", FormatMoney(BC::Proto::BalanceType(item.Aggregate - before), BC::Configuration::RationalPartSize));
-        txObject.addString("balance_after", FormatMoney(item.Aggregate, BC::Configuration::RationalPartSize));
-        txObject.addString("direction", addressTxDirection(addressHash, queryResult.Tx, queryResult.LinkedOutputs, isCoinbase));
+        txObject.addString("txid", item.TxId.getHexLE());
+        txObject.addInt("block_height", item.Index->Height);
+        txObject.addInt("timestamp", item.Index->Header.Time);
+        txObject.addBoolean("coinbase", item.Coinbase);
+        txObject.addString("balance_change", FormatMoney(BC::Proto::BalanceType(item.After - item.Before), BC::Configuration::RationalPartSize));
+        txObject.addString("balance_after", FormatMoney(item.After, BC::Configuration::RationalPartSize));
+        txObject.addString("direction", addressTxDirection(item.Direction));
       }
     }
 
     reply.addField("pagination");
     {
       JSON::Object paginationObject(stream);
-      paginationObject.addInt("total", total);
+      paginationObject.addInt("total", history.TotalTxCount);
       paginationObject.addInt("limit", pagination.limit);
       paginationObject.addInt("offset", pagination.offset);
     }
@@ -1451,8 +1391,8 @@ void BC::Network::HttpApiConnection::serializeTx(xmstream &stream,
   // "spent by" for every output at once. Without spentdb the fields below stay
   // null: the reply keeps its shape whatever the node is configured with
   std::vector<DB::CQuerySpentResult> spent;
-  if (Storage_->SpentDb_)
-    Storage_->SpentDb_->querySpentOutputs(txid, static_cast<uint32_t>(tx.TxOut.size()), spent);
+  const bool spentKnown = Storage_->SpentDb_ &&
+    Storage_->SpentDb_->querySpentOutputs(txid, static_cast<uint32_t>(tx.TxOut.size()), *BlockDb_, spent);
 
   txObject.addString("txid", txid.getHexLE());
   txObject.addString("hash", tx.getWTxid().getHexLE());
@@ -1492,13 +1432,12 @@ void BC::Network::HttpApiConnection::serializeTx(xmstream &stream,
     JSON::Array inputsArray(stream);
     for (size_t i = 0; i < tx.TxIn.size(); i++) {
       const BC::Proto::CTxIn &txin = tx.TxIn[i];
-      const auto &linkedTxin = txOutputs.TxIn[i];
       std::string address58;
       BC::Script::CAddress address;
       int64_t value = 0;
 
       if (!isCoinbase) {
-        BC::Script::CUnspentOutputInfo *outputInfo = (BC::Script::CUnspentOutputInfo*)linkedTxin.data();
+        BC::Script::CUnspentOutputInfo *outputInfo = (BC::Script::CUnspentOutputInfo*)txOutputs.TxIn[i].data();
         if (BC::Script::extractAddress(*outputInfo, address))
           address58 = BC::Script::addressToString(address, ChainParams_.PublicKeyPrefix, ChainParams_.ScriptPrefix, ChainParams_.Bech32Prefix);
         value = outputInfo->Value;
@@ -1546,14 +1485,14 @@ void BC::Network::HttpApiConnection::serializeTx(xmstream &stream,
         outputObject.addString("value", FormatMoney(txOut.Value, BC::Configuration::RationalPartSize));
         outputObject.addString("script_pub_key", bin2hexLowerCase(txOut.PkScript.begin(), txOut.PkScript.size()));
 
-        if (i < spent.size() && spent[i].Found) {
+        if (spentKnown && spent[i].Found) {
           outputObject.addBoolean("spent", true);
           outputObject.addString("spent_in_txid", spent[i].Value.SpentBy.getHexLE());
           outputObject.addInt("spent_in_input", spent[i].Value.InputIndex);
           outputObject.addInt("spent_at_height", spent[i].Value.Height);
         } else {
-          // No spentdb: unknown, not unspent
-          if (Storage_->SpentDb_)
+          // No spentdb, or it could not be read: unknown, not unspent
+          if (spentKnown)
             outputObject.addBoolean("spent", false);
           else
             outputObject.addNull("spent");

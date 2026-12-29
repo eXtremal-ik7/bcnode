@@ -7,61 +7,119 @@
 namespace BC {
 namespace DB {
 
-bool AddrHistoryDb::queryAddrHistory(const BC::Script::CAddress &address, size_t from, size_t count, CQueryAddrHistory &result)
+template<typename CItem>
+bool CAddrHistoryDb<CItem>::queryAddrHistory(const BC::Script::CAddress &address,
+                                             uint64_t offset,
+                                             uint64_t limit,
+                                             bool ascending,
+                                             BlockInMemoryIndex &blockIndex,
+                                             BlockDatabase &blockDb,
+                                             CQueryAddrHistory &result)
 {
+  result.Items.clear();
+  result.TotalTxCount = 0;
+
+  // The length of the history arrives with any range read; a probe read of the first element gets
+  // it before the position of the page can be computed. One guard for both reads: the length and the
+  // page are of the same history
+  const dbengine::CKvGuard<BC::Script::CAddress> guard = this->Engine_.guard();
   xmstream data;
-  size_t totalTxCount;
-  if (this->query(address, from, count, data, &totalTxCount) && data.sizeOf() % sizeof(CAddrHistoryItem) == 0) {
-    const CAddrHistoryItem *p = (const CAddrHistoryItem*)data.data();
-    size_t itemsNum = data.sizeOf() / sizeof(CAddrHistoryItem);
-    result.Items.assign(p, p + itemsNum);
-    result.TotalTxCount = totalTxCount;
+  size_t total = 0;
+  if (!this->query(guard, address, 0, 1, data, &total))
+    return false;
+  result.TotalTxCount = total;
+  if (offset >= total || !limit)
     return true;
+
+  const uint64_t count = std::min<uint64_t>(limit, total - offset);
+  const uint64_t from = ascending ? offset : total - offset - count;
+  // The balance before an element is that of the one below it: a page that does not start the
+  // history reads one element more
+  const size_t below = from ? 1 : 0;
+  data.reset();
+  if (!this->query(guard, address, from - below, count + below, data, &total))
+    return false;
+  if (data.sizeOf() != (count + below) * sizeof(CItem)) {
+    LOG_F(ERROR, "%s: a history of %zu transactions has a hole", this->name().c_str(), total);
+    return false;
+  }
+  const CItem *items = data.template data<const CItem>();
+
+  std::vector<CTxInfo> rows;
+  if constexpr (ByTxInfo) {
+    std::vector<uint64_t> txNums(count);
+    for (size_t i = 0; i < count; i++)
+      txNums[i] = items[below + i].txNum();
+    if (!blockDb.txInfo().read(txNums, rows))
+      return false;
   }
 
-  return false;
+  result.Items.resize(count);
+  for (size_t i = 0; i < count; i++) {
+    const size_t k = below + i;
+    const CItem &item = items[k];
+    CAddrHistoryTx &tx = result.Items[ascending ? i : count - 1 - i];
+    if constexpr (ByTxInfo) {
+      tx.TxId = rows[i].TxId;
+      tx.Height = rows[i].Height;
+      tx.Coinbase = rows[i].TxIndex == 0;
+      tx.TxInfo = rows[i];
+      tx.Index = blockByTxInfo(blockIndex, item.txNum(), rows[i]);
+    } else {
+      tx.TxId = item.TxId;
+      tx.Height = item.Height;
+      tx.Coinbase = item.Coinbase;
+      tx.Index = blockIndex.indexByHeight(item.Height);
+    }
+    tx.Direction = item.direction();
+    tx.Before = k ? items[k - 1].Aggregate : BC::Proto::BalanceType{};
+    tx.After = item.Aggregate;
+  }
+  return true;
 }
 
-bool AddrHistoryDb::initializeImpl(config4cpp::Configuration*)
+template<typename CItem>
+bool CAddrHistoryDb<CItem>::initializeImpl(config4cpp::Configuration*)
 {
   return true;
 }
 
-template<dbengine::KvArraySink<BC::Script::CAddress, CAddrHistoryItem> CSink>
-void AddrHistoryDb::walkBlock(const CBlockRef &ref, CSink &sink)
+template<typename CItem>
+template<dbengine::KvArraySink<BC::Script::CAddress, CItem> CSink>
+void CAddrHistoryDb<CItem>::walkBlock(const CBlockRef &ref, CSink &sink)
 {
-  const BC::Proto::CBlockValidationData &validationData = *ref.ValidationData;
-  assert(validationData.TxLayout.size() == ref.Block->Vtx.size());
-
   // A transaction gives an address exactly one element, its delta already folded; a zero net
   // change (self-send) still gives one
-  CAddrHistoryItem item;
-  item.Height = ref.Index->Height;
+  CItem item;
   for (const CAddrTouch &touch: ref.AddrTouches) {
-    item.TxIndex = touch.TxIndex;
-    item.TxSpan = validationData.TxLayout[touch.TxIndex];
+    const EAddrTxDirection direction = !touch.InCount ? EAddrTxDirection::In
+      : touch.OutCount == ref.Block->Vtx[touch.TxIndex].TxOut.size() ? EAddrTxDirection::Self
+      : EAddrTxDirection::Out;
+    item.setTx(ref, touch.TxIndex, direction);
     // The delta; the tail folds it into the running balance
     item.Aggregate = touch.Received - touch.Sent;
     sink.append(touch.Address, item);
   }
 }
 
-std::unique_ptr<dbengine::CKvSegmentLayers<BC::Script::CAddress>> AddrHistoryDb::buildSegmentLayer(CBlockBatch batch, CParallelRunner &runner)
+template<typename CItem>
+std::unique_ptr<dbengine::CKvSegmentLayers<BC::Script::CAddress>> CAddrHistoryDb<CItem>::buildSegmentLayer(CBlockBatch batch, CParallelRunner &runner)
 {
   return this->buildSegmentLayers(runner, batch.size(), AddrPrefixSkipBits,
                                   [batch](size_t i) { return batch[i].AddrTouches.size(); },
                                   [this, batch](size_t i, auto &sink) { walkBlock(batch[i], sink); });
 }
 
-void AddrHistoryDb::connect(CBlockBatch batch, BlockInMemoryIndex&, BlockDatabase&)
+template<typename CItem>
+void CAddrHistoryDb<CItem>::connect(CBlockBatch batch, BlockInMemoryIndex&, BlockDatabase&)
 {
-  if (segmentBatch(batch) && SegmentRunner_) {
-    auto layers = buildSegmentLayer(batch, *SegmentRunner_);
-    commitSegment(*layers, batch.back().Index->Header.GetHash());
+  if (segmentBatch(batch) && this->SegmentRunner_) {
+    auto layers = buildSegmentLayer(batch, *this->SegmentRunner_);
+    this->commitSegment(*layers, batch.back().Index->Header.GetHash());
     return;
   }
 
-  dbengine::CKvWriter<BC::Script::CAddress> writer = liveWriter();
+  dbengine::CKvWriter<BC::Script::CAddress> writer = this->liveWriter();
   // Two passes: a tail is allocated once at its final length, so the window ends up holding
   // exactly what these blocks add
   KeyIds_.clear();
@@ -81,20 +139,21 @@ void AddrHistoryDb::connect(CBlockBatch batch, BlockInMemoryIndex&, BlockDatabas
 
   for (const CTouch &touch: Touches_)
     cursors[touch.KeyId].append(touch.Item);
-  commit(writer, batch.back().Index->Header.GetHash());
+  this->commit(writer, batch.back().Index->Header.GetHash());
 }
 
-void AddrHistoryDb::disconnect(const BC::Common::BlockIndex *index,
+template<typename CItem>
+void CAddrHistoryDb<CItem>::disconnect(const BC::Common::BlockIndex *index,
                                    const BC::Proto::CBlock &block,
                                    const BC::Proto::CBlockLinkedOutputs &linkedOutputs,
                                    const BC::Proto::CBlockValidationData&,
                                    BlockInMemoryIndex&,
                                    BlockDatabase&)
 {
-  dbengine::CKvWriter<BC::Script::CAddress> writer = liveWriter();
+  dbengine::CKvWriter<BC::Script::CAddress> writer = this->liveWriter();
   // Nothing to undo, but the position still moves off this block
   if (block.Vtx.empty()) {
-    commit(writer, index->Header.HashPrevBlock);
+    this->commit(writer, index->Header.HashPrevBlock);
     return;
   }
 
@@ -153,8 +212,11 @@ void AddrHistoryDb::disconnect(const BC::Common::BlockIndex *index,
 
   for (const auto &addr: txMap)
     this->truncate(writer, addr.first, addr.second);
-  commit(writer, index->Header.HashPrevBlock);
+  this->commit(writer, index->Header.HashPrevBlock);
 }
+
+template class CAddrHistoryDb<CAddrHistoryRef>;
+template class CAddrHistoryDb<CAddrHistoryValue>;
 
 }
 }

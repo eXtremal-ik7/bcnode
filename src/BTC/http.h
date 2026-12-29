@@ -147,7 +147,7 @@ public:
 
   void serializeBlock(xmstream &stream, const BC::Common::BlockIndex *index, const BC::Proto::CTransaction &coinbase, uint64_t txCount, const BC::Proto::BlockHashTy &hash);
   void serializeTx(xmstream &stream, const BC::Proto::CTransaction &tx, const BC::Proto::CTxLinkedOutputs &txOutputs, const BC::Common::BlockIndex *index, bool isCoinbase, uint64_t confirmations);
-  // The short form of a transaction in the lists (block, address, mempool): no inputs and
+  // The short form of a transaction in the lists (block, mempool): no inputs and
   // outputs, so no address encoding and no spentdb. The full form is txs/by_txid
   void serializeTxSummary(JSON::Object &txObject, const BC::Proto::TxHashTy &txid, const BC::Proto::CTransaction &tx, const BC::Proto::CTxLinkedOutputs &txOutputs, const BC::Common::BlockIndex *index, bool isCoinbase, uint32_t sizeBytes);
   void serializeMempoolTx(xmstream &stream, const BC::Mempool::CRecord &record);

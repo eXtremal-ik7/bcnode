@@ -588,6 +588,44 @@ public:
     return lookup(guard, kvShardOf(key, hash, ShardsNum_, ShardByPrefix_), key, hash, callback, diskCallback);
   }
 
+  // The records of keys that begin with the same prefixSize bytes: one pass over them on the disk,
+  // where they lie together, instead of a lookup for each. callback(key, data, size), in no order;
+  // the disk gives every key of the prefix, asked for or not.
+  // Shards must be cut by the prefix, and the filters of the files built for it. False when the disk
+  // could not be read: what came to the callback is not all there is
+  template<typename F>
+  bool findRun(const CKvGuard<CKey> &guard, const CKey *keys, size_t count, size_t prefixSize, F &&callback) const {
+    assert(ShardByPrefix_ && prefixSize >= sizeof(uint64_t));
+    if (!count)
+      return true;
+    const typename CKvView<CKey>::CShardView &shard = guard.view()->Shards[kvShardOf(keys[0], 0, ShardsNum_, true)];
+    size_t missed = 0;
+    for (size_t i = 0; i < count; i++)
+      missed += !probeLayers(shard, keys[i], std::hash<CKey>()(keys[i]), [&](const void *data, size_t size) { callback(keys[i], data, size); });
+    if (!missed)
+      return true;
+
+    rocksdb::ReadOptions options;
+    options.snapshot = shard.Disk.get()->Snapshot;
+    options.prefix_same_as_start = true;
+    std::unique_ptr<rocksdb::Iterator> It(shard.Disk.get()->Db->NewIterator(options));
+    for (It->Seek(rocksdb::Slice(reinterpret_cast<const char*>(keys), prefixSize)); It->Valid(); It->Next()) {
+      if (It->key().size() != sizeof(CKey) || memcmp(It->key().data(), keys, prefixSize) != 0)
+        break;
+      CKey key;
+      memcpy(static_cast<void*>(&key), It->key().data(), sizeof(CKey));
+      // A layer has the last word on its keys, a deletion too
+      if (!probeLayers(shard, key, std::hash<CKey>()(key), [](const void*, size_t) {}))
+        callback(key, It->value().data(), It->value().size());
+    }
+    // An iterator that failed stops as one that reached the end
+    if (!It->status().ok()) {
+      LOG_F(ERROR, "can't read a run of records: %s", It->status().ToString().c_str());
+      return false;
+    }
+    return true;
+  }
+
   // One shard of the pinned revision, for the families that fold every layer
   // themselves: oldest first, the last layer cut at the revision's Watermark,
   // every other one read whole
@@ -622,16 +660,23 @@ private:
     return 0;
   }
 
-  template<typename F, typename D>
-  bool lookup(const CKvGuard<CKey> &guard, size_t shardIndex, const CKey &key, size_t hash, F &&callback, D &&diskCallback) const {
-    // Newest first, stopping on the first hit including a tombstone: otherwise
-    // a deleted key resurrects from below
-    const typename CKvView<CKey>::CShardView &shard = guard.view()->Shards[shardIndex];
+  // Newest first, stopping on the first hit including a tombstone: otherwise a deleted key
+  // resurrects from below. The answers of probeLayer
+  template<typename F>
+  static int probeLayers(const typename CKvView<CKey>::CShardView &shard, const CKey &key, size_t hash, F &&callback) {
     for (size_t j = shard.Layers.size(); j-- > 0; ) {
       const uint32_t watermark = j + 1 == shard.Layers.size() ? shard.Watermark : UINT32_MAX;
       if (int rc = probeLayer(shard.Layers[j].get(), watermark, key, hash, callback))
-        return rc > 0;
+        return rc;
     }
+    return 0;
+  }
+
+  template<typename F, typename D>
+  bool lookup(const CKvGuard<CKey> &guard, size_t shardIndex, const CKey &key, size_t hash, F &&callback, D &&diskCallback) const {
+    const typename CKvView<CKey>::CShardView &shard = guard.view()->Shards[shardIndex];
+    if (int rc = probeLayers(shard, key, hash, callback))
+      return rc > 0;
 
     // The disk at the revision of this view: layers and snapshot are one pair
     rocksdb::ReadOptions options;

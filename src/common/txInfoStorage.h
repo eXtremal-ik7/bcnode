@@ -11,9 +11,29 @@
 #include <filesystem>
 #include <memory>
 #include <type_traits>
+#include <vector>
 
 class BlockInMemoryIndex;
 class CParallelRunner;
+
+// The number of a transaction in txinfo as the databases store it: 38 bits are in use (FilesLimit),
+// the two above them are free for the database
+#pragma pack(push, 1)
+class CTxNum {
+public:
+  static constexpr unsigned Bits = 38;
+
+  CTxNum() = default;
+  explicit CTxNum(uint64_t value) : Low_(static_cast<uint32_t>(value)), High_(static_cast<uint8_t>(value >> 32)) {}
+  uint64_t get() const { return Low_ | static_cast<uint64_t>(High_) << 32; }
+
+private:
+  uint32_t Low_;
+  uint8_t High_;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(CTxNum) == 5);
 
 // Where one transaction lies: in its block and in the linked outputs record of the block. Written
 // to the disk as it is
@@ -50,12 +70,16 @@ public:
   bool append(const CTxInfo *rows, size_t rowsNum, const CTxInfoBlock *blocks, size_t blocksNum);
   // Any thread
   bool read(uint64_t firstTxNum, CTxInfo *rows, size_t rowsNum);
+  // Rows from different places: all of them are announced to the system before the first is read. A
+  // number that repeats the one before it is read once
+  bool read(const std::vector<uint64_t> &txNums, std::vector<CTxInfo> &rows);
 
 private:
   // A row is found by a shift and a mask; a full file is 940 MB
   static constexpr unsigned FileRowsLog2 = 24;
   static constexpr uint64_t FileRows = 1ull << FileRowsLog2;
   static constexpr uint64_t FilesLimit = 16384;
+  static_assert(FileRows * FilesLimit == 1ull << CTxNum::Bits);
 
   std::filesystem::path rowsPath(uint64_t fileNo) const;
   bool loadBlocks(uint64_t storedRows, BlockInMemoryIndex &blockIndex, CParallelRunner &runner);

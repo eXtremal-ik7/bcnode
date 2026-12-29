@@ -51,7 +51,9 @@ public:
             bool archiveEnabled,
             config4cpp::Configuration *cfg);
 
-  bool purge(config4cpp::Configuration *cfg, std::filesystem::path &dataDir);
+  // Removes the databases of the config; txInfoErased: txinfo goes too, and with it every database
+  // that refers to transactions by number, enabled or not
+  bool purge(config4cpp::Configuration *cfg, std::filesystem::path &dataDir, bool txInfoErased);
 
   // A coin whose chain state does not end with the utxo set keeps the rest in databases of its
   // own (X::coinDatabases). They are part of the chain, not of the archive's menu: no config

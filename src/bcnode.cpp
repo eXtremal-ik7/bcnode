@@ -420,7 +420,7 @@ int main(int argc, char **argv)
     }
 
     // Remove all archive databases
-    if (!context.Archive.purge(cfg, context.DataDir))
+    if (!context.Archive.purge(cfg, context.DataDir, gReindex))
       return 1;
   }
 

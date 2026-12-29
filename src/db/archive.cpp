@@ -271,7 +271,7 @@ bool Archive::checkTxInfo(BaseInterface &db,
 
   if (!valid) {
     LOG_F(ERROR,
-          "%s does not match txinfo at block %u: delete it together with %s, both are built again from the blocks",
+          "%s does not match txinfo at block %u: delete %s and all of txdb, addrhistorydb and spentdb, they are built again from the blocks",
           db.name().c_str(),
           last->Height,
           pathToUtf8(blockDb.indexDir() / "txinfo").c_str());
@@ -429,12 +429,16 @@ bool Archive::init(BlockInMemoryIndex &blockIndex,
 
     if (strcmp(enabledDatabases[i], "addrhistorydb") == 0) {
       AllDb_.emplace_back(new AddrHistoryDb());
+    } else if (strcmp(enabledDatabases[i], "addrhistorydb.denorm") == 0) {
+      AllDb_.emplace_back(new AddrHistoryDenormDb());
     } else if (strcmp(enabledDatabases[i], "addrdb") == 0) {
       AllDb_.emplace_back(new AddrDb());
     } else if (strcmp(enabledDatabases[i], "txdb") == 0) {
       AllDb_.emplace_back(new TxDb());
-    } else if (strcmp(enabledDatabases[i], "spentdb.denorm") == 0) {
+    } else if (strcmp(enabledDatabases[i], "spentdb") == 0) {
       AllDb_.emplace_back(new SpentDb());
+    } else if (strcmp(enabledDatabases[i], "spentdb.denorm") == 0) {
+      AllDb_.emplace_back(new SpentDenormDb());
     } else if (strcmp(enabledDatabases[i], "blockstatsdb") == 0) {
       if (!CBlockFactsOf<BC::Configuration>::Known) {
         LOG_F(ERROR, "blockstatsdb: this coin does not count the money of its blocks yet");
@@ -550,7 +554,7 @@ bool Archive::init(BlockInMemoryIndex &blockIndex,
   return connected;
 }
 
-bool Archive::purge(config4cpp::Configuration *cfg, std::filesystem::path &dataDir)
+bool Archive::purge(config4cpp::Configuration *cfg, std::filesystem::path &dataDir, bool txInfoErased)
 {
   config4cpp::StringVector enabledDatabases;
   cfg->lookupList("archive", "databases", enabledDatabases, config4cpp::StringVector());
@@ -563,6 +567,10 @@ bool Archive::purge(config4cpp::Configuration *cfg, std::filesystem::path &dataD
   addCoinDatabases(coinDatabases);
   for (const auto &db: coinDatabases)
     names.push_back(db->name());
+  // The transactions get new numbers: a database that holds the old ones must not be there when
+  // the config turns it on again
+  if (txInfoErased)
+    names.insert(names.end(), {"txdb", "addrhistorydb", "spentdb"});
 
   for (const std::string &name: names) {
     std::string scope = "archive." + name;

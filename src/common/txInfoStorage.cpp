@@ -162,11 +162,36 @@ bool CTxInfoStorage::read(uint64_t firstTxNum, CTxInfo *rows, size_t rowsNum)
     const uint64_t row = firstTxNum & (FileRows - 1);
     const size_t count = std::min<uint64_t>(rowsNum, FileRows - row);
     if (fileNo >= FilesLimit || !RowsFiles_[fileNo].isOpened() ||
-        !readWhole(RowsFiles_[fileNo], rows, row * sizeof(CTxInfo), count * sizeof(CTxInfo)))
+        !readWhole(RowsFiles_[fileNo], rows, row * sizeof(CTxInfo), count * sizeof(CTxInfo))) {
+      LOG_F(ERROR, "txinfo: can't read row %llu", static_cast<unsigned long long>(firstTxNum));
       return false;
+    }
     rows += count;
     firstTxNum += count;
     rowsNum -= count;
+  }
+  return true;
+}
+
+bool CTxInfoStorage::read(const std::vector<uint64_t> &txNums, std::vector<CTxInfo> &rows)
+{
+  if (txNums.size() > 1) {
+    for (size_t i = 0; i < txNums.size(); i++) {
+      const uint64_t txNum = txNums[i];
+      if (i && txNum == txNums[i - 1])
+        continue;
+      const uint64_t fileNo = txNum >> FileRowsLog2;
+      if (fileNo < FilesLimit && RowsFiles_[fileNo].isOpened())
+        RowsFiles_[fileNo].prefetch((txNum & (FileRows - 1)) * sizeof(CTxInfo), sizeof(CTxInfo));
+    }
+  }
+
+  rows.resize(txNums.size());
+  for (size_t i = 0; i < txNums.size(); i++) {
+    if (i && txNums[i] == txNums[i - 1])
+      rows[i] = rows[i - 1];
+    else if (!read(txNums[i], &rows[i], 1))
+      return false;
   }
   return true;
 }
