@@ -192,6 +192,7 @@ private:
     cfg.ShardByPrefix = true;
   }
   bool initializeImpl(config4cpp::Configuration *cfg) override;
+  void columnFamilyOptions(const std::string &name, rocksdb::ColumnFamilyOptions &options, const std::shared_ptr<rocksdb::Cache> &blockCache) override;
 
   // No-dump warmup: one streaming pass over the shards, inserting every
   // record with its true creation height; the floor eviction keeps roughly

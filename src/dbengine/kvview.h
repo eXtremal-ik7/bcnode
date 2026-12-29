@@ -426,15 +426,9 @@ public:
     for (size_t i = 0; i < ShardsNum_; i++) {
       CLayer<CKey> *era = ActiveEra_[i].get();
       if (!era) {
-        // Sized once for the era: the map by what the previous full era of the
-        // shard held. A fixed guess per byte of arena misses by an order of
-        // magnitude either way - tails and records are not the same.
-        // The margin is the growth threshold and nothing more: an era is
-        // bounded by bytes and the record of a family has a fixed size, so the
-        // key count barely moves between eras. Rounding up to a power of two
-        // adds up to another 2x on top by itself
-        const size_t records = LastEraUsed_[i] ? LastEraUsed_[i] + LastEraUsed_[i] / 3 : EraBytes_ / 48;
-        era = new CLayer<CKey>(EraBytes_, records);
+        // The map grows with the era: sized for a full one it held hundreds of MB per shard
+        // from the first block on, and blocks fill an era for days
+        era = new CLayer<CKey>(EraBytes_, EraMapRecords);
         ActiveEra_[i] = era;
       }
       writer.Layers_[i] = era;
@@ -731,11 +725,6 @@ private:
       return;
     }
     era->Bytes = era->bytes();
-    // What the next era of this shard sizes its map by. Only an era that
-    // filled counts: one cut short by a checkpoint holds a fraction of the
-    // keys and would size the next map for a fraction of what it needs
-    if (era->Bytes >= EraBytes_)
-      LastEraUsed_[i] = era->used();
     // release: a flusher that reads this seq through an older view must see
     // every record and the metadata written above
     era->Seq.store(NextSeq_++, std::memory_order_release);
@@ -856,14 +845,15 @@ private:
   }
 
 private:
+  // What the map of a fresh era starts with
+  static constexpr size_t EraMapRecords = 65536;
+
   std::string Name_;
   size_t ShardsNum_ = 0;
 
   // The active era per shard, mutator thread only: views hold their own
   // references, the flusher meets an era only through a view, once frozen
   std::array<intrusive_ptr<CLayer<CKey>>, MaxShards> ActiveEra_;
-  // Keys the last frozen era of the shard held, zero until there was one
-  std::array<size_t, MaxShards> LastEraUsed_{};
   size_t EraBytes_ = 256u << 20;
   size_t FlushMinLayers_ = 1;
   size_t AdmissionLayers_ = MaxUnflushedLayers;

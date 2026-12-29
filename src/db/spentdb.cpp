@@ -82,9 +82,7 @@ void CSpentDb<CValue>::columnFamilyOptions(const std::string&, rocksdb::ColumnFa
   // Capped and not fixed: the service keys of the shard lie here too, and they are shorter
   options.prefix_extractor.reset(rocksdb::NewCappedPrefixTransform(sizeof(BC::Proto::TxHashTy)));
   options.memtable_whole_key_filtering = false;
-  rocksdb::BlockBasedTableOptions tableOptions;
-  tableOptions.block_cache = blockCache;
-  tableOptions.filter_policy.reset(rocksdb::NewBloomFilterPolicy(10));
+  rocksdb::BlockBasedTableOptions tableOptions = dbengine::kvTableOptions(blockCache);
   tableOptions.whole_key_filtering = false;
   options.table_factory.reset(rocksdb::NewBlockBasedTableFactory(tableOptions));
 }

@@ -187,8 +187,10 @@ public:
     if (!isIndexCfName(name))
       return;
 
-    rocksdb::BlockBasedTableOptions tableOptions;
-    tableOptions.block_cache = blockCache;
+    rocksdb::BlockBasedTableOptions tableOptions = kvTableOptions(blockCache);
+    tableOptions.filter_policy.reset();
+    // Read by scans only
+    tableOptions.block_size = 65536;
     options.table_factory.reset(rocksdb::NewBlockBasedTableFactory(tableOptions));
     options.memtable_whole_key_filtering = false;
     options.memtable_prefix_bloom_size_ratio = 0;

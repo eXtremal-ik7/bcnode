@@ -71,6 +71,16 @@ bool UTXODb::query(const BC::Proto::BlockHashTy &txid, unsigned txoutIdx, xvecto
   });
 }
 
+// Small next to the archive and read by validation: the fastest lookup is worth its 300 MB
+void UTXODb::columnFamilyOptions(const std::string&, rocksdb::ColumnFamilyOptions &options, const std::shared_ptr<rocksdb::Cache> &blockCache)
+{
+  rocksdb::BlockBasedTableOptions tableOptions = dbengine::kvTableOptions(blockCache);
+  tableOptions.block_size = 4096;
+  tableOptions.index_block_restart_interval = 1;
+  options.table_factory.reset(rocksdb::NewBlockBasedTableFactory(tableOptions));
+  options.optimize_filters_for_hits = false;
+}
+
 bool UTXODb::initializeImpl(config4cpp::Configuration *cfg)
 {
   int cacheSizeMb = cfg->lookupInt("utxo", "cacheSizeMb", 1024);

@@ -50,6 +50,17 @@ inline std::shared_ptr<rocksdb::Cache> kvBlockCache(config4cpp::Configuration *c
   return cache;
 }
 
+// The shape of the tables. Their index and filters stay on the heap, a full archive has billions
+// of keys, so the shape is what the memory of a node goes to
+inline rocksdb::BlockBasedTableOptions kvTableOptions(const std::shared_ptr<rocksdb::Cache> &blockCache) {
+  rocksdb::BlockBasedTableOptions options;
+  options.block_cache = blockCache;
+  options.block_size = 8192;
+  options.index_block_restart_interval = 16;
+  options.filter_policy.reset(rocksdb::NewBloomFilterPolicy(10));
+  return options;
+}
+
 // The pool compaction runs on, set once for every database of the process
 static constexpr rocksdb::CpuPriority CompactionPriority = rocksdb::CpuPriority::kLow;
 
@@ -135,16 +146,15 @@ public:
       options.allow_concurrent_memtable_write = false;
 
       // Point lookups dominate: bloom filters cut dead probes of SST files
-      // and of the memtable on Get
-      rocksdb::BlockBasedTableOptions tableOptions;
-      tableOptions.filter_policy.reset(rocksdb::NewBloomFilterPolicy(10));
+      // and of the memtable on Get. The bottom level goes without: nearly all of the keys are
+      // there, and so is nearly every key asked for
+      options.optimize_filters_for_hits = true;
 
       // rocksdb's own default size, until there is a measurement that asks for
       // another: a catch-up leaves the cache empty from end to end - its reads
       // are answered by the bloom filters, which live outside it
       std::shared_ptr<rocksdb::Cache> blockCache = kvBlockCache(cfg);
-      tableOptions.block_cache = blockCache;
-      options.table_factory.reset(rocksdb::NewBlockBasedTableFactory(tableOptions));
+      options.table_factory.reset(rocksdb::NewBlockBasedTableFactory(kvTableOptions(blockCache)));
       options.memtable_prefix_bloom_size_ratio = 0.05;
       options.memtable_whole_key_filtering = true;
 
