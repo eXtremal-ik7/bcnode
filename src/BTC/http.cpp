@@ -43,6 +43,13 @@ static const char *addressTxDirection(BC::DB::EAddrTxDirection direction)
 namespace BC {
 namespace Network {
 
+// The hash of a block as the next one names it, without computing it again
+static BC::Proto::BlockHashTy blockHash(const BC::Common::BlockIndex *index)
+{
+  const BC::Common::BlockIndex *next = index->Next;
+  return next ? next->Header.HashPrevBlock : index->Header.GetHash();
+}
+
 // The coinbase and the number of transactions, without the rest of the block: out of the block still
 // held in memory, or out of the beginning of the stored one
 static bool readCoinbase(BC::Common::BlockIndex *index, BlockDatabase &blockDb, BC::Proto::CTransaction &coinbase, uint64_t &txCount)
@@ -381,9 +388,8 @@ void BC::Network::HttpApiConnection::onBlocksByHash(rapidjson::Document &request
     return;
   }
 
-  BC::Proto::CTransaction coinbase;
-  uint64_t txCount;
-  if (!readCoinbase(index, *BlockDb_, coinbase, txCount)) {
+  CBlockSummary summary;
+  if (!readBlockSummary(index, summary)) {
     replyWithError("DATABASE_CORRUPTED", "", "" ,"");
     return;
   }
@@ -395,7 +401,7 @@ void BC::Network::HttpApiConnection::onBlocksByHash(rapidjson::Document &request
   {
     JSON::Object reply(stream);
     reply.addField("block");
-    serializeBlock(stream, index, coinbase, txCount, hash);
+    serializeBlock(stream, index, summary);
   }
   finishChunk(stream, offset);
   aioWrite(Socket_, stream.data(), stream.sizeOf(), afWaitAll, 0, writeCb, this);
@@ -419,9 +425,8 @@ void BC::Network::HttpApiConnection::onBlocksByHeight(rapidjson::Document &reque
     return;
   }
 
-  BC::Proto::CTransaction coinbase;
-  uint64_t txCount;
-  if (!readCoinbase(index, *BlockDb_, coinbase, txCount)) {
+  CBlockSummary summary;
+  if (!readBlockSummary(index, summary)) {
     replyWithError("DATABASE_CORRUPTED", "", "" ,"");
     return;
   }
@@ -433,7 +438,7 @@ void BC::Network::HttpApiConnection::onBlocksByHeight(rapidjson::Document &reque
   {
     JSON::Object reply(stream);
     reply.addField("block");
-    serializeBlock(stream, index, coinbase, txCount, index->Header.GetHash());
+    serializeBlock(stream, index, summary);
   }
   finishChunk(stream, offset);
   aioWrite(Socket_, stream.data(), stream.sizeOf(), afWaitAll, 0, writeCb, this);
@@ -447,9 +452,8 @@ void BC::Network::HttpApiConnection::onBlocksLatest(rapidjson::Document&)
     return;
   }
 
-  BC::Proto::CTransaction coinbase;
-  uint64_t txCount;
-  if (!readCoinbase(index, *BlockDb_, coinbase, txCount)) {
+  CBlockSummary summary;
+  if (!readBlockSummary(index, summary)) {
     replyWithError("DATABASE_CORRUPTED", "", "" ,"");
     return;
   }
@@ -461,7 +465,7 @@ void BC::Network::HttpApiConnection::onBlocksLatest(rapidjson::Document&)
   {
     JSON::Object reply(stream);
     reply.addField("block");
-    serializeBlock(stream, index, coinbase, txCount, index->Header.GetHash());
+    serializeBlock(stream, index, summary);
   }
   finishChunk(stream, offset);
   aioWrite(Socket_, stream.data(), stream.sizeOf(), afWaitAll, 0, writeCb, this);
@@ -520,15 +524,14 @@ void BC::Network::HttpApiConnection::onBlocksList(rapidjson::Document &request)
       JSON::Array itemsArray(stream);
       uint64_t i = 0;
       while (current && i < pagination.limit) {
-        BC::Proto::CTransaction coinbase;
-        uint64_t txCount;
-        if (!readCoinbase(current, *BlockDb_, coinbase, txCount)) {
+        CBlockSummary summary;
+        if (!readBlockSummary(current, summary)) {
           replyWithError("DATABASE_CORRUPTED", "", "" ,"");
           return;
         }
 
         itemsArray.addField();
-        serializeBlock(stream, current, coinbase, txCount, current->Header.GetHash());
+        serializeBlock(stream, current, summary);
 
         i++;
         current = isAscending ? current->Next : current->Prev;
@@ -1327,24 +1330,45 @@ void BC::Network::HttpApiConnection::replyWithError(const std::string &code,
   aioWrite(Socket_, stream.data(), stream.sizeOf(), afWaitAll, 0, writeCb, this);
 }
 
+bool BC::Network::HttpApiConnection::readBlockSummary(BC::Common::BlockIndex *index, CBlockSummary &summary)
+{
+  if (!index->ready())
+    return false;
+
+  // A small record of the database instead of the beginning of the block. It has the blocks of the
+  // chain only, and may be a few behind
+  CBlockFacts facts;
+  if (Storage_->BlockStatsDb_ && Storage_->BlockStatsDb_->queryBlockFacts(*index, facts)) {
+    summary.TxCount = facts.Transactions;
+    summary.Reward = facts.Reward;
+    summary.Fees = facts.Fees;
+    return true;
+  }
+
+  BC::Proto::CTransaction coinbase;
+  if (!readCoinbase(index, *BlockDb_, coinbase, summary.TxCount))
+    return false;
+  for (const auto &txOut: coinbase.TxOut)
+    summary.Reward += txOut.Value;
+  return true;
+}
+
 void BC::Network::HttpApiConnection::serializeBlock(xmstream &stream,
                                                     const BC::Common::BlockIndex *index,
-                                                    const BC::Proto::CTransaction &coinbase,
-                                                    uint64_t txCount,
-                                                    const BC::Proto::BlockHashTy &hash)
+                                                    const CBlockSummary &summary)
 {
   uint32_t bits = xhtobe(index->Header.Bits);
 
   JSON::Object blockObject(stream);
   blockObject.addInt("height", index->Height);
-  blockObject.addString("hash", hash.getHexLE());
+  blockObject.addString("hash", blockHash(index).getHexLE());
   if (index->Prev)
-    blockObject.addString("previous_hash", index->Prev->Header.GetHash().getHexLE());
+    blockObject.addString("previous_hash", index->Header.HashPrevBlock.getHexLE());
   else
     blockObject.addNull("previous_hash");
 
   if (index->Next)
-    blockObject.addString("next_hash", index->Next->Header.GetHash().getHexLE());
+    blockObject.addString("next_hash", blockHash(index->Next).getHexLE());
   else
     blockObject.addNull("next_hash");
 
@@ -1355,19 +1379,18 @@ void BC::Network::HttpApiConnection::serializeBlock(xmstream &stream,
   addNonce(blockObject, index->Header.Nonce);
   blockObject.addInt("size_bytes", index->SerializedBlockSize);
   blockObject.addNull("weight");
-  blockObject.addInt("tx_count", txCount);
+  blockObject.addInt("tx_count", summary.TxCount);
   blockObject.addDouble("difficulty", BC::Common::GetDifficulty(index->Header, ChainParams_));
   if constexpr (CPowAlgos::Count > 1)
     blockObject.addString("pow_algo", CPowAlgos::name(CPowAlgos::of(index->Header)));
   // As in Core: the best block has one confirmation, a transaction of the mempool none
   blockObject.addInt("confirmations", BlockIndex_.best()->Height - index->Height + 1);
 
-  int64_t reward = 0;
-  for (const auto &txOut : coinbase.TxOut)
-    reward += txOut.Value;
-
-  blockObject.addString("reward", FormatMoney(reward, BC::Configuration::RationalPartSize));
-  blockObject.addNull("fees_total");
+  blockObject.addString("reward", FormatMoney(summary.Reward, BC::Configuration::RationalPartSize));
+  if (summary.Fees)
+    blockObject.addString("fees_total", FormatMoney(*summary.Fees, BC::Configuration::RationalPartSize));
+  else
+    blockObject.addNull("fees_total");
   blockObject.addBoolean("is_orphan", !index->hasFlags(BFOnChain));
 }
 

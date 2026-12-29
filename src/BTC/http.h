@@ -5,6 +5,7 @@
 #include "common/intrusive_ptr.h"
 #include <asyncio/asyncio.h>
 #include <p2putils/HttpRequestParse.h>
+#include <optional>
 #include <unordered_map>
 
 #include "BC/bc.h"
@@ -145,7 +146,15 @@ public:
   // transaction: the databases keyed by txid hold one of its two inclusions
   const BTC::Common::CBIP30Repeat *bip30Repeat(const BC::Proto::TxHashTy &txid) const;
 
-  void serializeBlock(xmstream &stream, const BC::Common::BlockIndex *index, const BC::Proto::CTransaction &coinbase, uint64_t txCount, const BC::Proto::BlockHashTy &hash);
+  // What a block says of itself beyond its index entry
+  struct CBlockSummary {
+    uint64_t TxCount = 0;
+    int64_t Reward = 0;
+    // Known to the block statistics database alone
+    std::optional<int64_t> Fees;
+  };
+  bool readBlockSummary(BC::Common::BlockIndex *index, CBlockSummary &summary);
+  void serializeBlock(xmstream &stream, const BC::Common::BlockIndex *index, const CBlockSummary &summary);
   void serializeTx(xmstream &stream, const BC::Proto::CTransaction &tx, const BC::Proto::CTxLinkedOutputs &txOutputs, const BC::Common::BlockIndex *index, bool isCoinbase, uint64_t confirmations);
   // The short form of a transaction in the lists (block, mempool): no inputs and
   // outputs, so no address encoding and no spentdb. The full form is txs/by_txid
