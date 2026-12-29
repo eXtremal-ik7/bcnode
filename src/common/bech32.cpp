@@ -4,6 +4,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "bech32.h"
+#include <array>
 
 namespace {
 
@@ -23,66 +24,47 @@ const int8_t CharsetRev[128] = {
 constexpr uint32_t Bech32Const = 1;
 constexpr uint32_t Bech32mConst = 0x2bc830a3;
 
-uint32_t polymod(const std::vector<uint8_t> &values)
-{
-  static const uint32_t Generator[5] = {0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3};
-  uint32_t chk = 1;
-  for (uint8_t value: values) {
-    uint8_t top = chk >> 25;
-    chk = (chk & 0x1ffffff) << 5 ^ value;
-    for (int i = 0; i < 5; i++)
-      chk ^= (top >> i) & 1 ? Generator[i] : 0;
+// What the five bits pushed out of the checksum fold back into it
+constexpr std::array<uint32_t, 32> PolymodTable = [] {
+  constexpr uint32_t Generator[5] = {0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3};
+  std::array<uint32_t, 32> table{};
+  for (unsigned top = 0; top < 32; top++) {
+    for (unsigned i = 0; i < 5; i++)
+      table[top] ^= (top >> i) & 1 ? Generator[i] : 0;
   }
+  return table;
+}();
+
+inline uint32_t polymod(uint32_t chk, uint8_t value)
+{
+  return ((chk & 0x1ffffff) << 5 ^ value) ^ PolymodTable[chk >> 25];
+}
+
+uint32_t polymodHrp(const std::string &hrp)
+{
+  uint32_t chk = 1;
+  for (char c: hrp)
+    chk = polymod(chk, static_cast<uint8_t>(c) >> 5);
+  chk = polymod(chk, 0);
+  for (char c: hrp)
+    chk = polymod(chk, c & 31);
   return chk;
 }
 
-void hrpExpand(const std::string &hrp, std::vector<uint8_t> &out)
-{
-  for (char c: hrp)
-    out.push_back(c >> 5);
-  out.push_back(0);
-  for (char c: hrp)
-    out.push_back(c & 31);
-}
-
-// General power-of-2 base conversion (BIP173 reference)
-bool convertBits(const uint8_t *in, size_t inSize, unsigned fromBits, unsigned toBits, bool pad, std::vector<uint8_t> &out)
+// Five bit values into bytes, the padding checked (BIP173 reference)
+bool toBytes(const uint8_t *in, size_t inSize, std::vector<uint8_t> &out)
 {
   uint32_t acc = 0;
   unsigned bits = 0;
-  const uint32_t maxv = (1u << toBits) - 1;
-  const uint32_t maxAcc = (1u << (fromBits + toBits - 1)) - 1;
   for (size_t i = 0; i < inSize; i++) {
-    acc = ((acc << fromBits) | in[i]) & maxAcc;
-    bits += fromBits;
-    while (bits >= toBits) {
-      bits -= toBits;
-      out.push_back((acc >> bits) & maxv);
+    acc = ((acc << 5) | in[i]) & 0xfff;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back((acc >> bits) & 0xff);
     }
   }
-  if (pad) {
-    if (bits)
-      out.push_back((acc << (toBits - bits)) & maxv);
-  } else if (bits >= fromBits || ((acc << (toBits - bits)) & maxv)) {
-    return false;
-  }
-  return true;
-}
-
-std::string encode(const std::string &hrp, const std::vector<uint8_t> &values, uint32_t checksumConst)
-{
-  std::vector<uint8_t> data;
-  hrpExpand(hrp, data);
-  data.insert(data.end(), values.begin(), values.end());
-  data.resize(data.size() + 6, 0);
-  uint32_t mod = polymod(data) ^ checksumConst;
-
-  std::string result = hrp + '1';
-  for (uint8_t value: values)
-    result.push_back(Charset[value]);
-  for (int i = 0; i < 6; i++)
-    result.push_back(Charset[(mod >> (5 * (5 - i))) & 31]);
-  return result;
+  return bits < 5 && !((acc << (8 - bits)) & 0xff);
 }
 
 // Charset/case/layout check plus checksum evaluation; which variant matched is
@@ -120,10 +102,9 @@ bool decode(const std::string &address, std::string &hrp, std::vector<uint8_t> &
     values.push_back(rev);
   }
 
-  std::vector<uint8_t> data;
-  hrpExpand(hrp, data);
-  data.insert(data.end(), values.begin(), values.end());
-  uint32_t mod = polymod(data);
+  uint32_t mod = polymodHrp(hrp);
+  for (uint8_t value: values)
+    mod = polymod(mod, value);
   if (mod != Bech32Const && mod != Bech32mConst)
     return false;
 
@@ -141,10 +122,35 @@ std::string encodeSegwitAddress(const std::string &hrp, unsigned witnessVersion,
   if (witnessVersion > 16 || programSize < 2 || programSize > 40)
     return std::string();
 
-  std::vector<uint8_t> values;
-  values.push_back(witnessVersion);
-  convertBits(program, programSize, 8, 5, true, values);
-  return encode(hrp, values, witnessVersion == 0 ? Bech32Const : Bech32mConst);
+  std::string result;
+  result.reserve(hrp.size() + 2 + (programSize * 8 + 4) / 5 + 6);
+  result = hrp;
+  result.push_back('1');
+  uint32_t mod = polymodHrp(hrp);
+  auto put = [&](uint8_t value) {
+    mod = polymod(mod, value);
+    result.push_back(Charset[value]);
+  };
+
+  put(static_cast<uint8_t>(witnessVersion));
+  uint32_t acc = 0;
+  unsigned bits = 0;
+  for (size_t i = 0; i < programSize; i++) {
+    acc = (acc << 8 | program[i]) & 0xfff;
+    for (bits += 8; bits >= 5; ) {
+      bits -= 5;
+      put((acc >> bits) & 31);
+    }
+  }
+  if (bits)
+    put((acc << (5 - bits)) & 31);
+
+  for (int i = 0; i < 6; i++)
+    mod = polymod(mod, 0);
+  mod ^= witnessVersion == 0 ? Bech32Const : Bech32mConst;
+  for (int i = 0; i < 6; i++)
+    result.push_back(Charset[(mod >> (5 * (5 - i))) & 31]);
+  return result;
 }
 
 bool decodeSegwitAddress(const std::string &hrp, const std::string &address, unsigned *witnessVersion, std::vector<uint8_t> &program)
@@ -160,7 +166,7 @@ bool decodeSegwitAddress(const std::string &hrp, const std::string &address, uns
     return false;
 
   program.clear();
-  if (!convertBits(values.data() + 1, values.size() - 1, 5, 8, false, program))
+  if (!toBytes(values.data() + 1, values.size() - 1, program))
     return false;
   if (program.size() < 2 || program.size() > 40 || (version == 0 && program.size() != 20 && program.size() != 32))
     return false;

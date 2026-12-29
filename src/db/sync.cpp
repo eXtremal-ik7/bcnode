@@ -254,7 +254,9 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
 
   LOG_F(INFO, "100%% done");
 
-  if (!dbFinishSync(storage, wholeChain))
+  // More of the chain is in the block files: its end finishes the sync, and until then the
+  // indexes stay put off
+  if (!storage.blockFilesUnread() && !dbFinishSync(storage, wholeChain))
     return false;
 
   // Same measure the reindex prints: block bytes over the wall time, final waits included

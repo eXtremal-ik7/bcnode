@@ -52,6 +52,13 @@ bool CAddrHistoryDb<CItem>::queryAddrHistory(const BC::Script::CAddress &address
       txNums[i] = items[below + i].txNum();
     if (!blockDb.txInfo().read(txNums, rows))
       return false;
+    // The blocks of a page lie all over the memory: asked for together, they are waited for once
+    for (const CTxInfo &row: rows) {
+      if (const BC::Common::BlockIndex *index = blockIndex.indexByHeight(row.Height)) {
+        dbengine::kvPrefetch(&index->Header);
+        dbengine::kvPrefetch(&index->FirstTxNum);
+      }
+    }
   }
 
   result.Items.resize(count);

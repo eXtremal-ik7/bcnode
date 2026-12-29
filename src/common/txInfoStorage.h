@@ -72,8 +72,8 @@ public:
   bool read(uint64_t firstTxNum, CTxInfo *rows, size_t rowsNum);
   // A hint of a read() to come
   void prefetch(uint64_t firstTxNum, size_t rowsNum);
-  // Rows from different places: all of them are announced to the system before the first is read. A
-  // number that repeats the one before it is read once
+  // Rows from different places: all that are not in memory are announced to the system before the
+  // first of them is read. A number that repeats the one before it is read once
   bool read(const std::vector<uint64_t> &txNums, std::vector<CTxInfo> &rows);
 
 private:
@@ -83,6 +83,7 @@ private:
   static constexpr uint64_t FilesLimit = 16384;
   static_assert(FileRows * FilesLimit == 1ull << CTxNum::Bits);
 
+  bool readCached(uint64_t txNum, CTxInfo &row);
   std::filesystem::path rowsPath(uint64_t fileNo) const;
   bool loadBlocks(uint64_t storedRows, BlockInMemoryIndex &blockIndex, CParallelRunner &runner);
 

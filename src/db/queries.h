@@ -37,7 +37,8 @@ enum EInterfaceTy {
 struct CQueryTransactionResult {
   BC::Proto::CTransaction Tx;
   BC::Proto::CTxLinkedOutputs LinkedOutputs;
-  BC::Proto::BlockHashTy Block;
+  // Set when the transaction is found
+  BC::Common::BlockIndex *Index = nullptr;
   uint32_t TxNum;
   bool Found = false;
   bool DataCorrupted = false;

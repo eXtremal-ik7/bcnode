@@ -26,7 +26,9 @@ __NO_DEPRECATED_END
 #include <string.h>
 #include <stdio.h>
 #include <signal.h>
+#include <atomic>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <string>
 
@@ -64,8 +66,13 @@ static option cmdLineOpts[] = {
   {nullptr, 0, nullptr, 0}
 };
 
-static int interrupted = 0;
-static void sigIntHandler(int) { interrupted = 1; }
+static std::atomic<bool> interrupted = false;
+// The second signal does not wait for anything
+static void sigIntHandler(int signalNo)
+{
+  signal(signalNo, SIG_DFL);
+  interrupted = true;
+}
 
 std::filesystem::path userHomeDir()
 {
@@ -424,12 +431,18 @@ int main(int argc, char **argv)
       return 1;
   }
 
+  // Lies beside the index while the block files are not read to the end: a start that finds it
+  // goes on with the reindex
+  const std::filesystem::path unfinishedReindex = context.IndexDir / "reindex.unfinished";
+  const bool readBlockFiles = gReindex || std::filesystem::exists(unfinishedReindex);
+
   if (gReindex) {
     // Remove block index database
     std::error_code errc;
     std::filesystem::create_directories(context.IndexDir, errc);
     for (std::filesystem::directory_iterator I(context.IndexDir), IE; I != IE; ++I)
       std::filesystem::remove_all(I->path());
+    std::ofstream(unfinishedReindex).flush();
   }
 
   // Initialize storage
@@ -437,6 +450,7 @@ int main(int argc, char **argv)
     return 1;
   context.Storage.init(context.BlockDb, context.BlockIndex, context.ChainParams, context.Archive);
   context.Storage.setDataDir(context.DataDir);
+  context.Storage.setBlockFilesUnread(readBlockFiles);
   context.Storage.utxodb().setupCache(context.UtxoDir, context.BlockIndex);
 
   // Loading index
@@ -487,12 +501,21 @@ int main(int argc, char **argv)
   if (!context.Storage.run([&context]() { postQuitOperation(context.MainBase); }))
     return 1;
 
-  if (gReindex) {
-    if (!reindex(context.BlockIndex, context.BlocksDir, context.ChainParams, context.Storage, context.Pipeline)) {
+  if (readBlockFiles) {
+    signal(SIGINT, sigIntHandler);
+    signal(SIGTERM, sigIntHandler);
+    if (!reindex(context.BlockIndex, context.BlocksDir, context.ChainParams, context.Storage, context.Pipeline, interrupted)) {
       context.Pipeline.stop();
       postQuitOperation(context.MainBase);
       return 1;
     }
+    if (interrupted) {
+      context.Pipeline.stop();
+      LOG_F(INFO, "Interrupted by user, the next start goes on with the reindex");
+      return 0;
+    }
+    std::error_code ec;
+    std::filesystem::remove(unfinishedReindex, ec);
   }
 
   if (gExitAfterResync) {

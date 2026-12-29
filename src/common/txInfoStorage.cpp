@@ -182,21 +182,34 @@ void CTxInfoStorage::prefetch(uint64_t firstTxNum, size_t rowsNum)
     RowsFiles_[fileNo].prefetch(row * sizeof(CTxInfo), std::min<uint64_t>(rowsNum, FileRows - row) * sizeof(CTxInfo));
 }
 
+bool CTxInfoStorage::readCached(uint64_t txNum, CTxInfo &row)
+{
+  const uint64_t fileNo = txNum >> FileRowsLog2;
+  return fileNo < FilesLimit && RowsFiles_[fileNo].isOpened() &&
+    RowsFiles_[fileNo].readCached(&row, (txNum & (FileRows - 1)) * sizeof(CTxInfo), sizeof(CTxInfo));
+}
+
 bool CTxInfoStorage::read(const std::vector<uint64_t> &txNums, std::vector<CTxInfo> &rows)
 {
-  if (txNums.size() > 1) {
-    for (size_t i = 0; i < txNums.size(); i++) {
-      if (!i || txNums[i] != txNums[i - 1])
-        prefetch(txNums[i], 1);
-    }
+  rows.resize(txNums.size());
+  if (txNums.size() == 1)
+    return read(txNums[0], &rows[0], 1);
+
+  std::vector<size_t> missing;
+  for (size_t i = 0; i < txNums.size(); i++) {
+    if ((i && txNums[i] == txNums[i - 1]) || readCached(txNums[i], rows[i]))
+      continue;
+    prefetch(txNums[i], 1);
+    missing.push_back(i);
+  }
+  for (size_t i: missing) {
+    if (!read(txNums[i], &rows[i], 1))
+      return false;
   }
 
-  rows.resize(txNums.size());
-  for (size_t i = 0; i < txNums.size(); i++) {
-    if (i && txNums[i] == txNums[i - 1])
+  for (size_t i = 1; i < txNums.size(); i++) {
+    if (txNums[i] == txNums[i - 1])
       rows[i] = rows[i - 1];
-    else if (!read(txNums[i], &rows[i], 1))
-      return false;
   }
   return true;
 }

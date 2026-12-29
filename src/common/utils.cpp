@@ -1,7 +1,8 @@
 #include "utils.h"
 #include <inttypes.h>
 #include <stdarg.h>
-#include <algorithm>
+#include <string.h>
+#include <charconv>
 
 std::string vstrprintf(const char *format, va_list ap)
 {
@@ -43,73 +44,63 @@ std::string real_strprintf(const std::string &format, int dummy, ...)
   return str;
 }
 
-std::string FormatMoney(int64_t n, int64_t rationalPartSize, bool fPlus)
+// The part of a coin after the point, without the zeros at its end
+static char *formatFraction(char *out, uint64_t remainder, int64_t rationalPartSize)
 {
-  std::string result;
-  int64_t n_abs = (n > 0 ? n : -n);
-  int64_t quotient = n_abs/rationalPartSize;
-  int64_t remainder = n_abs%rationalPartSize;
-  result.reserve(64);
-  if (n < 0)
-    result.push_back('-');
-  else if (fPlus)
-    result.push_back('+');
-
-  auto begin = result.begin() + result.size();
-  do {
-    result.push_back('0' + quotient % 10);
-    quotient /= 10;
-  } while (quotient);
-  std::reverse(begin, result.end());
-
-  if (remainder) {
-    result.push_back('.');
-    auto begin = result.begin() + result.size();
-    bool printZeroes = false;
-    do {
-      char digit = remainder % 10;
-      printZeroes |= digit != 0;
-      if (printZeroes)
-        result.push_back('0' + digit);
-      remainder /= 10;
-      rationalPartSize /= 10;
-    } while (rationalPartSize > 1);
-
-    std::reverse(begin, result.end());
-  }
-
-  return result;
+  if (!remainder)
+    return out;
+  // The one put in front keeps the leading zeros, and gives its place to the point
+  char *end = std::to_chars(out, out + 20, remainder + static_cast<uint64_t>(rationalPartSize)).ptr;
+  *out = '.';
+  while (end[-1] == '0')
+    end--;
+  return end;
 }
 
-std::string FormatMoney(const UInt<128> &value, int64_t rationalPartSize)
+static char *formatUnsignedMoney(char *out, uint64_t n, int64_t rationalPartSize)
+{
+  out = std::to_chars(out, out + 20, n / rationalPartSize).ptr;
+  return formatFraction(out, n % rationalPartSize, rationalPartSize);
+}
+
+char *formatMoney(char *out, int64_t n, int64_t rationalPartSize)
+{
+  if (n < 0)
+    *out++ = '-';
+  return formatUnsignedMoney(out, n < 0 ? 0 - static_cast<uint64_t>(n) : n, rationalPartSize);
+}
+
+char *formatMoney(char *out, const UInt<128> &value, int64_t rationalPartSize)
 {
   // The MSB reads as a sign: no real value gets near 2^127, so a wrapped
   // (corrupted) counter shows as the minus it is instead of a huge number
   const bool negative = value.isNegative();
   const UInt<128> n = negative ? -value : value;
+  if (negative)
+    *out++ = '-';
+  if (!n.data()[1])
+    return formatUnsignedMoney(out, n.low64(), rationalPartSize);
 
   UInt<128> quotient;
-  uint64_t remainder = n.divmod64(static_cast<uint64_t>(rationalPartSize), &quotient);
-  std::string result = negative ? "-" + quotient.getDecimal() : quotient.getDecimal();
+  const uint64_t remainder = n.divmod64(static_cast<uint64_t>(rationalPartSize), &quotient);
+  const std::string decimal = quotient.getDecimal();
+  memcpy(out, decimal.data(), decimal.size());
+  return formatFraction(out + decimal.size(), remainder, rationalPartSize);
+}
 
-  if (remainder) {
-    result.push_back('.');
-    // an index, not an iterator: push_back may grow the string
-    size_t point = result.size();
-    bool printZeroes = false;
-    do {
-      char digit = remainder % 10;
-      printZeroes |= digit != 0;
-      if (printZeroes)
-        result.push_back('0' + digit);
-      remainder /= 10;
-      rationalPartSize /= 10;
-    } while (rationalPartSize > 1);
+std::string FormatMoney(int64_t n, int64_t rationalPartSize, bool fPlus)
+{
+  char buffer[MaxMoneySize];
+  char *begin = buffer;
+  if (fPlus && n >= 0)
+    *begin++ = '+';
+  return std::string(buffer, formatMoney(begin, n, rationalPartSize));
+}
 
-    std::reverse(result.begin() + point, result.end());
-  }
-
-  return result;
+std::string FormatMoney(const UInt<128> &value, int64_t rationalPartSize)
+{
+  char buffer[MaxMoneySize];
+  return std::string(buffer, formatMoney(buffer, value, rationalPartSize));
 }
 
 bool parseMoneyValue(const char *value, const int64_t rationalPartSize, int64_t *out)

@@ -55,6 +55,10 @@ public:
   void setDataDir(const std::filesystem::path &path) { DataDir_ = path; }
   const std::filesystem::path &dataDir() const { return DataDir_; }
 
+  // The start is to go on with an unfinished reindex: the blocks of the index are not all there is
+  void setBlockFilesUnread(bool unread) { BlockFilesUnread_ = unread; }
+  bool blockFilesUnread() const { return BlockFilesUnread_; }
+
   bool run(std::function<void()> errorHandler);
 
   // Both take utxodb here, on the caller's thread, and reach the archive databases
@@ -107,6 +111,7 @@ private:
 private:
   bool Initialized_ = false;
   std::filesystem::path DataDir_;
+  bool BlockFilesUnread_ = false;
   BlockDatabase *BlockDb_ = nullptr;
   BlockInMemoryIndex *BlockIndex_ = nullptr;
   // A block reloaded from disk for a task learns its consensus exemptions from here

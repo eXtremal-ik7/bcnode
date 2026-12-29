@@ -38,6 +38,8 @@ public:
   std::filesystem::path getFilePath(uint32_t fileNo);
 
   bool read(uint32_t fileNo, uint32_t offset, void *data, uint32_t size);
+  // read() if it takes nothing from the disk
+  bool readCached(uint32_t fileNo, uint32_t offset, void *data, uint32_t size) { return file(fileNo).readCached(data, offset, size); }
   // A hint of a read() to come
   void prefetch(uint32_t fileNo, uint32_t offset, uint32_t size) { file(fileNo).prefetch(offset, size); }
   bool write(uint32_t fileNo, uint32_t offset, const void *data, size_t size);

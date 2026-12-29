@@ -6,6 +6,7 @@
 #include "proto.h"
 #include "common/base58.h"
 #include "common/serializeJson.h"
+#include "common/smallStream.h"
 
 namespace BTC {
 
@@ -87,15 +88,12 @@ void serializeJson(xmstream &stream, const char *fieldName, const BTC::Proto::CT
 
 std::string encodeBase58WithCrc(const uint8_t *prefix, unsigned prefixSize, const uint8_t *address, unsigned addressSize)
 {
-  std::vector<uint8_t> data(prefixSize + 4 + addressSize);
-  for (unsigned i = 0; i < prefixSize; i++)
-    data[i] = prefix[i];
-  memcpy(data.data() + prefixSize, address, addressSize);
-
-  uint32_t checksum = BTC::sha256dChecksum(data.data(), data.size() - 4);
-  memcpy(data.data() + prefixSize + addressSize, &checksum, sizeof(checksum));
-
-  return EncodeBase58(data.data(), data.data() + data.size());
+  SmallStream<128> data;
+  data.write(prefix, prefixSize);
+  data.write(address, addressSize);
+  const uint32_t checksum = BTC::sha256dChecksum(data.data<uint8_t>(), data.sizeOf());
+  data.write(&checksum, sizeof(checksum));
+  return EncodeBase58(data.data<uint8_t>(), data.data<uint8_t>() + data.sizeOf());
 }
 
 bool decodeBase58WithCrc(const std::string &base58, const uint8_t *prefix, unsigned prefixSize, uint8_t *address, unsigned addressSize)

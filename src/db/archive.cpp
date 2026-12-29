@@ -158,12 +158,11 @@ void Archive::buildAddrTouches(CConnectTask &task)
 {
   const size_t blocksNum = task.Batch.size();
   task.Refs.assign(task.Batch.begin(), task.Batch.end());
-  if (task.AddrTouches.size() < blocksNum)
-    task.AddrTouches.resize(blocksNum);
+  task.AddrTouches.clear();
+  task.AddrTouches.resize(blocksNum);
 
   auto build = [&task](size_t begin, size_t end) {
     for (size_t i = begin; i < end; i++) {
-      task.AddrTouches[i].clear();
       blockAddrTouches(task.Refs[i], task.AddrTouches[i]);
       task.Refs[i].AddrTouches = task.AddrTouches[i];
     }
@@ -315,6 +314,8 @@ void Archive::wait(CConnectTask &task)
 {
   std::unique_lock lock(ConnectMutex_);
   ConnectDoneCv_.wait(lock, [&task]() { return task.Pending == 0; });
+  // Kept for the next batch, every slot would grow to the largest block it ever had: gigabytes
+  task.AddrTouches.clear();
 }
 
 // The database's own tail of the batch. Heights inside a batch are contiguous,

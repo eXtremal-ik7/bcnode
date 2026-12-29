@@ -146,6 +146,21 @@ public:
     // A map per shard, as a flusher is: the cap is shared out evenly
     MetaCaches_.resize(this->BaseCfg_.ShardsNum);
     MetaCacheCapBytes_ = (static_cast<size_t>(cfg->lookupInt(this->Name_.c_str(), "metaCacheMb", 4096)) << 20) / this->BaseCfg_.ShardsNum;
+    if (!this->FreshAtOpen_)
+      dropMetaCache();
+  }
+
+  // The compaction is held for as long as a sync goes, and the cache is for the sync alone: it
+  // takes gigabytes, and the live blocks are flushed once in days
+  void setAutoCompaction(bool enabled) {
+    if (enabled) {
+      // The flushers are idle after it: the caller is the one who feeds them
+      this->flush();
+      dropMetaCache();
+    } else {
+      UseMetaCache_.store(true, std::memory_order_relaxed);
+    }
+    CKvStore<CKey>::setAutoCompaction(enabled);
   }
 
   // Fill cursor of a tail: elements arrive carrying their delta in Aggregate and
@@ -478,8 +493,9 @@ private:
     // The flusher is the only writer of the metadata rows, so what the map holds is exact. On a
     // database born empty it starts as every key there is, and a miss proves absence; {0,0} ≡
     // NotFound. Once full it keeps the keys written last, a filter of every key ever written
-    // answers for the new ones, and only the rest go to the disk
-    const bool useCache = this->FreshAtOpen_;
+    // answers for the new ones, and only the rest go to the disk. A database that had rows before
+    // this run has no such filter: there every miss is a read
+    const bool useCache = UseMetaCache_.load(std::memory_order_relaxed);
     constexpr size_t metaEntryBytes = sizeof(std::pair<CKey, CMetadata>) + 16;
     CMetaCache &cache = MetaCaches_[shardIndex];
     const size_t capKeys = MetaCacheCapBytes_ / metaEntryBytes;
@@ -521,11 +537,13 @@ private:
           continue;
         }
         uncached.push_back(static_cast<uint32_t>(i));
-        const uint64_t hash = KeyHash()(*allKeys[i]);
-        if (!cache.Known.mayContain(hash)) {
-          cache.Known.insert(hash);
-          durable[i] = &absent.emplace_back();
-          continue;
+        if (cache.KnowsAll) {
+          const uint64_t hash = KeyHash()(*allKeys[i]);
+          if (!cache.Known.mayContain(hash)) {
+            cache.Known.insert(hash);
+            durable[i] = &absent.emplace_back();
+            continue;
+          }
         }
       }
       missIndex.push_back(static_cast<uint32_t>(i));
@@ -828,11 +846,24 @@ private:
     // Every key of the shard is in the map, so a miss proves absence. Over once the map is full:
     // from then on it holds the keys written last, and absence is the filter's to prove
     bool Complete = true;
+    // Every key of the shard went through this cache: Known can prove absence
+    bool KnowsAll = true;
     CKeyFilter Known;
     // The next resident to give its place up; an erase moves the newest one into it
     size_t EvictAt = 0;
   };
+  void dropMetaCache() {
+    UseMetaCache_.store(false, std::memory_order_relaxed);
+    for (CMetaCache &cache: MetaCaches_) {
+      cache = CMetaCache();
+      cache.Complete = false;
+      cache.KnowsAll = false;
+    }
+  }
+
   std::vector<CMetaCache> MetaCaches_;
+  // Off outside a sync. What the map holds goes stale while it is off, so off is also empty
+  std::atomic<bool> UseMetaCache_ = true;
   size_t MetaCacheCapBytes_ = 0;   // a shard's part of metaCacheMb
   CSegmentBuilder SegmentBuilder_;
 };

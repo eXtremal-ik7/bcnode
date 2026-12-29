@@ -23,6 +23,9 @@ public:
   void close();
   size_t size();
   ssize_t read(void *data, size_t offset, size_t size);
+  // The bytes if the system holds all of them in memory; false when they are to come from the disk,
+  // and always where there is no such way to ask
+  bool readCached(void *data, size_t offset, size_t size);
   // A hint to the system that the bytes are about to be read; does nothing where there is none
   void prefetch(size_t offset, size_t size);
   // sync false leaves the data to a later sync(): a batch written in pieces syncs once

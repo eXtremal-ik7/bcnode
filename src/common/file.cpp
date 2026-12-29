@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 static_assert(sizeof(off_t) == 8, "off_t is 32 bit");
@@ -57,6 +58,17 @@ ssize_t FileDescriptor::read(void *data, size_t offset, size_t size)
   }
 
   return pread64ReturnValue == 0 ? ptr - static_cast<uint8_t*>(data) : -1;
+}
+
+bool FileDescriptor::readCached([[maybe_unused]] void *data, [[maybe_unused]] size_t offset, [[maybe_unused]] size_t size)
+{
+#ifdef RWF_NOWAIT
+  const iovec request = {data, size};
+  const ssize_t result = preadv2(Fd_, &request, 1, offset, RWF_NOWAIT);
+  return result >= 0 && static_cast<size_t>(result) == size;
+#else
+  return false;
+#endif
 }
 
 void FileDescriptor::prefetch([[maybe_unused]] size_t offset, [[maybe_unused]] size_t size)
@@ -235,6 +247,11 @@ ssize_t FileDescriptor::read(void *data, size_t offset, size_t size)
   }
 
   return size - remaining;
+}
+
+bool FileDescriptor::readCached(void*, size_t, size_t)
+{
+  return false;
 }
 
 void FileDescriptor::prefetch(size_t, size_t)

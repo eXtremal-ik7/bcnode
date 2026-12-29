@@ -107,11 +107,14 @@ bool loadingBlockIndex(BlockInMemoryIndex &blockIndex,
                        const std::filesystem::path &blockPath,
                        const std::filesystem::path &indexPath);
 
+// Adds the blocks the index has not got yet. Interrupted, it leaves everything read so far
+// connected and returns true: the same call after a restart goes on from there
 bool reindex(BlockInMemoryIndex &blockIndex,
              const std::filesystem::path &blockPath,
              BC::Common::ChainParams &chainParams,
              BC::DB::Storage &storage,
-             CBlockPipeline &pipeline);
+             CBlockPipeline &pipeline,
+             const std::atomic<bool> &interrupted);
 
 
 class BlockInMemoryIndex {

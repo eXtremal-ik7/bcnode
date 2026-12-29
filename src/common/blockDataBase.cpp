@@ -803,7 +803,45 @@ struct CBlockFile {
   // False past the last file of the chain
   bool Exists = false;
   bool Valid = false;
+  // Every block of it was in the index before the run: not read at all
+  bool Known = false;
 };
+
+// The records of a file the index already has, by offset
+using CKnownRecords = std::vector<BlockPosition>;
+
+static std::vector<CKnownRecords> knownRecords(BlockInMemoryIndex &blockIndex)
+{
+  std::vector<CKnownRecords> files;
+  for (const auto &entry: blockIndex.blockIndex()) {
+    const BC::Common::BlockIndex *index = entry.second;
+    if (!index->indexStored() || !index->blockStored())
+      continue;
+    if (index->FileNo >= files.size())
+      files.resize(index->FileNo + 1);
+    files[index->FileNo].push_back(BlockPosition{index->FileOffset, index->SerializedBlockSize});
+  }
+  for (CKnownRecords &records: files)
+    std::sort(records.begin(), records.end(), [](const BlockPosition &l, const BlockPosition &r) { return l.Offset < r.Offset; });
+  return files;
+}
+
+// The known records lie one after another from the start, and there is no record after them
+static bool wholeFileKnown(const std::filesystem::path &path, const CKnownRecords &known)
+{
+  uint64_t end = 0;
+  for (const BlockPosition &record: known) {
+    if (record.Offset != end)
+      return false;
+    end += sizeof(CBlockFileRecord) + record.Size;
+  }
+
+  std::unique_ptr<FILE, std::function<void(FILE*)>> hFile(fopen_path(path, "rb"), [](FILE *f) { fclose(f); });
+  CBlockFileRecord next = {};
+  if (!end || !hFile || fseek(hFile.get(), static_cast<long>(end), SEEK_SET) != 0)
+    return false;
+  return fread(&next, 1, sizeof(next), hFile.get()) == 0 || !next.Size;
+}
 
 static void loadBlockFile(const std::filesystem::path &path, uint32_t magic, CBlockFile &file)
 {
@@ -897,7 +935,8 @@ bool reindex(BlockInMemoryIndex &blockIndex,
              const std::filesystem::path &blockPath,
              BC::Common::ChainParams &chainParams,
              BC::DB::Storage &storage,
-             CBlockPipeline &pipeline)
+             CBlockPipeline &pipeline,
+             const std::atomic<bool> &interrupted)
 {
   size_t totalBlockCount = 0;
   uint64_t totalBytesRead = 0;
@@ -913,19 +952,48 @@ bool reindex(BlockInMemoryIndex &blockIndex,
   // Two files in memory: while the pool decodes one, the disk reads the next and its records
   // are found. The disk and the serial pass this way take no time of the pool
   CBlockFile files[2];
+  const std::vector<CKnownRecords> known = knownRecords(blockIndex);
   auto loadFile = [&](uint32_t fileNo) {
     char fileName[64];
     snprintf(fileName, sizeof(fileName), "blk%05u.dat", fileNo);
-    loadBlockFile(blockPath / fileName, chainParams.magic, files[fileNo % 2]);
+    CBlockFile &file = files[fileNo % 2];
+    file.Known = fileNo < known.size() && wholeFileKnown(blockPath / fileName, known[fileNo]);
+    if (file.Known) {
+      file.Exists = true;
+      file.Valid = true;
+      return;
+    }
+
+    loadBlockFile(blockPath / fileName, chainParams.magic, file);
+    if (file.Exists && file.Valid && fileNo < known.size()) {
+      std::erase_if(file.Positions, [&](const BlockPosition &position) {
+        return std::binary_search(known[fileNo].begin(), known[fileNo].end(), position,
+                                  [](const BlockPosition &l, const BlockPosition &r) { return l.Offset < r.Offset; });
+      });
+    }
   };
 
   storage.holdCompaction();
   pipeline.setMode(EBlockPipelineMode::Sync);
   loadFile(0);
+  uint32_t knownFiles = 0;
   for (uint32_t fileNo = 0; files[fileNo % 2].Exists; fileNo++) {
     const CBlockFile &file = files[fileNo % 2];
     if (!file.Valid)
       return false;
+    if (interrupted.load(std::memory_order_relaxed)) {
+      LOG_F(INFO, "Reindex is interrupted at block file %u", fileNo);
+      break;
+    }
+    if (file.Known) {
+      knownFiles++;
+      loadFile(fileNo + 1);
+      continue;
+    }
+    if (knownFiles) {
+      LOG_F(INFO, "%u block files are in the index already", knownFiles);
+      knownFiles = 0;
+    }
     std::future<void> nextFile = std::async(std::launch::async, loadFile, fileNo + 1);
 
     while (pipeline.throttled())
@@ -962,6 +1030,10 @@ bool reindex(BlockInMemoryIndex &blockIndex,
   BC::Common::BlockIndex *best = blockIndex.best();
   LOG_F(INFO, "%zu blocks loaded from disk", totalBlockCount);
   LOG_F(INFO, "Best block is %s (%u)", best->Header.GetHash().getHexLE().c_str(), best->Height);
+
+  // The indexes and the compaction belong to the end of the chain
+  if (interrupted.load(std::memory_order_relaxed))
+    return true;
 
   // The same end the replay has, inside the measure below
   if (!BC::DB::dbFinishSync(storage, true))

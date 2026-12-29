@@ -26,6 +26,10 @@ std::string real_strprintf(const std::string &format, int dummy, ...);
 std::string FormatMoney(int64_t n, int64_t rationalPartSize, bool fPlus=false);
 // For cumulative counters that outgrow the native integers
 std::string FormatMoney(const UInt<128> &n, int64_t rationalPartSize);
+// The same into a buffer of MaxMoneySize; returns the end of what was written, without a zero there
+static constexpr size_t MaxMoneySize = 64;
+char *formatMoney(char *out, int64_t n, int64_t rationalPartSize);
+char *formatMoney(char *out, const UInt<128> &n, int64_t rationalPartSize);
 bool parseMoneyValue(const char *value, const int64_t rationalPartSize, int64_t *out);
 
 template<typename X>

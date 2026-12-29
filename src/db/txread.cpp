@@ -32,7 +32,7 @@ bool readTransactionAt(BC::Common::BlockIndex *index,
                        BlockDatabase &blockDb,
                        CQueryTransactionResult &result)
 {
-  result.Block = index->Header.GetHash();
+  result.Index = index;
   result.TxNum = txInfo.TxIndex;
 
   // Still in memory: the parsed block is there, no file read and no unserialize
@@ -56,10 +56,14 @@ bool readTransactionAt(BC::Common::BlockIndex *index,
     return false;
   }
 
-  // Announced before the first read, so the disk can serve both at once. The 4 bytes are the length
-  // in front of the linked outputs of a block
+  // Announced before the first read unless they are in memory, so the disk can serve both at once.
+  // The 4 bytes are the length in front of the linked outputs of a block
   const uint32_t linkedOutputsOffset = index->LinkedOutputsFileOffset + txInfo.LinkedOutputs.Offset + 4;
-  blockDb.linkedOutputsReader().prefetch(index->LinkedOutputsFileNo, linkedOutputsOffset, txInfo.LinkedOutputs.Size);
+  SmallStream<4096> linkedOutputs;
+  void *linkedOutputsData = linkedOutputs.reserve(txInfo.LinkedOutputs.Size);
+  const bool linkedOutputsRead = blockDb.linkedOutputsReader().readCached(index->LinkedOutputsFileNo, linkedOutputsOffset, linkedOutputsData, txInfo.LinkedOutputs.Size);
+  if (!linkedOutputsRead)
+    blockDb.linkedOutputsReader().prefetch(index->LinkedOutputsFileNo, linkedOutputsOffset, txInfo.LinkedOutputs.Size);
 
   // The 8 bytes are the magic and the length in front of every stored block
   SmallStream<16384> stream;
@@ -75,18 +79,15 @@ bool readTransactionAt(BC::Common::BlockIndex *index,
     return false;
   }
 
-  stream.reset();
-  if (!blockDb.linkedOutputsReader().read(index->LinkedOutputsFileNo,
-                                          linkedOutputsOffset,
-                                          stream.reserve(txInfo.LinkedOutputs.Size),
-                                          txInfo.LinkedOutputs.Size)) {
+  if (!linkedOutputsRead &&
+      !blockDb.linkedOutputsReader().read(index->LinkedOutputsFileNo, linkedOutputsOffset, linkedOutputsData, txInfo.LinkedOutputs.Size)) {
     result.DataCorrupted = true;
     return false;
   }
 
-  stream.seekSet(0);
+  linkedOutputs.seekSet(0);
   // The engine's own form, always in Bitcoin's encoding; see the writer in blockDataBase
-  if (!BTC::unserializeAndCheck(stream, result.LinkedOutputs) || stream.remaining() ||
+  if (!BTC::unserializeAndCheck(linkedOutputs, result.LinkedOutputs) || linkedOutputs.remaining() ||
       !inputsLinked(txInfo, result)) {
     result.DataCorrupted = true;
     return false;

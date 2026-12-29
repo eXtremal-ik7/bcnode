@@ -21,6 +21,24 @@
 #include <vector>
 #include "../loguru.hpp"
 
+// A page of a list fits it: such a reply needs no memory from the heap
+using CReplyStream = SmallStream<16384>;
+
+template<size_t N, typename T>
+static inline void addMoney(JSON::Object &object, const char (&name)[N], const T &value)
+{
+  object.addQuoted(name, MaxMoneySize, [&](char *out) { return formatMoney(out, value, BC::Configuration::RationalPartSize); });
+}
+
+// As getHexLE() gives it: the last byte first
+template<size_t N, unsigned Bits>
+static inline void addHash(JSON::Object &object, const char (&name)[N], const BaseBlob<Bits> &hash)
+{
+  BaseBlob<Bits> reversed;
+  std::reverse_copy(hash.begin(), hash.end(), reversed.begin());
+  object.addHex(name, reversed.begin(), Bits / 8);
+}
+
 // The block nonce is a 32 bit integer in most coins, but a 256 bit blob in ZEC
 template<typename T>
 static inline void addNonce(JSON::Object &object, const T &nonce)
@@ -28,7 +46,7 @@ static inline void addNonce(JSON::Object &object, const T &nonce)
   if constexpr (std::is_integral_v<T>)
     object.addInt("nonce", nonce);
   else
-    object.addString("nonce", nonce.getHexLE());
+    addHash(object, "nonce", nonce);
 }
 
 static const char *addressTxDirection(BC::DB::EAddrTxDirection direction)
@@ -253,7 +271,7 @@ void BC::Network::HttpApiConnection::onAddressesInfo(rapidjson::Document &reques
   DB::CAddrValue info;
   Storage_->AddrDb_->queryAddr(addressHash, info);
 
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
 
@@ -263,10 +281,10 @@ void BC::Network::HttpApiConnection::onAddressesInfo(rapidjson::Document &reques
     {
       JSON::Object object(stream);
       object.addString("address", address);
-      object.addString("balance", FormatMoney(info.Received - info.Sent, BC::Configuration::RationalPartSize));
-      object.addString("total_received", FormatMoney(info.Received, BC::Configuration::RationalPartSize));
-      object.addString("total_sent", FormatMoney(info.Sent, BC::Configuration::RationalPartSize));
-      object.addString("total_mined", FormatMoney(info.Mined, BC::Configuration::RationalPartSize));
+      addMoney(object, "balance", info.Received - info.Sent);
+      addMoney(object, "total_received", info.Received);
+      addMoney(object, "total_sent", info.Sent);
+      addMoney(object, "total_mined", info.Mined);
       object.addInt("tx_count", info.TxCount);
       object.addInt("txin_count", info.TxInCount);
       object.addInt("txout_count", info.TxOutCount);
@@ -323,7 +341,7 @@ void BC::Network::HttpApiConnection::onAddressesTxs(rapidjson::Document &request
     return;
   }
 
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
 
@@ -342,12 +360,12 @@ void BC::Network::HttpApiConnection::onAddressesTxs(rapidjson::Document &request
 
         itemsArray.addField();
         JSON::Object txObject(stream);
-        txObject.addString("txid", item.TxId.getHexLE());
+        addHash(txObject, "txid", item.TxId);
         txObject.addInt("block_height", item.Index->Height);
         txObject.addInt("timestamp", item.Index->Header.Time);
         txObject.addBoolean("coinbase", item.Coinbase);
-        txObject.addString("balance_change", FormatMoney(BC::Proto::BalanceType(item.After - item.Before), BC::Configuration::RationalPartSize));
-        txObject.addString("balance_after", FormatMoney(item.After, BC::Configuration::RationalPartSize));
+        addMoney(txObject, "balance_change", BC::Proto::BalanceType(item.After - item.Before));
+        addMoney(txObject, "balance_after", item.After);
         txObject.addString("direction", addressTxDirection(item.Direction));
       }
     }
@@ -395,7 +413,7 @@ void BC::Network::HttpApiConnection::onBlocksByHash(rapidjson::Document &request
   }
 
   // Serialize block
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
   {
@@ -432,7 +450,7 @@ void BC::Network::HttpApiConnection::onBlocksByHeight(rapidjson::Document &reque
   }
 
   // Serialize block
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
   {
@@ -459,7 +477,7 @@ void BC::Network::HttpApiConnection::onBlocksLatest(rapidjson::Document&)
   }
 
   // Serialize block
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
   {
@@ -512,7 +530,7 @@ void BC::Network::HttpApiConnection::onBlocksList(rapidjson::Document &request)
     return;
   }
 
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
 
@@ -638,7 +656,7 @@ void BC::Network::HttpApiConnection::onBlocksTxs(rapidjson::Document &request)
 
   // writeItem(i, txObject) is called for the transactions of the page in order
   auto writeReply = [&](uint64_t txCount, auto writeItem) {
-    xmstream stream;
+    CReplyStream stream;
     reply200(stream);
     size_t offset = startChunk(stream);
 
@@ -647,7 +665,7 @@ void BC::Network::HttpApiConnection::onBlocksTxs(rapidjson::Document &request)
       reply.addField("block");
       {
         JSON::Object blockObject(stream);
-        blockObject.addString("hash", index->Header.GetHash().getHexLE());
+        addHash(blockObject, "hash", blockHash(index));
         blockObject.addInt("height", index->Height);
         blockObject.addInt("timestamp", index->Header.Time);
         blockObject.addInt("tx_count", txCount);
@@ -716,7 +734,7 @@ void BC::Network::HttpApiConnection::onMempoolSummary(rapidjson::Document&)
   BC::Mempool::CMempool &mempool = Node_->mempool();
   BC::Mempool::CViewRef view = mempool.view();
 
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
 
@@ -726,11 +744,11 @@ void BC::Network::HttpApiConnection::onMempoolSummary(rapidjson::Document&)
     object.addBoolean("active", view.get() != nullptr);
     if (view.get()) {
       // Everything below is one publication: the base and the totals belong together
-      object.addString("base_hash", view.get()->BaseHash.getHexLE());
+      addHash(object, "base_hash", view.get()->BaseHash);
       object.addInt("base_height", view.get()->BaseHeight);
       object.addInt("tx_count", view.get()->TxCount);
       object.addInt("size_bytes", view.get()->Bytes);
-      object.addString("fees", FormatMoney(view.get()->Fees, BC::Configuration::RationalPartSize));
+      addMoney(object, "fees", view.get()->Fees);
       // With an input no script check went through: a coin without them
       object.addInt("unverified", view.get()->Unverified);
       object.addInt("published", view.get()->PublishedTime);
@@ -803,13 +821,13 @@ void BC::Network::HttpApiConnection::onMempoolTxs(rapidjson::Document &request)
   const BC::Mempool::CView &snapshot = *view.get();
   size_t index = cursor ? snapshot.upperBound(*cursor - std::min<uint64_t>(*cursor, 1)) : snapshot.RecordEnd;
 
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
 
   {
     JSON::Object object(stream);
-    object.addString("base_hash", snapshot.BaseHash.getHexLE());
+    addHash(object, "base_hash", snapshot.BaseHash);
     object.addInt("base_height", snapshot.BaseHeight);
     object.addInt("tx_count", snapshot.TxCount);
     uint64_t last = 0;
@@ -882,7 +900,7 @@ void BC::Network::HttpApiConnection::onStatsRichList(rapidjson::Document &reques
     return;
   }
 
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
 
@@ -903,9 +921,9 @@ void BC::Network::HttpApiConnection::onStatsRichList(rapidjson::Document &reques
           JSON::Object itemObject(stream);
           itemObject.addInt("rank", pagination.offset + i + 1);
           itemObject.addString("address", address58);
-          itemObject.addString("balance", FormatMoney(value.Received - value.Sent, BC::Configuration::RationalPartSize));
-          itemObject.addString("total_received", FormatMoney(value.Received, BC::Configuration::RationalPartSize));
-          itemObject.addString("total_sent", FormatMoney(value.Sent, BC::Configuration::RationalPartSize));
+          addMoney(itemObject, "balance", value.Received - value.Sent);
+          addMoney(itemObject, "total_received", value.Received);
+          addMoney(itemObject, "total_sent", value.Sent);
           itemObject.addInt("tx_count", value.TxCount);
           itemObject.addNull("percentage_of_supply");
         }
@@ -960,7 +978,7 @@ void BC::Network::HttpApiConnection::onStatsChain(rapidjson::Document &request)
     return;
   }
 
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
   CChainStats::writeChain(stream, BlockIndex_, *stats.get(), range, ChainParams_);
@@ -970,7 +988,7 @@ void BC::Network::HttpApiConnection::onStatsChain(rapidjson::Document &request)
 
 void BC::Network::HttpApiConnection::onSystemHealth(rapidjson::Document&)
 {
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
 
@@ -984,7 +1002,7 @@ void BC::Network::HttpApiConnection::onSystemHealth(rapidjson::Document&)
       JSON::Object node(stream);
       node.addBoolean("connected", Node_->PeerCount() > 0);
       node.addInt("best_block_height", BlockIndex_.best()->Height);
-      node.addString("best_block_hash", BlockIndex_.best()->Header.GetHash().getHexLE());
+      addHash(node, "best_block_hash", BlockIndex_.best()->Header.GetHash());
     }
     object.addInt("time", time(nullptr));
   }
@@ -998,7 +1016,7 @@ void BC::Network::HttpApiConnection::onSystemSummary(rapidjson::Document&)
   const BC::Common::BlockIndex *best = BlockIndex_.best();
   CChainStats::CSnapshotRef stats = HttpNode_->chainStats().current(BlockIndex_, ChainParams_);
 
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
 
@@ -1008,7 +1026,7 @@ void BC::Network::HttpApiConnection::onSystemSummary(rapidjson::Document&)
     object.addString("symbol", BC::Configuration::TickerName);
     object.addNull("chain");
     object.addInt("best_block_height", best->Height);
-    object.addString("best_block_hash", best->Header.GetHash().getHexLE());
+    addHash(object, "best_block_hash", best->Header.GetHash());
     CChainStats::writeSummary(object, BlockIndex_, stats.get(), ChainParams_);
     object.addNull("price_btc");
     object.addNull("price_usd");
@@ -1071,7 +1089,7 @@ void BC::Network::HttpApiConnection::onTxsByTxid(rapidjson::Document &request)
   }
 
   const BC::Common::BlockIndex *best = BlockIndex_.best();
-  BC::Common::BlockIndex *index = BlockIndex_.indexByHash(queryResult.Block);
+  BC::Common::BlockIndex *index = queryResult.Index;
   // A BIP30 repeat is stored under the block that came first, but the copy that
   // matters is the later one: its outputs are the coins that live. The bytes are
   // the same, only the place differs; both places go into the reply
@@ -1079,19 +1097,15 @@ void BC::Network::HttpApiConnection::onTxsByTxid(rapidjson::Document &request)
     if (BC::Common::BlockIndex *repeatIndex = BlockIndex_.indexByHash(repeat->Hash))
       index = repeatIndex;
   }
-  if (!index) {
-    replyWithError("BLOCK_NOT_FOUND", "", "", queryResult.Block.getHexLE());
-    return;
-  }
 
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
 
   {
     JSON::Object reply(stream);
     reply.addField("tx");
-    serializeTx(stream, queryResult.Tx, queryResult.LinkedOutputs, index, queryResult.TxNum == 0, best->Height - index->Height + 1);
+    serializeTx(stream, txid, queryResult.Tx, queryResult.LinkedOutputs, index, queryResult.TxNum == 0, best->Height - index->Height + 1);
   }
 
   finishChunk(stream, offset);
@@ -1124,13 +1138,13 @@ void BC::Network::HttpApiConnection::onTxsRaw(rapidjson::Document &request)
 
   xmstream raw;
   BC::serialize(raw, *record->Body->Tx);
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
   {
     JSON::Object object(stream);
-    object.addString("txid", txid.getHexLE());
-    object.addString("hex", bin2hexLowerCase(raw.data(), raw.sizeOf()));
+    addHash(object, "txid", txid);
+    object.addHex("hex", raw.data(), raw.sizeOf());
   }
   finishChunk(stream, offset);
   aioWrite(Socket_, stream.data(), stream.sizeOf(), afWaitAll, 0, writeCb, this);
@@ -1169,12 +1183,12 @@ void BC::Network::HttpApiConnection::onTxsSend(rapidjson::Document &request)
   struct CNoDelete { void operator()(HttpApiConnection*) {} };
   intrusive_ptr<HttpApiConnection, CNoDelete> self(this);
   auto reply = [self](BC::Mempool::CVerdict &verdict) {
-    xmstream stream;
+    CReplyStream stream;
     self.get()->reply200(stream);
     size_t offset = self.get()->startChunk(stream);
     {
       JSON::Object object(stream);
-      object.addString("txid", verdict.TxId.getHexLE());
+      addHash(object, "txid", verdict.TxId);
       // Missing inputs too, as Core's sendrawtransaction: no orphan pool for the API
       object.addString("result", verdict.Result == BC::Mempool::CVerdict::EAccepted ? "accepted" : "rejected");
       if (!verdict.Reason.empty())
@@ -1198,7 +1212,7 @@ bool BC::Network::HttpApiConnection::replyMempoolTx(const BC::Proto::TxHashTy &t
   if (!record)
     return false;
 
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
   {
@@ -1306,7 +1320,7 @@ void BC::Network::HttpApiConnection::replyWithError(const std::string &code,
                                                     const std::string &field,
                                                     const std::string &reason)
 {
-  xmstream stream;
+  CReplyStream stream;
   reply200(stream);
   size_t offset = startChunk(stream);
 
@@ -1361,21 +1375,21 @@ void BC::Network::HttpApiConnection::serializeBlock(xmstream &stream,
 
   JSON::Object blockObject(stream);
   blockObject.addInt("height", index->Height);
-  blockObject.addString("hash", blockHash(index).getHexLE());
+  addHash(blockObject, "hash", blockHash(index));
   if (index->Prev)
-    blockObject.addString("previous_hash", index->Header.HashPrevBlock.getHexLE());
+    addHash(blockObject, "previous_hash", index->Header.HashPrevBlock);
   else
     blockObject.addNull("previous_hash");
 
   if (index->Next)
-    blockObject.addString("next_hash", blockHash(index->Next).getHexLE());
+    addHash(blockObject, "next_hash", blockHash(index->Next));
   else
     blockObject.addNull("next_hash");
 
   blockObject.addInt("timestamp", index->Header.Time);
-  blockObject.addString("merkle_root", index->Header.HashMerkleRoot.getHexLE());
+  addHash(blockObject, "merkle_root", index->Header.HashMerkleRoot);
   blockObject.addInt("version", index->Header.Version);
-  blockObject.addString("bits", bin2hexLowerCase(&bits, sizeof(bits)));
+  blockObject.addHex("bits", &bits, sizeof(bits));
   addNonce(blockObject, index->Header.Nonce);
   blockObject.addInt("size_bytes", index->SerializedBlockSize);
   blockObject.addNull("weight");
@@ -1386,9 +1400,9 @@ void BC::Network::HttpApiConnection::serializeBlock(xmstream &stream,
   // As in Core: the best block has one confirmation, a transaction of the mempool none
   blockObject.addInt("confirmations", BlockIndex_.best()->Height - index->Height + 1);
 
-  blockObject.addString("reward", FormatMoney(summary.Reward, BC::Configuration::RationalPartSize));
+  addMoney(blockObject, "reward", summary.Reward);
   if (summary.Fees)
-    blockObject.addString("fees_total", FormatMoney(*summary.Fees, BC::Configuration::RationalPartSize));
+    addMoney(blockObject, "fees_total", *summary.Fees);
   else
     blockObject.addNull("fees_total");
   blockObject.addBoolean("is_orphan", !index->hasFlags(BFOnChain));
@@ -1406,6 +1420,7 @@ const BTC::Common::CBIP30Repeat *BC::Network::HttpApiConnection::bip30Repeat(con
 }
 
 void BC::Network::HttpApiConnection::serializeTx(xmstream &stream,
+                                                 const BC::Proto::TxHashTy &txid,
                                                  const BC::Proto::CTransaction &tx,
                                                  const BC::Proto::CTxLinkedOutputs &txOutputs,
                                                  const BC::Common::BlockIndex *index,
@@ -1428,26 +1443,24 @@ void BC::Network::HttpApiConnection::serializeTx(xmstream &stream,
     fee = valueIn - valueOut;
   }
 
-  const BC::Proto::TxHashTy txid = tx.getTxId();
-
   // "spent by" for every output at once. Without spentdb the fields below stay
   // null: the reply keeps its shape whatever the node is configured with
   std::vector<DB::CQuerySpentResult> spent;
   const bool spentKnown = Storage_->SpentDb_ &&
     Storage_->SpentDb_->querySpentOutputs(txid, static_cast<uint32_t>(tx.TxOut.size()), *BlockDb_, spent);
 
-  txObject.addString("txid", txid.getHexLE());
-  txObject.addString("hash", tx.getWTxid().getHexLE());
-  txObject.addString("block_hash", index->Header.GetHash().getHexLE());
+  addHash(txObject, "txid", txid);
+  addHash(txObject, "hash", tx.getWTxid());
+  addHash(txObject, "block_hash", blockHash(index));
   txObject.addInt("block_height", index->Height);
   txObject.addInt("timestamp", index->Header.Time);
   txObject.addInt("size_bytes", BC::Io<BC::Proto::CTransaction>::getSerializedSize(tx, true));
   txObject.addInt("version", tx.Version);
   txObject.addInt("locktime", tx.LockTime);
   txObject.addInt("confirmations", confirmations);
-  txObject.addString("value_in", FormatMoney(valueIn, BC::Configuration::RationalPartSize));
-  txObject.addString("value_out", FormatMoney(valueOut, BC::Configuration::RationalPartSize));
-  txObject.addString("fee", FormatMoney(fee, BC::Configuration::RationalPartSize));
+  addMoney(txObject, "value_in", valueIn);
+  addMoney(txObject, "value_out", valueOut);
+  addMoney(txObject, "fee", fee);
 
   // Only a BIP30 repeat has more than one place in the chain: the same transaction
   // sits in two blocks, and the coins of the earlier copy are dead - the later one
@@ -1459,7 +1472,7 @@ void BC::Network::HttpApiConnection::serializeTx(xmstream &stream,
     auto inclusion = [&](const BC::Proto::BlockHashTy &hash, uint32_t height, bool superseded) {
       inclusionsArray.addField();
       JSON::Object inclusionObject(stream);
-      inclusionObject.addString("block_hash", hash.getHexLE());
+      addHash(inclusionObject, "block_hash", hash);
       inclusionObject.addInt("block_height", height);
       inclusionObject.addBoolean("superseded", superseded);
     };
@@ -1488,7 +1501,7 @@ void BC::Network::HttpApiConnection::serializeTx(xmstream &stream,
       inputsArray.addField();
       {
         JSON::Object inputObject(stream);
-        inputObject.addString("txid", txin.PreviousOutputHash.getHexLE());
+        addHash(inputObject, "txid", txin.PreviousOutputHash);
         inputObject.addInt("vout_index", txin.PreviousOutputIndex);
         if (!address58.empty())
           inputObject.addString("address", address58);
@@ -1496,7 +1509,7 @@ void BC::Network::HttpApiConnection::serializeTx(xmstream &stream,
           inputObject.addNull("address");
 
         if (!isCoinbase) {
-          inputObject.addString("value", FormatMoney(value, BC::Configuration::RationalPartSize));
+          addMoney(inputObject, "value", value);
         } else {
           inputObject.addNull("value");
         }
@@ -1524,12 +1537,12 @@ void BC::Network::HttpApiConnection::serializeTx(xmstream &stream,
           outputObject.addString("address", address58);
         else
           outputObject.addNull("address");
-        outputObject.addString("value", FormatMoney(txOut.Value, BC::Configuration::RationalPartSize));
-        outputObject.addString("script_pub_key", bin2hexLowerCase(txOut.PkScript.begin(), txOut.PkScript.size()));
+        addMoney(outputObject, "value", txOut.Value);
+        outputObject.addHex("script_pub_key", txOut.PkScript.begin(), txOut.PkScript.size());
 
         if (spentKnown && spent[i].Found) {
           outputObject.addBoolean("spent", true);
-          outputObject.addString("spent_in_txid", spent[i].Value.SpentBy.getHexLE());
+          addHash(outputObject, "spent_in_txid", spent[i].Value.SpentBy);
           outputObject.addInt("spent_in_input", spent[i].Value.InputIndex);
           outputObject.addInt("spent_at_height", spent[i].Value.Height);
         } else {
@@ -1559,18 +1572,18 @@ void BC::Network::HttpApiConnection::serializeTxSummary(JSON::Object &txObject,
   for (const auto &txOut: tx.TxOut)
     valueOut += txOut.Value;
 
-  txObject.addString("txid", txid.getHexLE());
+  addHash(txObject, "txid", txid);
   txObject.addInt("block_height", index->Height);
   txObject.addInt("timestamp", index->Header.Time);
   txObject.addInt("size_bytes", sizeBytes);
   txObject.addInt("input_count", tx.TxIn.size());
   txObject.addInt("output_count", tx.TxOut.size());
-  txObject.addString("value_out", FormatMoney(valueOut, BC::Configuration::RationalPartSize));
+  addMoney(txObject, "value_out", valueOut);
   if (!isCoinbase) {
     int64_t valueIn = 0;
     for (const auto &linkedTxin: txOutputs.TxIn)
       valueIn += ((const BC::Script::CUnspentOutputInfo*)linkedTxin.data())->Value;
-    txObject.addString("fee", FormatMoney(valueIn - valueOut, BC::Configuration::RationalPartSize));
+    addMoney(txObject, "fee", valueIn - valueOut);
   } else {
     txObject.addNull("fee");
   }
@@ -1585,15 +1598,15 @@ void BC::Network::HttpApiConnection::serializeMempoolTxSummary(JSON::Object &txO
   for (const auto &txOut: tx.TxOut)
     valueOut += txOut.Value;
 
-  txObject.addString("txid", body.TxId.getHexLE());
+  addHash(txObject, "txid", body.TxId);
   txObject.addNull("block_height");
   txObject.addInt("timestamp", body.Time);
   txObject.addInt("size_bytes", body.Size);
   txObject.addInt("vsize", body.VSize);
   txObject.addInt("input_count", tx.TxIn.size());
   txObject.addInt("output_count", tx.TxOut.size());
-  txObject.addString("value_out", FormatMoney(valueOut, BC::Configuration::RationalPartSize));
-  txObject.addString("fee", FormatMoney(body.Fee, BC::Configuration::RationalPartSize));
+  addMoney(txObject, "value_out", valueOut);
+  addMoney(txObject, "fee", body.Fee);
   txObject.addBoolean("coinbase", false);
 }
 
@@ -1607,8 +1620,8 @@ void BC::Network::HttpApiConnection::serializeMempoolTx(xmstream &stream, const 
     valueOut += txOut.Value;
 
   JSON::Object txObject(stream);
-  txObject.addString("txid", body.TxId.getHexLE());
-  txObject.addString("hash", body.WTxId.getHexLE());
+  addHash(txObject, "txid", body.TxId);
+  addHash(txObject, "hash", body.WTxId);
   txObject.addNull("block_hash");
   txObject.addNull("block_height");
   txObject.addInt("timestamp", body.Time);
@@ -1617,9 +1630,9 @@ void BC::Network::HttpApiConnection::serializeMempoolTx(xmstream &stream, const 
   txObject.addInt("version", tx.Version);
   txObject.addInt("locktime", tx.LockTime);
   txObject.addInt("confirmations", 0);
-  txObject.addString("value_in", FormatMoney(valueOut + body.Fee, BC::Configuration::RationalPartSize));
-  txObject.addString("value_out", FormatMoney(valueOut, BC::Configuration::RationalPartSize));
-  txObject.addString("fee", FormatMoney(body.Fee, BC::Configuration::RationalPartSize));
+  addMoney(txObject, "value_in", valueOut + body.Fee);
+  addMoney(txObject, "value_out", valueOut);
+  addMoney(txObject, "fee", body.Fee);
   txObject.addInt("mempool_sequence", body.Sequence);
   txObject.addBoolean("verified", record.Flags & BC::Mempool::ERecordVerified);
 
@@ -1629,7 +1642,7 @@ void BC::Network::HttpApiConnection::serializeMempoolTx(xmstream &stream, const 
     for (const auto &txin: tx.TxIn) {
       inputsArray.addField();
       JSON::Object inputObject(stream);
-      inputObject.addString("txid", txin.PreviousOutputHash.getHexLE());
+      addHash(inputObject, "txid", txin.PreviousOutputHash);
       inputObject.addInt("vout_index", txin.PreviousOutputIndex);
     }
   }
@@ -1647,8 +1660,8 @@ void BC::Network::HttpApiConnection::serializeMempoolTx(xmstream &stream, const 
         outputObject.addString("address", BC::Script::addressToString(address, ChainParams_.PublicKeyPrefix, ChainParams_.ScriptPrefix, ChainParams_.Bech32Prefix));
       else
         outputObject.addNull("address");
-      outputObject.addString("value", FormatMoney(txOut.Value, BC::Configuration::RationalPartSize));
-      outputObject.addString("script_pub_key", bin2hexLowerCase(txOut.PkScript.begin(), txOut.PkScript.size()));
+      addMoney(outputObject, "value", txOut.Value);
+      outputObject.addHex("script_pub_key", txOut.PkScript.begin(), txOut.PkScript.size());
     }
   }
 }
