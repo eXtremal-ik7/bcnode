@@ -173,16 +173,21 @@ bool CTxInfoStorage::read(uint64_t firstTxNum, CTxInfo *rows, size_t rowsNum)
   return true;
 }
 
+void CTxInfoStorage::prefetch(uint64_t firstTxNum, size_t rowsNum)
+{
+  // Rows past the end of the file are left without the hint
+  const uint64_t fileNo = firstTxNum >> FileRowsLog2;
+  const uint64_t row = firstTxNum & (FileRows - 1);
+  if (fileNo < FilesLimit && RowsFiles_[fileNo].isOpened())
+    RowsFiles_[fileNo].prefetch(row * sizeof(CTxInfo), std::min<uint64_t>(rowsNum, FileRows - row) * sizeof(CTxInfo));
+}
+
 bool CTxInfoStorage::read(const std::vector<uint64_t> &txNums, std::vector<CTxInfo> &rows)
 {
   if (txNums.size() > 1) {
     for (size_t i = 0; i < txNums.size(); i++) {
-      const uint64_t txNum = txNums[i];
-      if (i && txNum == txNums[i - 1])
-        continue;
-      const uint64_t fileNo = txNum >> FileRowsLog2;
-      if (fileNo < FilesLimit && RowsFiles_[fileNo].isOpened())
-        RowsFiles_[fileNo].prefetch((txNum & (FileRows - 1)) * sizeof(CTxInfo), sizeof(CTxInfo));
+      if (!i || txNums[i] != txNums[i - 1])
+        prefetch(txNums[i], 1);
     }
   }
 

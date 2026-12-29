@@ -95,5 +95,85 @@ bool readTransactionAt(BC::Common::BlockIndex *index,
   return true;
 }
 
+EStoredTxsResult readStoredTxs(const BC::Common::BlockIndex *index,
+                               uint64_t offset,
+                               uint64_t limit,
+                               BlockDatabase &blockDb,
+                               uint64_t &txCount,
+                               std::vector<CStoredTx> &txs)
+{
+  txs.clear();
+  const uint64_t firstTxNum = index->FirstTxNum.load(std::memory_order_acquire);
+  if (firstTxNum == std::numeric_limits<uint64_t>::max())
+    return EStoredTxsResult::NotNumbered;
+
+  // Announced while the number of transactions is read. More rows than this is a rare page
+  static constexpr uint64_t PrefetchRows = 128;
+  blockDb.txInfo().prefetch(firstTxNum + offset, std::min(limit, PrefetchRows));
+
+  // The linked outputs begin with it, in the same form for every coin; 9 bytes at most
+  const uint32_t linkedOutputsBegin = index->LinkedOutputsFileOffset + 4;
+  SmallStream<16> head;
+  const uint32_t headSize = std::min<uint32_t>(index->LinkedOutputsSerializedSize, 9);
+  if (!blockDb.linkedOutputsReader().read(index->LinkedOutputsFileNo, linkedOutputsBegin, head.reserve(headSize), headSize))
+    return EStoredTxsResult::Corrupted;
+  head.seekSet(0);
+  BTC::unserializeVarSize(head, txCount);
+  // No transaction takes less than a byte
+  if (head.eof() || txCount > index->SerializedBlockSize)
+    return EStoredTxsResult::Corrupted;
+  if (offset >= txCount || !limit)
+    return EStoredTxsResult::Done;
+
+  std::vector<CTxInfo> rows(std::min(limit, txCount - offset));
+  if (!blockDb.txInfo().read(firstTxNum + offset, rows.data(), rows.size()))
+    return EStoredTxsResult::Corrupted;
+  // A block the archive could not lay out has no places in its rows
+  if (!rows.front().Tx.Size)
+    return EStoredTxsResult::NotNumbered;
+
+  // They lie one after another in both records: a read of each
+  const CDataSpan32 firstTx = rows.front().Tx;
+  const CDataSpan32 firstLinked = rows.front().LinkedOutputs;
+  uint64_t txEnd = firstTx.Offset;
+  uint64_t linkedEnd = firstLinked.Offset;
+  for (size_t i = 0; i < rows.size(); i++) {
+    const CTxInfo &row = rows[i];
+    if (row.Height != index->Height || row.TxIndex != offset + i || row.Tx.Offset != txEnd || row.LinkedOutputs.Offset != linkedEnd)
+      return EStoredTxsResult::Corrupted;
+    txEnd += row.Tx.Size;
+    linkedEnd += row.LinkedOutputs.Size;
+  }
+  if (txEnd > index->SerializedBlockSize || linkedEnd > index->LinkedOutputsSerializedSize)
+    return EStoredTxsResult::Corrupted;
+
+  const uint32_t txBytes = static_cast<uint32_t>(txEnd - firstTx.Offset);
+  const uint32_t linkedBytes = static_cast<uint32_t>(linkedEnd - firstLinked.Offset);
+  blockDb.linkedOutputsReader().prefetch(index->LinkedOutputsFileNo, linkedOutputsBegin + firstLinked.Offset, linkedBytes);
+  xmstream blockData;
+  xmstream linkedOutputsData;
+  if (!blockDb.blockReader().read(index->FileNo, index->FileOffset + 8 + firstTx.Offset, blockData.reserve(txBytes), txBytes) ||
+      !blockDb.linkedOutputsReader().read(index->LinkedOutputsFileNo, linkedOutputsBegin + firstLinked.Offset,
+                                          linkedOutputsData.reserve(linkedBytes), linkedBytes))
+    return EStoredTxsResult::Corrupted;
+
+  blockData.seekSet(0);
+  linkedOutputsData.seekSet(0);
+  txs.resize(rows.size());
+  for (size_t i = 0; i < rows.size(); i++) {
+    const CTxInfo &row = rows[i];
+    CStoredTx &tx = txs[i];
+    tx.TxId = row.TxId;
+    tx.Size = row.Tx.Size;
+    if (!BC::unserializeAndCheck(blockData, tx.Tx) ||
+        blockData.offsetOf() != row.Tx.Offset + row.Tx.Size - firstTx.Offset ||
+        !BTC::unserializeAndCheck(linkedOutputsData, tx.LinkedOutputs) ||
+        linkedOutputsData.offsetOf() != row.LinkedOutputs.Offset + row.LinkedOutputs.Size - firstLinked.Offset ||
+        (row.TxIndex && tx.LinkedOutputs.TxIn.size() != tx.Tx.TxIn.size()))
+      return EStoredTxsResult::Corrupted;
+  }
+  return EStoredTxsResult::Done;
+}
+
 }
 }

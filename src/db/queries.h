@@ -54,6 +54,31 @@ bool readTransactionAt(BC::Common::BlockIndex *index,
                        BlockDatabase &blockDb,
                        CQueryTransactionResult &result);
 
+// A transaction of a stored block
+struct CStoredTx {
+  BC::Proto::TxHashTy TxId;
+  uint32_t Size;
+  BC::Proto::CTransaction Tx;
+  BC::Proto::CTxLinkedOutputs LinkedOutputs;
+};
+
+enum class EStoredTxsResult {
+  Done,
+  // The places of the transactions are not in txinfo: no database of the archive needs it, or the
+  // block is not there yet
+  NotNumbered,
+  Corrupted
+};
+
+// The transactions of a stored block from this one on, limit of them at most, and how many the
+// block has: their own bytes are read, not the block
+EStoredTxsResult readStoredTxs(const BC::Common::BlockIndex *index,
+                               uint64_t offset,
+                               uint64_t limit,
+                               BlockDatabase &blockDb,
+                               uint64_t &txCount,
+                               std::vector<CStoredTx> &txs);
+
 // What a transaction did to an address: none of its inputs is the address's; some are, and an
 // output goes elsewhere (one without an address counts as elsewhere); every output comes back
 enum class EAddrTxDirection : uint8_t {

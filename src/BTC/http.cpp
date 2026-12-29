@@ -553,6 +553,46 @@ void BC::Network::HttpApiConnection::onBlocksRaw(rapidjson::Document&)
   replyNotImplemented();
 }
 
+// The transactions of a stored block without txinfo (readStoredTxs): the block and its linked outputs
+// are walked side by side up to the ones asked for
+static bool walkStoredTxs(const BC::Common::BlockIndex *index,
+                          uint64_t offset,
+                          uint64_t limit,
+                          BlockDatabase &blockDb,
+                          uint64_t &txCount,
+                          std::vector<BC::DB::CStoredTx> &txs)
+{
+  xmstream blockData;
+  xmstream linkedOutputsData;
+  if (!blockDb.blockReader().read(index->FileNo, index->FileOffset + 8,
+                                  blockData.reserve(index->SerializedBlockSize), index->SerializedBlockSize) ||
+      !blockDb.linkedOutputsReader().read(index->LinkedOutputsFileNo, index->LinkedOutputsFileOffset + 4,
+                                          linkedOutputsData.reserve(index->LinkedOutputsSerializedSize), index->LinkedOutputsSerializedSize))
+    return false;
+
+  blockData.seekSet(0);
+  linkedOutputsData.seekSet(0);
+  BC::Proto::CBlockHeader header;
+  BTC::unserialize(blockData, header);
+  BTC::CElementReader<BC::Proto::CTransaction> transactions(blockData);
+  BTC::CElementReader<BC::Proto::CTxLinkedOutputs> linkedOutputs(linkedOutputsData);
+  txCount = transactions.count();
+  if (offset >= txCount)
+    return true;
+  if (!transactions.skip(offset) || !linkedOutputs.skip(offset))
+    return false;
+
+  for (uint64_t i = 0, count = std::min(limit, txCount - offset); i < count; i++) {
+    BC::DB::CStoredTx &tx = txs.emplace_back();
+    const size_t begin = blockData.offsetOf();
+    if (!transactions.read(tx.Tx) || !linkedOutputs.read(tx.LinkedOutputs))
+      return false;
+    tx.TxId = tx.Tx.getTxId();
+    tx.Size = static_cast<uint32_t>(blockData.offsetOf() - begin);
+  }
+  return true;
+}
+
 void BC::Network::HttpApiConnection::onBlocksTxs(rapidjson::Document &request)
 {
   bool isValid = true;
@@ -616,10 +656,7 @@ void BC::Network::HttpApiConnection::onBlocksTxs(rapidjson::Document &request)
         for (uint64_t i = pagination.offset; i < txCount && i - pagination.offset < pagination.limit; i++) {
           itemsArray.addField();
           JSON::Object txObject(stream);
-          if (!writeItem(i, txObject)) {
-            replyWithError("DATABASE_CORRUPTED", "", "" ,"");
-            return;
-          }
+          writeItem(i, txObject);
         }
       }
 
@@ -649,43 +686,25 @@ void BC::Network::HttpApiConnection::onBlocksTxs(rapidjson::Document &request)
 
     writeReply(block.Vtx.size(), [&](uint64_t i, JSON::Object &txObject) {
       serializeTxSummary(txObject, validation.TxIds[i], block.Vtx[i], blockOutputs.Tx[i], index, i == 0, validation.TxLayout[i].Size);
-      return true;
     });
     return;
   }
 
-  // Stored: the block and its linked outputs are walked side by side up to the page
-  xmstream blockData;
-  xmstream linkedOutputsData;
-  if (!index->blockStored() || !index->indexStored() ||
-      !BlockDb_->blockReader().read(index->FileNo, index->FileOffset + 8,
-                                    blockData.reserve(index->SerializedBlockSize), index->SerializedBlockSize) ||
-      !BlockDb_->linkedOutputsReader().read(index->LinkedOutputsFileNo, index->LinkedOutputsFileOffset + 4,
-                                            linkedOutputsData.reserve(index->LinkedOutputsSerializedSize), index->LinkedOutputsSerializedSize)) {
+  uint64_t txCount = 0;
+  std::vector<BC::DB::CStoredTx> txs;
+  BC::DB::EStoredTxsResult result = BC::DB::EStoredTxsResult::Corrupted;
+  if (index->blockStored() && index->indexStored())
+    result = BC::DB::readStoredTxs(index, pagination.offset, pagination.limit, *BlockDb_, txCount, txs);
+  if (result == BC::DB::EStoredTxsResult::NotNumbered && walkStoredTxs(index, pagination.offset, pagination.limit, *BlockDb_, txCount, txs))
+    result = BC::DB::EStoredTxsResult::Done;
+  if (result != BC::DB::EStoredTxsResult::Done) {
     replyWithError("DATABASE_CORRUPTED", "", "" ,"");
     return;
   }
 
-  blockData.seekSet(0);
-  linkedOutputsData.seekSet(0);
-  BC::Proto::CBlockHeader header;
-  BTC::unserialize(blockData, header);
-  BTC::CElementReader<BC::Proto::CTransaction> transactions(blockData);
-  BTC::CElementReader<BC::Proto::CTxLinkedOutputs> linkedOutputs(linkedOutputsData);
-  const uint64_t before = std::min(pagination.offset, transactions.count());
-  if (!transactions.skip(before) || !linkedOutputs.skip(before)) {
-    replyWithError("DATABASE_CORRUPTED", "", "" ,"");
-    return;
-  }
-
-  writeReply(transactions.count(), [&](uint64_t i, JSON::Object &txObject) {
-    BC::Proto::CTransaction tx;
-    BC::Proto::CTxLinkedOutputs txOutputs;
-    const size_t begin = blockData.offsetOf();
-    if (!transactions.read(tx) || !linkedOutputs.read(txOutputs))
-      return false;
-    serializeTxSummary(txObject, tx.getTxId(), tx, txOutputs, index, i == 0, static_cast<uint32_t>(blockData.offsetOf() - begin));
-    return true;
+  writeReply(txCount, [&](uint64_t i, JSON::Object &txObject) {
+    const BC::DB::CStoredTx &tx = txs[i - pagination.offset];
+    serializeTxSummary(txObject, tx.TxId, tx.Tx, tx.LinkedOutputs, index, i == 0, tx.Size);
   });
 }
 

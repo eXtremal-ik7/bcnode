@@ -70,6 +70,8 @@ public:
   bool append(const CTxInfo *rows, size_t rowsNum, const CTxInfoBlock *blocks, size_t blocksNum);
   // Any thread
   bool read(uint64_t firstTxNum, CTxInfo *rows, size_t rowsNum);
+  // A hint of a read() to come
+  void prefetch(uint64_t firstTxNum, size_t rowsNum);
   // Rows from different places: all of them are announced to the system before the first is read. A
   // number that repeats the one before it is read once
   bool read(const std::vector<uint64_t> &txNums, std::vector<CTxInfo> &rows);

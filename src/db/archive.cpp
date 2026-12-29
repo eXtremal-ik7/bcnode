@@ -240,7 +240,8 @@ bool Archive::appendTxInfo(const CConnectTask &task)
   if (!txInfo.append(rows, rowsNum, blocks.data(), blocks.size()))
     return false;
   for (size_t i = 0; i < refs.size(); i++)
-    refs[i]->Index->FirstTxNum.store(blocks[i].FirstTxNum, std::memory_order_relaxed);
+    // release: who sees the number may read the rows
+    refs[i]->Index->FirstTxNum.store(blocks[i].FirstTxNum, std::memory_order_release);
   return true;
 }
 
