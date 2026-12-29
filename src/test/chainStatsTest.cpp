@@ -282,6 +282,15 @@ void expectSame(const CChainStats::CSnapshot &kept, const CChainStats::CSnapshot
     ASSERT_EQ(a.Difficulty, b.Difficulty) << "hour " << i;
     ASSERT_EQ(a.Required, b.Required) << "hour " << i;
   }
+  for (uint32_t i = 0; i <= built.hours(); i++) {
+    const CChainStats::CSum a = kept.before(i);
+    const CChainStats::CSum b = built.before(i);
+    ASSERT_EQ(a.Bytes, b.Bytes) << "hour " << i;
+    ASSERT_EQ(a.Work.Sum, b.Work.Sum) << "hour " << i;
+    ASSERT_EQ(a.Work.Rest, b.Work.Rest) << "hour " << i;
+    ASSERT_EQ(a.Difficulty.Sum, b.Difficulty.Sum) << "hour " << i;
+    ASSERT_EQ(a.Difficulty.Rest, b.Difficulty.Rest) << "hour " << i;
+  }
 }
 
 // What the table says against the blocks themselves: every block in the hour of its time made
@@ -308,6 +317,9 @@ void expectMatchesChain(const CChainStats::CSnapshot &table, CChain &chain)
   for (uint32_t i = 0; i < table.hours(); i++) {
     const CChainStats::CHour &hour = table.hour(i);
     EXPECT_EQ(hour.Blocks, blocks[i]) << "hour " << i;
+    EXPECT_DOUBLE_EQ(table.before(i + 1).Work.since(table.before(i).Work), hour.Work) << "hour " << i;
+    EXPECT_DOUBLE_EQ(table.before(i + 1).Difficulty.since(table.before(i).Difficulty), hour.Difficulty) << "hour " << i;
+    EXPECT_EQ(table.before(i + 1).Bytes - table.before(i).Bytes, hour.Bytes) << "hour " << i;
     work += hour.Work;
     if (hour.Blocks || i + 1 == table.hours()) {
       EXPECT_EQ(hour.Required, 0) << "hour " << i;
@@ -321,6 +333,18 @@ void expectMatchesChain(const CChainStats::CSnapshot &table, CChain &chain)
   EXPECT_NEAR(work, best->ChainWork.getDouble(), best->ChainWork.getDouble() * 1e-12);
 }
 
+}
+
+// An algorithm that lost its miners: its difficulty is far below the precision of the sum
+TEST(ChainStats, RunningSumKeepsSmallAfterLarge)
+{
+  CChainStats::CRunningSum sum;
+  for (int i = 0; i < 100000; i++)
+    sum.add(1234567.891 + i);
+  const CChainStats::CRunningSum before = sum;
+  for (int i = 0; i < 24; i++)
+    sum.add(0.000244140625 / 3);
+  EXPECT_NEAR(sum.since(before), 0.000244140625 * 8, 1e-15);
 }
 
 TEST(ChainStats, BuildMatchesChain)

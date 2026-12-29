@@ -14,6 +14,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <ctime>
 #include <vector>
 
@@ -34,14 +35,98 @@ template<typename Header> uint32_t blockTime(const Header &header)
     return header.Timestamp;
 }
 
-// A float for statistics: six significant digits, more than a chart or a tile shows. JSON has
-// no inf or nan, those go as null
+// A power of ten over the value, in steps a double holds exactly
+double scale10(double value, int power)
+{
+  static constexpr int MaxPower = 22;
+  static constexpr double Pow10[MaxPower + 1] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+                                                 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+  for (; power > MaxPower; power -= MaxPower)
+    value *= Pow10[MaxPower];
+  for (; power < -MaxPower; power += MaxPower)
+    value /= Pow10[MaxPower];
+  return power >= 0 ? value * Pow10[power] : value / Pow10[-power];
+}
+
+// A float for statistics as "%.6g" prints it: six significant digits, more than a chart or a tile
+// shows. JSON has no inf or nan, those go as null. The method of jsonWriteDouble of idltool; printf
+// was most of the time of a chart of floats
 void formatNumber(char (&buffer)[32], double value)
 {
-  if (std::isfinite(value))
-    snprintf(buffer, sizeof(buffer), "%.6g", value);
-  else
-    snprintf(buffer, sizeof(buffer), "null");
+  static constexpr int Digits = 6;
+  if (!std::isfinite(value)) {
+    memcpy(buffer, "null", 5);
+    return;
+  }
+
+  char *out = buffer;
+  if (std::signbit(value)) {
+    *out++ = '-';
+    value = -value;
+  }
+  if (value == 0) {
+    memcpy(out, "0", 2);
+    return;
+  }
+
+  // The decimal exponent out of the binary one, one short at times
+  int binary;
+  std::frexp(value, &binary);
+  int exponent = static_cast<int>(std::floor((binary - 1) * 0.30102999566398119));
+  double scaled = scale10(value, Digits - 1 - exponent);
+  if (scaled >= 1e6) {
+    exponent++;
+    scaled = scale10(value, Digits - 1 - exponent);
+  }
+  uint32_t number = static_cast<uint32_t>(std::llrint(scaled));
+  if (number >= 1000000) {
+    number /= 10;
+    exponent++;
+  }
+
+  char digits[Digits];
+  for (int i = Digits - 1; i >= 0; i--) {
+    digits[i] = static_cast<char>('0' + number % 10);
+    number /= 10;
+  }
+  int count = Digits;
+  while (count > 1 && digits[count - 1] == '0')
+    count--;
+
+  auto put = [&](int from, int to) {
+    memcpy(out, digits + from, to - from);
+    out += to - from;
+  };
+  if (exponent < -4 || exponent >= Digits) {
+    put(0, 1);
+    if (count > 1) {
+      *out++ = '.';
+      put(1, count);
+    }
+    *out++ = 'e';
+    *out++ = exponent < 0 ? '-' : '+';
+    int rest = std::abs(exponent);
+    if (rest >= 100) {
+      *out++ = static_cast<char>('0' + rest / 100);
+      rest %= 100;
+    }
+    *out++ = static_cast<char>('0' + rest / 10);
+    *out++ = static_cast<char>('0' + rest % 10);
+  } else if (exponent < 0) {
+    *out++ = '0';
+    *out++ = '.';
+    for (int i = -1; i > exponent; i--)
+      *out++ = '0';
+    put(0, count);
+  } else {
+    // Six digits, exponent under six: the zeros cut off the end come back up to the point
+    put(0, exponent + 1);
+    if (count > exponent + 1) {
+      *out++ = '.';
+      put(exponent + 1, count);
+    }
+  }
+  *out = 0;
 }
 
 void addNumber(JSON::Object &object, const char *name, double value)
@@ -113,6 +198,25 @@ template<typename Algos> double requiredDifficulty([[maybe_unused]] const BC::Co
 const CChainStats::CHour &CChainStats::CSnapshot::hour(uint32_t index) const
 {
   return index < Closed_ ? Store_.get()->get(index) : Open_;
+}
+
+CChainStats::CSum CChainStats::CSnapshot::before(uint32_t hour) const
+{
+  return hour < hours() ? this->hour(hour).Before : sumAfter(Open_);
+}
+
+CChainStats::CSum CChainStats::sumAfter(const CHour &hour)
+{
+  CSum sum = hour.Before;
+  sum.Bytes += hour.Bytes;
+  sum.Work.add(hour.Work);
+  sum.Difficulty.add(hour.Difficulty);
+  for (unsigned a = 0; a < AlgoSlots; a++) {
+    sum.Algos[a].Blocks += hour.Algos[a].Blocks;
+    sum.Algos[a].Work.add(hour.Algos[a].Work);
+    sum.Algos[a].Difficulty.add(hour.Algos[a].Difficulty);
+  }
+  return sum;
 }
 
 CChainStats::CChainStats() = default;
@@ -218,24 +322,15 @@ void CChainStats::rewind(CSnapshot &snapshot, const BC::Common::BlockIndex *fork
     }
 
     intrusive_ptr<CHourStore> store(new CHourStore);
-    uint64_t bytes = 0;
-    for (uint32_t i = 0; i < hour; i++) {
-      const CHour &kept = snapshot.Store_.get()->get(i);
-      store.get()->set(i, kept);
-      bytes += kept.Bytes;
-    }
-    const uint32_t firstHeight = fork ? snapshot.Store_.get()->get(hour).FirstHeight : 0;
+    for (uint32_t i = 0; i < hour; i++)
+      store.get()->set(i, snapshot.Store_.get()->get(i));
+    openHour(snapshot, fork ? snapshot.Store_.get()->get(hour).Before : CSum(), fork ? snapshot.Store_.get()->get(hour).FirstHeight : 0);
     snapshot.Store_ = store;
     snapshot.Closed_ = hour;
-    snapshot.ChainBytes_ = bytes;
-    snapshot.Open_ = CHour();
-    snapshot.Open_.FirstHeight = firstHeight;
   } else {
-    const uint32_t firstHeight = snapshot.Open_.FirstHeight;
-    snapshot.ChainBytes_ -= snapshot.Open_.Bytes;
-    snapshot.Open_ = CHour();
-    snapshot.Open_.FirstHeight = firstHeight;
+    openHour(snapshot, snapshot.Open_.Before, snapshot.Open_.FirstHeight);
   }
+  snapshot.ChainBytes_ = snapshot.Open_.Before.Bytes;
 
   // Every block before the open hour has an earlier time made monotonic
   snapshot.TimeMax_ = (snapshot.FirstHour_ + snapshot.Closed_) * HourSeconds - 1;
@@ -271,8 +366,14 @@ void CChainStats::closeHour(CSnapshot &snapshot,
   snapshot.Store_.get()->set(snapshot.Closed_, snapshot.Open_);
   snapshot.Closed_++;
   snapshot.BeforeOpen_ = last;
+  openHour(snapshot, sumAfter(snapshot.Open_), nextHeight);
+}
+
+void CChainStats::openHour(CSnapshot &snapshot, const CSum before, uint32_t firstHeight)
+{
   snapshot.Open_ = CHour();
-  snapshot.Open_.FirstHeight = nextHeight;
+  snapshot.Open_.Before = before;
+  snapshot.Open_.FirstHeight = firstHeight;
 }
 
 void CChainStats::requireAlgos([[maybe_unused]] const CLastOfAlgo &lastOfAlgo,
@@ -379,24 +480,6 @@ std::string CChainStats::chainRange(const CSnapshot &table,
   return std::string();
 }
 
-// The size of the hours before this one, summed over the shorter side of it: a recent range of a
-// long chain reads only its own hours
-uint64_t CChainStats::bytesBefore(const CSnapshot &table, int64_t hour)
-{
-  const int64_t hours = table.hours();
-  const int64_t split = std::clamp<int64_t>(hour, 0, hours);
-  uint64_t bytes = 0;
-  if (split <= hours - split) {
-    for (int64_t i = 0; i < split; i++)
-      bytes += table.hour(i).Bytes;
-  } else {
-    bytes = table.chainBytes();
-    for (int64_t i = split; i < hours; i++)
-      bytes -= table.hour(i).Bytes;
-  }
-  return bytes;
-}
-
 CChainStats::CFacts CChainStats::factsOf(BlockInMemoryIndex &blockIndex, const CSnapshot &table)
 {
   CFacts facts;
@@ -432,22 +515,6 @@ CChainStats::CFacts CChainStats::factsOf(BlockInMemoryIndex &blockIndex, const C
   return facts;
 }
 
-CFactsSum CChainStats::factsBefore(const CFactsHours::CSnapshot &hours, uint32_t hour)
-{
-  const uint32_t count = hours.hours();
-  const uint32_t split = std::min(hour, count);
-  CFactsSum facts;
-  if (split <= count - split) {
-    for (uint32_t i = 0; i < split; i++)
-      facts.add(hours.hour(i));
-  } else {
-    facts = hours.total();
-    for (uint32_t i = split; i < count; i++)
-      facts.subtract(hours.hour(i));
-  }
-  return facts;
-}
-
 std::string CChainStats::blockRange(const CSnapshot &table, uint64_t from, uint64_t to, CRange &range)
 {
   const uint64_t end = std::min<uint64_t>(to, table.tip() ? table.tip()->Height + 1 : 0);
@@ -469,11 +536,14 @@ CChainStats::CBefore CChainStats::hourPoints(const CSnapshot &table, const CFact
   const uint64_t hoursPerPoint = range.Step / HourSeconds;
   const int64_t firstIndex = static_cast<int64_t>(range.From / HourSeconds) - static_cast<int64_t>(table.firstHour());
   CBefore before;
-  before.Bytes = bytesBefore(table, firstIndex);
+  // Everything up to the start of a point, and then up to its end
+  CSum sum = table.before(static_cast<uint32_t>(std::clamp<int64_t>(firstIndex, 0, hours)));
+  before.Bytes = sum.Bytes;
   // A point has the facts of its hours when every one of them is whole, and then so are the ones before
   const CFactsHours::CSnapshot *factsHours = facts.Hours.get();
   if (factsHours && firstIndex <= static_cast<int64_t>(facts.Whole))
-    before.Facts = factsBefore(*factsHours, static_cast<uint32_t>(std::max<int64_t>(firstIndex, 0)));
+    before.Facts = factsHours->before(static_cast<uint32_t>(std::max<int64_t>(firstIndex, 0)));
+  CFactsSum factsSum = before.Facts;
   if (firstIndex >= hours)
     before.Height = table.tip() ? table.tip()->Height + 1 : 0;
   else if (firstIndex > 0)
@@ -486,26 +556,33 @@ CChainStats::CBefore CChainStats::hourPoints(const CSnapshot &table, const CFact
     const int64_t end = begin + static_cast<int64_t>(hoursPerPoint);
     const int64_t first = std::max<int64_t>(begin, 0);
     const int64_t last = std::min<int64_t>(end, hours);
-    if (factsHours && first < last && last <= static_cast<int64_t>(facts.Whole)) {
+    if (first >= last)
+      continue;
+
+    if (factsHours && last <= static_cast<int64_t>(facts.Whole)) {
+      const CFactsSum factsNext = factsHours->before(static_cast<uint32_t>(last));
       point.HasFacts = true;
-      for (int64_t i = first; i < last; i++)
-        point.Facts.add(factsHours->hour(static_cast<uint32_t>(i)));
+      point.Facts = factsNext;
+      point.Facts.subtract(factsSum);
+      factsSum = factsNext;
     }
-    for (int64_t i = first; i < last; i++) {
-      const CHour &hour = table.hour(i);
-      point.Blocks += hour.Blocks;
-      point.Bytes += hour.Bytes;
-      point.Work += hour.Work;
-      point.Difficulty += hour.Difficulty;
-      point.Required = hour.Required;
-      for (unsigned a = 0; a < AlgoSlots; a++) {
-        point.Algos[a].Blocks += hour.Algos[a].Blocks;
-        point.Algos[a].Work += hour.Algos[a].Work;
-        point.Algos[a].Difficulty += hour.Algos[a].Difficulty;
-        point.Algos[a].Required = hour.Algos[a].Required;
-        point.Algos[a].Enabled = hour.Algos[a].Enabled;
-      }
+
+    const CSum next = table.before(static_cast<uint32_t>(last));
+    const CHour &lastHour = table.hour(static_cast<uint32_t>(last - 1));
+    const uint32_t nextHeight = last < hours ? table.hour(static_cast<uint32_t>(last)).FirstHeight : lastHour.FirstHeight + lastHour.Blocks;
+    point.Blocks = nextHeight - table.hour(static_cast<uint32_t>(first)).FirstHeight;
+    point.Bytes = next.Bytes - sum.Bytes;
+    point.Work = next.Work.since(sum.Work);
+    point.Difficulty = next.Difficulty.since(sum.Difficulty);
+    point.Required = lastHour.Required;
+    for (unsigned a = 0; a < AlgoSlots; a++) {
+      point.Algos[a].Blocks = next.Algos[a].Blocks - sum.Algos[a].Blocks;
+      point.Algos[a].Work = next.Algos[a].Work.since(sum.Algos[a].Work);
+      point.Algos[a].Difficulty = next.Algos[a].Difficulty.since(sum.Algos[a].Difficulty);
+      point.Algos[a].Required = lastHour.Algos[a].Required;
+      point.Algos[a].Enabled = lastHour.Algos[a].Enabled;
     }
+    sum = next;
   }
   return before;
 }
@@ -534,12 +611,12 @@ CChainStats::CBefore CChainStats::blockPoints(BlockInMemoryIndex &blockIndex,
     hour = low ? low - 1 : 0;
   }
   CBefore before;
-  before.Bytes = bytesBefore(table, hour);
+  before.Bytes = table.hour(hour).Before.Bytes;
   // The facts block by block from the database, from those of the hours before when they are whole;
   // known up to the first block the database has not
   bool factsKnown = facts.Hours.get() && hour <= static_cast<int64_t>(facts.Whole);
   if (factsKnown)
-    before.Facts = factsBefore(*facts.Hours.get(), static_cast<uint32_t>(hour));
+    before.Facts = facts.Hours.get()->before(static_cast<uint32_t>(hour));
   uint32_t timeMax = static_cast<uint32_t>((table.firstHour() + hour) * HourSeconds - 1);
   uint32_t height = table.hour(hour).FirstHeight;
   const BC::Common::BlockIndex *prev = height ? blockIndex.indexByHeight(height - 1) : nullptr;

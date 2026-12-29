@@ -61,7 +61,39 @@ public:
     double Required = 0;
   };
 
+  // A running sum and what rounding took from it: a difference of two stays exact where the
+  // difficulty of an hour is a billionth of the sum, as after a chain or an algorithm lost its miners
+  struct CRunningSum {
+    double Sum = 0;
+    double Rest = 0;
+
+    void add(double value) {
+      const double next = Sum + value;
+      const double added = next - Sum;
+      Rest += (Sum - (next - added)) + (value - added);
+      Sum = next;
+    }
+
+    double since(const CRunningSum &before) const { return (Sum - before.Sum) + (Rest - before.Rest); }
+  };
+
+  // What the hours before one add up to
+  struct CAlgoSum {
+    uint32_t Blocks = 0;
+    CRunningSum Work;
+    CRunningSum Difficulty;
+  };
+
+  struct CSum {
+    uint64_t Bytes = 0;
+    CRunningSum Work;
+    CRunningSum Difficulty;
+    [[no_unique_address]] std::array<CAlgoSum, AlgoSlots> Algos;
+  };
+
   struct CHour {
+    // From the genesis block to the start of the hour: any run of hours is one subtraction
+    CSum Before;
     // The first block of the hour; for an hour without blocks, the first one after it
     uint32_t FirstHeight = 0;
     uint32_t Blocks = 0;
@@ -82,6 +114,8 @@ public:
     // Hours from the one of the genesis block, the last one is the current
     uint32_t hours() const { return Closed_ + 1; }
     const CHour &hour(uint32_t index) const;
+    // Every hour before this one summed, all of them for hours()
+    CSum before(uint32_t hour) const;
     // The unix hour (time / HourSeconds) of hour 0
     uint32_t firstHour() const { return FirstHour_; }
     uint64_t chainBytes() const { return ChainBytes_; }
@@ -206,12 +240,9 @@ private:
     uint32_t Whole = 0;
   };
 
-  static uint64_t bytesBefore(const CSnapshot &table, int64_t hour);
   // The hours of the table whose every block the facts have: they may be behind the table, or a few
   // blocks off its chain while the database follows a reorganization
   static CFacts factsOf(BlockInMemoryIndex &blockIndex, const CSnapshot &table);
-  // The facts of the hours before this one, summed over the shorter side of it
-  static CFactsSum factsBefore(const CFactsHours::CSnapshot &hours, uint32_t hour);
   static CBefore hourPoints(const CSnapshot &table, const CFacts &facts, const CRange &range, std::vector<CPoint> &points);
   static CBefore blockPoints(BlockInMemoryIndex &blockIndex,
                              const CSnapshot &table,
@@ -221,9 +252,12 @@ private:
                              std::vector<CPoint> &points,
                              std::vector<uint32_t> &times);
 
+  // The hour and everything before it
+  static CSum sumAfter(const CHour &hour);
   void update(CSnapshot &snapshot, BlockInMemoryIndex &blockIndex, const BC::Common::ChainParams &chainParams);
   // Back to the start of the hour that holds this block: the hours from there are counted again
   void rewind(CSnapshot &snapshot, const BC::Common::BlockIndex *fork);
+  static void openHour(CSnapshot &snapshot, const CSum before, uint32_t firstHeight);
   // The open hour is over: its last block is given, and the difficulty of the block after it
   void closeHour(CSnapshot &snapshot,
                  const BC::Common::BlockIndex *last,

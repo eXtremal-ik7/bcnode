@@ -23,14 +23,18 @@
 class CFactsHours {
 public:
   static constexpr uint32_t HourSeconds = 3600;
-  using CStore = CHourChunks<CBlockFacts>;
+  // For each hour, everything from the genesis block to its end: the facts of any run of hours are
+  // one subtraction
+  using CStore = CHourChunks<CFactsSum>;
 
   // Aligned for the reference count atomic_intrusive_ptr keeps in the low bits of the pointer
   class alignas(512) CSnapshot {
   public:
     // From the hour of the genesis block to the one of the tip
     uint32_t hours() const { return Closed_ + static_cast<uint32_t>(Open_.size()); }
-    const CBlockFacts &hour(uint32_t index) const { return index < Closed_ ? Store_.get()->get(index) : Open_[index - Closed_]; }
+    CBlockFacts hour(uint32_t index) const;
+    // Every hour before this one summed
+    CFactsSum before(uint32_t hour) const;
     // The last block counted, null before any
     const BC::Common::BlockIndex *tip() const { return Tip_; }
     // Every hour summed

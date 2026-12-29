@@ -102,6 +102,29 @@ struct CFactsSum {
     subtractMoney(Burned, facts.Burned);
   }
 
+  void subtract(const CFactsSum &sum) {
+    Transactions -= sum.Transactions;
+    Inputs -= sum.Inputs;
+    Outputs -= sum.Outputs;
+    Coins -= sum.Coins;
+    Reward -= sum.Reward;
+    Fees -= sum.Fees;
+    Burned -= sum.Burned;
+  }
+
+  // The sum of a few blocks, as an hour has it
+  CBlockFacts narrow() const {
+    CBlockFacts facts;
+    facts.Transactions = static_cast<uint32_t>(Transactions);
+    facts.Inputs = static_cast<uint32_t>(Inputs);
+    facts.Outputs = static_cast<uint32_t>(Outputs);
+    facts.Coins = static_cast<uint32_t>(Coins);
+    facts.Reward = static_cast<int64_t>(Reward.data()[0]);
+    facts.Fees = static_cast<int64_t>(Fees.data()[0]);
+    facts.Burned = static_cast<int64_t>(Burned.data()[0]);
+    return facts;
+  }
+
   // The coins of the utxo set and their value, the facts summed from the genesis block
   uint64_t utxoCount() const { return Coins - Inputs; }
   UInt<128> supply() const { return Reward - Fees - Burned; }

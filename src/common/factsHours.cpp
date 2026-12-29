@@ -5,6 +5,29 @@
 
 #include "common/factsHours.h"
 
+#include <algorithm>
+
+CBlockFacts CFactsHours::CSnapshot::hour(uint32_t index) const
+{
+  if (index >= Closed_)
+    return Open_[index - Closed_];
+  CFactsSum facts = Store_.get()->get(index);
+  if (index)
+    facts.subtract(Store_.get()->get(index - 1));
+  return facts.narrow();
+}
+
+CFactsSum CFactsHours::CSnapshot::before(uint32_t hour) const
+{
+  if (hour >= hours())
+    return Total_;
+  const uint32_t closed = std::min(hour, Closed_);
+  CFactsSum facts = closed ? Store_.get()->get(closed - 1) : CFactsSum();
+  for (uint32_t i = closed; i < hour; i++)
+    facts.add(Open_[i - Closed_]);
+  return facts;
+}
+
 CFactsHours::CFactsHours()
 {
   Work_.Store_ = intrusive_ptr<CStore>(new CStore);
@@ -18,10 +41,12 @@ bool CFactsHours::load(uint32_t firstHour, std::vector<CBlockFacts> &&hours, con
   intrusive_ptr<CStore> store(new CStore);
   CFactsSum total;
   const uint32_t closed = hours.empty() ? 0 : static_cast<uint32_t>(hours.size() - 1);
-  for (uint32_t i = 0; i < closed; i++)
-    store.get()->set(i, hours[i]);
-  for (const CBlockFacts &hour: hours)
-    total.add(hour);
+  for (uint32_t i = 0; i < closed; i++) {
+    total.add(hours[i]);
+    store.get()->set(i, total);
+  }
+  if (!hours.empty())
+    total.add(hours.back());
 
   Work_.Store_ = store;
   Work_.Closed_ = closed;
@@ -40,10 +65,13 @@ bool CFactsHours::add(const BC::Common::BlockIndex *block, uint32_t timeMax, con
   // A later hour: the open ones go to the store, the ones without blocks between them too
   if (hour >= Work_.hours()) {
     CStore &store = *Work_.Store_.get();
-    for (const CBlockFacts &open: Work_.Open_)
-      store.set(Work_.Closed_++, open);
+    CFactsSum sum = Work_.before(Work_.Closed_);
+    for (const CBlockFacts &open: Work_.Open_) {
+      sum.add(open);
+      store.set(Work_.Closed_++, sum);
+    }
     while (Work_.Closed_ < hour)
-      store.set(Work_.Closed_++, CBlockFacts());
+      store.set(Work_.Closed_++, sum);
     Work_.Open_.assign(1, CBlockFacts());
   }
   Work_.Open_[hour - Work_.Closed_].add(facts);
@@ -77,7 +105,7 @@ void CFactsHours::reopen(uint32_t hour)
   std::vector<CBlockFacts> open;
   open.reserve(Work_.Closed_ - hour + Work_.Open_.size());
   for (uint32_t i = hour; i < Work_.Closed_; i++)
-    open.push_back(old.get(i));
+    open.push_back(Work_.hour(i));
   open.insert(open.end(), Work_.Open_.begin(), Work_.Open_.end());
   Work_.Store_ = store;
   Work_.Closed_ = hour;
