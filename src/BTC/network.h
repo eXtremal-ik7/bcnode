@@ -402,7 +402,7 @@ private:
         std::invoke(proc, *this, data);
         return true;
       } else {
-        LOG_F(INFO, "Peer %s: can't unserialize message %s", Name.c_str(), cmd);
+        CLOG_F(INFO, "Peer {}: can't unserialize message {}", Name, cmd);
         return false;
       }
   }
@@ -418,7 +418,7 @@ private:
       operator delete(msg);
       return true;
     } else {
-      LOG_F(INFO, "Peer %s: can't unserialize message %s", Name.c_str(), cmd);
+      CLOG_F(INFO, "Peer {}: can't unserialize message {}", Name, cmd);
       return false;
     }
   }
@@ -433,7 +433,7 @@ private:
       MessageQueue_.push(new InternalMessage(this, type, msg, size, 0));
       return true;
     } else {
-      LOG_F(INFO, "Peer %s: can't unserialize message %s", Name.c_str(), cmd);
+      CLOG_F(INFO, "Peer {}: can't unserialize message {}", Name, cmd);
       return false;
     }
   }
@@ -512,7 +512,7 @@ private:
     if (status != aosSuccess) {
       // Out of descriptors, as a rule: the connection stays in the backlog, and an accept asked
       // for again at once fails again at once. The next Sync pass asks
-      LOG_F(ERROR, "BCNode accept connection failed");
+      CLOG_F(ERROR, "BCNode accept connection failed");
       node->AcceptPaused_.store(true, std::memory_order_release);
       return;
     }

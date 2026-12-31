@@ -161,18 +161,18 @@ bool checkSegmentBlock(BC::Common::ChainParams &chainParams, CSegment::CObject &
   if (!validationData.OwnChecksPassed) {
     BC::Common::initializeValidationContext(*block, validationData);
     if (!BC::Common::checkBlockStandalone(*block, validationData, chainParams, error)) {
-      LOG_F(WARNING, "block %s check failed, error: %s", block->Header.GetHash().getHexLE().c_str(), error.c_str());
+      CLOG_F(WARNING, "block {} check failed, error: {}", block->Header.GetHash().getHexLE(), error);
       return false;
     }
     validationData.OwnChecksPassed = true;
   }
 
   if (!BC::Common::checkBlockContextual(*index, *block, validationData, linkedOutputs, chainParams, error)) {
-    LOG_F(ERROR,
-          "Block %s (%u) contextual check failed, error: %s",
-          index->Header.GetHash().getHexLE().c_str(),
-          index->Height,
-          error.c_str());
+    CLOG_F(ERROR,
+           "Block {} ({}) contextual check failed, error: {}",
+           index->Header.GetHash().getHexLE(),
+           index->Height,
+           error);
     return false;
   }
 
@@ -501,13 +501,13 @@ bool linkSegment(BlockInMemoryIndex &blockIndex,
       bool valid = true;
       auto refuse = [&](const char *side, size_t ordinal, const char *reason) {
         if (valid) {
-          LOG_F(ERROR,
-                "Block %s (%u): %s %zu %s",
-                entry.Index->Header.GetHash().getHexLE().c_str(),
-                entry.Index->Height,
-                side,
-                ordinal,
-                reason);
+          CLOG_F(ERROR,
+                 "Block {} ({}): {} {} {}",
+                 entry.Index->Header.GetHash().getHexLE(),
+                 entry.Index->Height,
+                 side,
+                 ordinal,
+                 reason);
         }
         valid = false;
       };
@@ -552,11 +552,11 @@ bool linkSegment(BlockInMemoryIndex &blockIndex,
       // Every spent coin known now: the rules of the chain state - maturity, locks, the money
       std::string error;
       if (valid && !BC::Common::checkBlockChainstate(*entry.Index, block, object->validationDataConst(), linkedOutputs, ancestorAt, chainParams, error)) {
-        LOG_F(ERROR,
-              "Block %s (%u) chainstate check failed, error: %s",
-              entry.Index->Header.GetHash().getHexLE().c_str(),
-              entry.Index->Height,
-              error.c_str());
+        CLOG_F(ERROR,
+               "Block {} ({}) chainstate check failed, error: {}",
+               entry.Index->Header.GetHash().getHexLE(),
+               entry.Index->Height,
+               error);
         valid = false;
       }
 

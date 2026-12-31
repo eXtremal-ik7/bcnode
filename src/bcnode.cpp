@@ -91,7 +91,7 @@ static bool LookupPeers(std::vector<const char*> &addresses, uint16_t defaultPor
   for (size_t i = threadIdx; i < addresses.size(); i += threadsNum) {
     URI uri;
     if (!uriParseHostPort(addresses[i], &uri, defaultPort)) {
-      LOG_F(ERROR, "Can't parse address %s", addresses[i]);
+      CLOG_F(ERROR, "Can't parse address {}", addresses[i]);
       return false;
     }
 
@@ -117,7 +117,7 @@ static bool LookupPeers(std::vector<const char*> &addresses, uint16_t defaultPor
       ha.family = AF_INET;
       output.push_back(ha);
     } else {
-      LOG_F(ERROR, "Can't parse address %s", addresses[i]);
+      CLOG_F(ERROR, "Can't parse address {}", addresses[i]);
       return false;
     }
   }
@@ -213,7 +213,7 @@ int main(int argc, char **argv)
   loguru::set_thread_name("main");
 
   if (initializeAsyncIo(aiNone) != 0) {
-    LOG_F(ERROR, "Can't initialize asyncio library");
+    CLOG_F(ERROR, "Can't initialize asyncio library");
     return 1;
   }
 
@@ -221,11 +221,11 @@ int main(int argc, char **argv)
   if (!dataDir.empty())
     context.DataDir = dataDir;
 
-  LOG_F(INFO, "Starting for %s/%s", BC::Configuration::ProjectName, BC::Configuration::TickerName);
+  CLOG_F(INFO, "Starting for {}/{}", BC::Configuration::ProjectName, BC::Configuration::TickerName);
 
   // Check network id
   if (!BC::Common::setupChainParams(&context.ChainParams, gNetwork)) {
-    LOG_F(ERROR, "Unknown network: %s", gNetwork);
+    CLOG_F(ERROR, "Unknown network: {}", gNetwork);
     return 1;
   }
 
@@ -263,7 +263,7 @@ int main(int argc, char **argv)
     context.BlockIndex.setIndexByHeight(0, genesisIndex);
     context.BlockIndex.setGenesis(genesisIndex, context.ChainParams.GenesisBlock);
     context.BlockIndex.setBest(genesisIndex);
-    LOG_F(INFO, "Adding genesis block %s", hash.getHexLE().c_str());
+    CLOG_F(INFO, "Adding genesis block {}", hash.getHexLE());
   }
 
   {
@@ -279,16 +279,17 @@ int main(int argc, char **argv)
 
     context.DataDir.append(gNetwork);
     std::filesystem::create_directories(context.DataDir);
-    auto debugPath = context.DataDir / "debug.log";
-    // add_file opens the name with _fsopen/fopen, so it wants the narrow OS encoding
-    loguru::add_file(debugPath.string().c_str(), loguru::Append, loguru::Verbosity_INFO);
+    // A file a month. The channel opens the name with _fsopen/fopen, so it wants the narrow OS encoding
+    static loguru::LogChannel debugLog;
+    debugLog.open((context.DataDir / "debug-%Y-%m.log").string().c_str(), loguru::Append, loguru::Verbosity_INFO);
+    loguru::set_global_channel_log(&debugLog);
     if (!gWatchLog)
       loguru::g_stderr_verbosity = loguru::Verbosity_ERROR;
-    LOG_F(INFO, "Using %s as data directory", pathToUtf8(context.DataDir).c_str());
+    CLOG_F(INFO, "Using {} as data directory", pathToUtf8(context.DataDir));
 
     if (!std::filesystem::exists(context.DataDir)) {
       if (!std::filesystem::create_directories(context.DataDir)) {
-        LOG_F(ERROR, "Can't create data directory %s", pathToUtf8(context.DataDir).c_str());
+        CLOG_F(ERROR, "Can't create data directory {}", pathToUtf8(context.DataDir));
         return 1;
       }
     }
@@ -359,7 +360,7 @@ int main(int argc, char **argv)
         } else if (scriptCheck == "all") {
           pipelineParams.ScriptCheck = EScriptCheck::All;
         } else {
-          LOG_F(ERROR, "bcnode.scriptCheck: unknown value '%s' (off, new, all)", scriptCheck.c_str());
+          CLOG_F(ERROR, "bcnode.scriptCheck: unknown value '{}' (off, new, all)", scriptCheck);
           return 1;
         }
       }
@@ -383,7 +384,7 @@ int main(int argc, char **argv)
 
       archiveEnabled = cfg->lookupBoolean("archive", "enabled", false);
     } catch(const config4cpp::ConfigurationException& ex) {
-      LOG_F(ERROR, "%s", ex.c_str());
+      CLOG_F(ERROR, "{}", ex.c_str());
       return 1;
     }
   } else {
@@ -422,7 +423,7 @@ int main(int argc, char **argv)
     std::error_code ec;
     std::filesystem::remove_all(context.UtxoDir, ec);
     if (ec) {
-      LOG_F(ERROR, "Failed to remove database %s", "utxo");
+      CLOG_F(ERROR, "Failed to remove database {}", "utxo");
       return 1;
     }
 
@@ -493,7 +494,7 @@ int main(int argc, char **argv)
 
   context.MainBase = createAsyncBase(amOSDefault, totalThreadsNum);
   if (!context.MainBase) {
-    LOG_F(ERROR, "Can't create asyncio base");
+    CLOG_F(ERROR, "Can't create asyncio base");
     return 1;
   }
 
@@ -511,7 +512,7 @@ int main(int argc, char **argv)
     }
     if (interrupted) {
       context.Pipeline.stop();
-      LOG_F(INFO, "Interrupted by user, the next start goes on with the reindex");
+      CLOG_F(INFO, "Interrupted by user, the next start goes on with the reindex");
       return 0;
     }
     std::error_code ec;
@@ -526,7 +527,7 @@ int main(int argc, char **argv)
       postQuitOperation(context.MainBase);
       return 1;
     }
-    LOG_F(INFO, "Resync done, exiting");
+    CLOG_F(INFO, "Resync done, exiting");
     return 0;
   }
 
@@ -555,10 +556,10 @@ int main(int argc, char **argv)
     }
 
     if (!addrEnumeration.empty() && i < addressesForLookup.size())
-      LOG_F(INFO, "%s -> %s", addressesForLookup[i], addrEnumeration.c_str());
+      CLOG_F(INFO, "{} -> {}", addressesForLookup[i], addrEnumeration);
   }
 
-  LOG_F(INFO, "DNS seeds: found %zu peers", context.Node.SeedCount());
+  CLOG_F(INFO, "DNS seeds: found {} peers", context.Node.SeedCount());
 
   context.Node.Start();
 
@@ -602,7 +603,7 @@ int main(int argc, char **argv)
   std::thread sigIntThread([&context]() {
     while (!interrupted)
       std::this_thread::sleep_for(std::chrono::seconds(1));
-    LOG_F(INFO, "Interrupted by user");
+    CLOG_F(INFO, "Interrupted by user");
     postQuitOperation(context.MainBase);
   });
 
@@ -614,6 +615,6 @@ int main(int argc, char **argv)
   // Drains the segments already prepared
   context.Pipeline.stop();
 
-  LOG_F(INFO, "done");
+  CLOG_F(INFO, "done");
   return 0;
 }

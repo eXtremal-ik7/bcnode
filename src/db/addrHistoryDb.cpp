@@ -40,7 +40,7 @@ bool CAddrHistoryDb<CItem>::queryAddrHistory(const BC::Script::CAddress &address
   if (!this->query(guard, address, from - below, count + below, data, &total))
     return false;
   if (data.sizeOf() != (count + below) * sizeof(CItem)) {
-    LOG_F(ERROR, "%s: a history of %zu transactions has a hole", this->name().c_str(), total);
+    CLOG_F(ERROR, "{}: a history of {} transactions has a hole", this->name(), total);
     return false;
   }
   const CItem *items = data.template data<const CItem>();

@@ -51,7 +51,7 @@ bool CSpentDb<CValue>::querySpentOutputs(const BC::Proto::TxHashTy &txid,
   });
 
   if (!recordsValid)
-    LOG_F(ERROR, "%s: a record of %s has a wrong size", this->name().c_str(), txid.getHexLE().c_str());
+    CLOG_F(ERROR, "{}: a record of {} has a wrong size", this->name(), txid.getHexLE());
   if (!runRead || !recordsValid)
     return false;
 

@@ -233,7 +233,7 @@ bool CMempool::start(BlockInMemoryIndex &blockIndex,
 {
   Loop_ = createAsyncBase(amOSDefault, 1);
   if (!Loop_) {
-    LOG_F(ERROR, "Can't create asyncio base for mempool");
+    CLOG_F(ERROR, "Can't create asyncio base for mempool");
     return false;
   }
 
@@ -473,7 +473,7 @@ void CMempool::onActivate()
   }
   Active_ = true;
   publish();
-  LOG_F(INFO, "mempool: active at %s (%u)", BaseIndex_->Header.GetHash().getHexLE().c_str(), BaseIndex_->Height);
+  CLOG_F(INFO, "mempool: active at {} ({})", BaseIndex_->Header.GetHash().getHexLE(), BaseIndex_->Height);
 }
 
 // Acceptance
@@ -965,7 +965,7 @@ void CMempool::sync()
   BC::Common::BlockIndex *position = BlockIndex_->indexByHash(revision.Stamp);
   if (!position) {
     // A published revision always stands at a block of the index
-    LOG_F(ERROR, "mempool: utxo revision %s is not in the block index", revision.Stamp.getHexLE().c_str());
+    CLOG_F(ERROR, "mempool: utxo revision {} is not in the block index", revision.Stamp.getHexLE());
     return;
   }
 
@@ -1025,7 +1025,7 @@ void CMempool::connectBlock(BC::Common::BlockIndex *index)
 {
   intrusive_ptr<BC::Common::CIndexCacheObject> object = objectByIndex(index, *ChainParams_, Storage_->blockDb());
   if (!object.get()) {
-    LOG_F(ERROR, "mempool: can't load block %s (%u)", index->Header.GetHash().getHexLE().c_str(), index->Height);
+    CLOG_F(ERROR, "mempool: can't load block {} ({})", index->Header.GetHash().getHexLE(), index->Height);
     reset("unreadable block");
     return;
   }
@@ -1083,7 +1083,7 @@ void CMempool::recentBlocks(BC::Common::BlockIndex *position)
 // The waiting transactions stay: they are tried against the new base right after
 void CMempool::reset(const char *why)
 {
-  LOG_F(WARNING, "mempool: reset (%s): %zu txs dropped", why, Entries_.size());
+  CLOG_F(WARNING, "mempool: reset ({}): {} txs dropped", why, Entries_.size());
   Stats_.Resets.fetch_add(1, std::memory_order_relaxed);
 
   replaceGeneration(new CGeneration(MinGenerationCapacity));
@@ -1138,7 +1138,7 @@ void CMempool::load()
   const auto start = std::chrono::steady_clock::now();
   CFileMap map(FilePath_, size);
   if (!map.data()) {
-    LOG_F(WARNING, "mempool: can't read mempool.dat");
+    CLOG_F(WARNING, "mempool: can't read mempool.dat");
     return;
   }
 
@@ -1151,7 +1151,7 @@ void CMempool::load()
   const uint32_t savedHeight = file.readle<uint32_t>();
   const uint64_t total = file.readle<uint64_t>();
   if (file.eof() || magic != FileMagic || version != FileVersion) {
-    LOG_F(WARNING, "mempool: mempool.dat ignored: not a file of this version");
+    CLOG_F(WARNING, "mempool: mempool.dat ignored: not a file of this version");
     return;
   }
   const int64_t now = time(nullptr);
@@ -1171,7 +1171,7 @@ void CMempool::load()
     }
   }
   if (file.eof() || file.remaining()) {
-    LOG_F(WARNING, "mempool: mempool.dat ignored: its records do not fill the file");
+    CLOG_F(WARNING, "mempool: mempool.dat ignored: its records do not fill the file");
     return;
   }
 
@@ -1228,9 +1228,9 @@ void CMempool::load()
   recentBlocks(BaseIndex_);
 
   const double elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count() / 1000.0;
-  LOG_F(INFO, "mempool: %zu of %llu transactions of mempool.dat (saved at %u) accepted, %llu expired (%.2lf seconds)",
-        Entries_.size(), static_cast<unsigned long long>(total), savedHeight,
-        static_cast<unsigned long long>(expired), elapsed);
+  CLOG_F(INFO, "mempool: {} of {} transactions of mempool.dat (saved at {}) accepted, {} expired ({:.2f} seconds)",
+         Entries_.size(), total, savedHeight,
+         expired, elapsed);
 }
 
 // The order the transactions came in is the order of the generation. Written beside the file and
@@ -1284,11 +1284,11 @@ void CMempool::save()
 
   if (!written) {
     std::filesystem::remove(tmpPath, ec);
-    LOG_F(WARNING, "mempool: mempool.dat is not saved");
+    CLOG_F(WARNING, "mempool: mempool.dat is not saved");
     return;
   }
   const double elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count() / 1000.0;
-  LOG_F(INFO, "mempool: %zu transactions saved to mempool.dat (%.2lf seconds)", Entries_.size(), elapsed);
+  CLOG_F(INFO, "mempool: {} transactions saved to mempool.dat ({:.2f} seconds)", Entries_.size(), elapsed);
 }
 
 // Publication

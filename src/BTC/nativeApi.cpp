@@ -14,7 +14,7 @@ void BC::Network::NativeApiNode::acceptCb(AsyncOpStatus status, aioObject *objec
   if (status == aosSuccess)
     static_cast<NativeApiNode*>(arg)->OnAccept(address, newSocketIo(aioGetBase(object), socketFd));
   else
-    LOG_F(ERROR, "Native api accept connection failed");
+    CLOG_F(ERROR, "Native api accept connection failed");
   aioAccept(object, 0, acceptCb, arg);
 }
 
@@ -33,26 +33,26 @@ bool BC::Network::NativeApiNode::init(asyncBase *mainBase, HostAddress localAddr
   socketTy socketFd = socketCreate(AF_INET, SOCK_STREAM, IPPROTO_TCP, 1);
   socketReuseAddr(socketFd);
   if (socketBind(socketFd, &LocalAddress) != 0) {
-    LOG_F(ERROR, "Can't start Native API server at address %s (bind error; address already used)", addressAsString);
+    CLOG_F(ERROR, "Can't start Native API server at address {} (bind error; address already used)", addressAsString);
     socketClose(socketFd);
     return false;
   }
 
   if (socketListen(socketFd) != 0) {
-    LOG_F(ERROR, "Can't start Native API server at address %s (listen error)", addressAsString);
+    CLOG_F(ERROR, "Can't start Native API server at address {} (listen error)", addressAsString);
     socketClose(socketFd);
     return false;
   }
 
   ServerSocket = newSocketIo(MainBase_, socketFd);
   aioAccept(ServerSocket, 0, acceptCb, this);
-  LOG_F(INFO, "Native Api server started at %s", addressAsString);
+  CLOG_F(INFO, "Native Api server started at {}", addressAsString);
   return true;
 }
 
 void BC::Network::NativeApiNode::OnAccept(HostAddress, aioObject *object)
 {
   // No protocol behind the native API yet; without this every connection leaks an fd
-  LOG_F(WARNING, "New Native connection");
+  CLOG_F(WARNING, "New Native connection");
   deleteAioObject(object);
 }

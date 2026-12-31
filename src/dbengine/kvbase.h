@@ -46,7 +46,7 @@ protected:
       return this->Engine_.find(guard, key, callback, [this, &callback](const void *data, size_t size) {
         static thread_local xvector<uint8_t> value;
         if (!CValueCodec::unpack(data, size, value))
-          LOG_F(FATAL, "%s: a value on disk does not unpack", this->Name_.c_str());
+          CLOG_F(FATAL, "{}: a value on disk does not unpack", this->Name_);
         callback(value.data(), value.size());
       });
     }
@@ -108,8 +108,8 @@ private:
     });
 
     sink.finish();
-    LOG_F(1, "%s: shard %zu flushed %zu layers, %zu records, %zu pairs annihilated",
-          this->Name_.c_str(), shardIndex, count, written, annihilated);
+    CLOG_F(1, "{}: shard {} flushed {} layers, {} records, {} pairs annihilated",
+           this->Name_, shardIndex, count, written, annihilated);
   }
 };
 

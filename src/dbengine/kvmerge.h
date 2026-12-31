@@ -271,7 +271,7 @@ public:
         }
       }
       if (!found) {
-        LOG_F(ERROR, "database '%s' has no index '%s'", this->Name_.c_str(), names[i]);
+        CLOG_F(ERROR, "database '{}' has no index '{}'", this->Name_, names[i]);
         return false;
       }
     }
@@ -293,8 +293,8 @@ public:
     // under a stamped shard is the old single-family layout
     for (size_t shardIndex = 0; shardIndex < this->BaseCfg_.ShardsNum; shardIndex++) {
       if (!this->columnFamily(shardIndex, dataCfName()) && !this->FreshAtOpen_) {
-        LOG_F(ERROR, "%s: shard %zu predates the column family layout, restart with --reindex=%s",
-              this->Name_.c_str(), shardIndex, this->Name_.c_str());
+        CLOG_F(ERROR, "{}: shard {} predates the column family layout, restart with --reindex={}",
+               this->Name_, shardIndex, this->Name_);
         return false;
       }
       DataCf_.push_back(this->createColumnFamily(shardIndex, dataCfName()));
@@ -322,8 +322,8 @@ public:
             return false;
         }
       }
-      LOG_F(INFO, "%s: %zu indexes deferred until the initial catch-up is over",
-            this->Name_.c_str(), ActiveIndexes_.size());
+      CLOG_F(INFO, "{}: {} indexes deferred until the initial catch-up is over",
+             this->Name_, ActiveIndexes_.size());
       DeferredIndexes_.swap(ActiveIndexes_);
       DeferredCfg_ = indexCfg;
       return true;
@@ -357,7 +357,7 @@ public:
           active |= index.Def.Name == indexName;
         if (complete && active)
           continue;
-        LOG_F(INFO, "%s: dropping index '%s' of shard %zu", this->Name_.c_str(), indexName.c_str(), shardIndex);
+        CLOG_F(INFO, "{}: dropping index '{}' of shard {}", this->Name_, indexName, shardIndex);
         if (!this->dropColumnFamily(shardIndex, name))
           return false;
         changed = true;
@@ -668,7 +668,7 @@ private:
     }
 
     sink.finish();
-    LOG_F(1, "%s: shard %zu flushed %zu keys", this->Name_.c_str(), shardIndex, folded.size());
+    CLOG_F(1, "{}: shard {} flushed {} keys", this->Name_, shardIndex, folded.size());
   }
 
   template<typename T>
@@ -756,8 +756,8 @@ private:
     }
     // An iterator stops at an error the way it does at the end
     if (!It->status().ok()) {
-      LOG_F(ERROR, "%s: can't read index '%s' of shard %zu: %s",
-            this->Name_.c_str(), index.Def.Name.c_str(), shardIndex, It->status().ToString().c_str());
+      CLOG_F(ERROR, "{}: can't read index '{}' of shard {}: {}",
+             this->Name_, index.Def.Name, shardIndex, It->status().ToString());
       return false;
     }
 
@@ -839,7 +839,7 @@ private:
 
       for (size_t i = 0; i < extras.size(); i++) {
         if (!readResult[i].ok() && !readResult[i].IsNotFound()) {
-          LOG_F(ERROR, "%s: can't read shard %zu: %s", this->Name_.c_str(), shardIndex, readResult[i].ToString().c_str());
+          CLOG_F(ERROR, "{}: can't read shard {}: {}", this->Name_, shardIndex, readResult[i].ToString());
           return false;
         }
         // Nothing on disk is a legal base: the key is new in the windows
@@ -853,8 +853,8 @@ private:
     }
 
     if (unreadable)
-      LOG_F(ERROR, "%s: index '%s' of shard %zu has %zu rows in a foreign layout, rebuild the database",
-            this->Name_.c_str(), index.Def.Name.c_str(), shardIndex, unreadable);
+      CLOG_F(ERROR, "{}: index '{}' of shard {} has {} rows in a foreign layout, rebuild the database",
+             this->Name_, index.Def.Name, shardIndex, unreadable);
 
     candidates.insert(candidates.end(), merged.begin(), merged.end());
     if (!exhausted)
@@ -867,7 +867,7 @@ private:
   // success, and a row written twice is the same row
   bool buildIndexes(size_t shardIndex, const std::vector<const CActiveIndex*> &indexes) {
     rocksdb::DB *storage = this->OnDiskStorage_[shardIndex].get();
-    LOG_F(INFO, "%s: building %zu indexes for shard %zu...", this->Name_.c_str(), indexes.size(), shardIndex);
+    CLOG_F(INFO, "{}: building {} indexes for shard {}...", this->Name_, indexes.size(), shardIndex);
     auto startTime = std::chrono::steady_clock::now();
     std::atomic<size_t> rows = 0;
     std::atomic<bool> ok = true;
@@ -930,12 +930,12 @@ private:
       scanner.join();
 
     if (!ok) {
-      LOG_F(ERROR, "%s: index build failed for shard %zu", this->Name_.c_str(), shardIndex);
+      CLOG_F(ERROR, "{}: index build failed for shard {}", this->Name_, shardIndex);
       return false;
     }
 
-    LOG_F(INFO, "%s: %zu index rows built for shard %zu (%.1lf seconds)", this->Name_.c_str(), rows.load(), shardIndex,
-          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count() / 1000.0);
+    CLOG_F(INFO, "{}: {} index rows built for shard {} ({:.1f} seconds)", this->Name_, rows.load(), shardIndex,
+           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count() / 1000.0);
     return true;
   }
 

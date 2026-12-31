@@ -95,13 +95,13 @@ bool checkSegmentScripts(const CSegment &segment,
       size_t expected = firstFailed.load(std::memory_order_relaxed);
       while (pos < expected && !firstFailed.compare_exchange_weak(expected, pos, std::memory_order_relaxed))
         continue;
-      LOG_F(ERROR,
-            "Block %s (%u): transaction %s input %u fails its script: %s",
-            target.Index->Header.GetHash().getHexLE().c_str(),
-            target.Index->Height,
-            target.ValidationData->TxIds[result.Tx].getHexLE().c_str(),
-            result.Input,
-            result.Error.c_str());
+      CLOG_F(ERROR,
+             "Block {} ({}): transaction {} input {} fails its script: {}",
+             target.Index->Header.GetHash().getHexLE(),
+             target.Index->Height,
+             target.ValidationData->TxIds[result.Tx].getHexLE(),
+             result.Input,
+             result.Error);
       break;
     }
 
@@ -187,7 +187,7 @@ static void DisconnectBlock(BlockInMemoryIndex &blockIndex,
     bool silent = true)
 {
   if (!silent)
-    LOG_F(INFO, "Disconnect block %s (%u)", index->Header.GetHash().getHexLE().c_str(), index->Height);
+    CLOG_F(INFO, "Disconnect block {} ({})", index->Header.GetHash().getHexLE(), index->Height);
   index->Prev->Next = nullptr;
   index->Flags.fetch_and(~BFOnChain, std::memory_order_relaxed);
   blockIndex.setIndexByHeight(index->Height, nullptr);
@@ -279,7 +279,7 @@ intrusive_ptr<BC::Common::CIndexCacheObject> objectByIndexChecked(BC::Common::Bl
 {
   auto object = objectByIndex(index, chainParams, blockDb);
   if (!object.get()) {
-    LOG_F(ERROR, "Block index corrupted, failed to load block [%u]%s", index->Height, index->Header.GetHash().getHexLE().c_str());
+    CLOG_F(ERROR, "Block index corrupted, failed to load block [{}]{}", index->Height, index->Header.GetHash().getHexLE());
     abort();
   }
 
@@ -318,12 +318,12 @@ static std::vector<BC::Common::BlockIndex*> disconnectTo(BC::Common::BlockIndex 
 void markInvalidFrom(CSegment &segment, size_t failed, const char *reason)
 {
   const size_t count = segment.Blocks.size();
-  LOG_F(ERROR,
-        "Block pipeline: block %s (%u) %s, %zu blocks above it dropped",
-        segment.Blocks[failed].Index->Header.GetHash().getHexLE().c_str(),
-        segment.Blocks[failed].Index->Height,
-        reason,
-        count - failed - 1);
+  CLOG_F(ERROR,
+         "Block pipeline: block {} ({}) {}, {} blocks above it dropped",
+         segment.Blocks[failed].Index->Header.GetHash().getHexLE(),
+         segment.Blocks[failed].Index->Height,
+         reason,
+         count - failed - 1);
 
   for (size_t i = failed; i < count; i++)
     segment.Blocks[i].Index->Flags.fetch_or(BFInvalid, std::memory_order_relaxed);
@@ -609,7 +609,7 @@ static bool decodeIndexRange(BlockInMemoryIndex &blockIndex,
     xmstream stream(const_cast<uint8_t*>(fileData) + positions[i].Offset, positions[i].Size);
     if (!BTC::unserializeAndCheck(stream, *index) || stream.remaining() != 0) {
       delete index;
-      LOG_F(ERROR, "Can't read index data from %s", path);
+      CLOG_F(ERROR, "Can't read index data from {}", path);
       return false;
     }
 
@@ -626,9 +626,9 @@ static bool decodeIndexRange(BlockInMemoryIndex &blockIndex,
                      index->SerializedBlockSize <= fileSize - offset - 8;
     }
     if (!blockPresent) {
-      LOG_F(ERROR,
-            "Index loader: no block data on disk for %s",
-            index->Header.GetHash().getHexLE().c_str());
+      CLOG_F(ERROR,
+             "Index loader: no block data on disk for {}",
+             index->Header.GetHash().getHexLE());
       delete index;
       return false;
     }
@@ -636,7 +636,7 @@ static bool decodeIndexRange(BlockInMemoryIndex &blockIndex,
     const BC::Proto::BlockHashTy hash = index->Header.GetHash();
     auto [it, inserted] = blockIndex.blockIndex().insert(std::pair(hash, index));
     if (!inserted) {
-      LOG_F(ERROR, "Duplicate block %s in %s", hash.getHexLE().c_str(), path);
+      CLOG_F(ERROR, "Duplicate block {} in {}", hash.getHexLE(), path);
       delete index;
       return false;
     }
@@ -650,7 +650,7 @@ bool loadingBlockIndex(BlockInMemoryIndex &blockIndex,
                        const std::filesystem::path &blockPath,
                        const std::filesystem::path &indexPath)
 {
-  LOG_F(INFO, "Loading block index...");
+  CLOG_F(INFO, "Loading block index...");
 
   char fileName[64];
   std::vector<size_t> blockFileSizes;
@@ -678,7 +678,7 @@ bool loadingBlockIndex(BlockInMemoryIndex &blockIndex,
     const std::string pathUtf8 = pathToUtf8(path);
     const size_t indexFileSize = std::filesystem::file_size(path);
     if (indexFileSize > std::numeric_limits<uint32_t>::max()) {
-      LOG_F(ERROR, "Index file %s is too large", pathUtf8.c_str());
+      CLOG_F(ERROR, "Index file {} is too large", pathUtf8);
       return false;
     }
     std::unique_ptr<uint8_t[]> data(new uint8_t[indexFileSize]);
@@ -686,11 +686,11 @@ bool loadingBlockIndex(BlockInMemoryIndex &blockIndex,
     if (indexFileSize) {
       std::unique_ptr<FILE, std::function<void(FILE*)>> hFile(fopen_path(path, "rb"), [](FILE *f) { fclose(f); });
       if (!hFile) {
-        LOG_F(ERROR, "Can't open index file %s", pathUtf8.c_str());
+        CLOG_F(ERROR, "Can't open index file {}", pathUtf8);
         return false;
       }
       if (fread(data.get(), 1, indexFileSize, hFile.get()) != indexFileSize) {
-        LOG_F(ERROR, "Can't read index file %s", pathUtf8.c_str());
+        CLOG_F(ERROR, "Can't read index file {}", pathUtf8);
         return false;
       }
     }
@@ -699,13 +699,13 @@ bool loadingBlockIndex(BlockInMemoryIndex &blockIndex,
     xmstream stream(data.get(), indexFileSize);
     while (stream.remaining()) {
       if (stream.remaining() < sizeof(uint32_t)) {
-        LOG_F(ERROR, "Truncated index record in %s", pathUtf8.c_str());
+        CLOG_F(ERROR, "Truncated index record in {}", pathUtf8);
         return false;
       }
       uint32_t size = 0;
       BTC::unserialize(stream, size);
       if (!size || size > stream.remaining()) {
-        LOG_F(ERROR, "Invalid index size %u detected in file %s", size, pathUtf8.c_str());
+        CLOG_F(ERROR, "Invalid index size {} detected in file {}", size, pathUtf8);
         return false;
       }
 
@@ -736,9 +736,9 @@ bool loadingBlockIndex(BlockInMemoryIndex &blockIndex,
       BC::Common::BlockIndex *index = allIndexes[i];
       auto prev = blockIndex.blockIndex().find(index->Header.HashPrevBlock);
       if (prev == blockIndex.blockIndex().end()) {
-        LOG_F(ERROR,
-              "Index loader: previous block is missing for %s",
-              index->Header.GetHash().getHexLE().c_str());
+        CLOG_F(ERROR,
+               "Index loader: previous block is missing for {}",
+               index->Header.GetHash().getHexLE());
         linkFailed.store(true, std::memory_order_relaxed);
       } else {
         index->Prev = prev->second;
@@ -754,20 +754,20 @@ bool loadingBlockIndex(BlockInMemoryIndex &blockIndex,
       bestIndex = index;
   }
 
-  LOG_F(INFO, "Loaded %zu blocks", allIndexes.size());
+  CLOG_F(INFO, "Loaded {} blocks", allIndexes.size());
 
-  LOG_F(INFO, "Found best index: %s (%u)", bestIndex->Header.GetHash().getHexLE().c_str(), bestIndex->Height);
-  LOG_F(INFO, "Restore best chain...");
+  CLOG_F(INFO, "Found best index: {} ({})", bestIndex->Header.GetHash().getHexLE(), bestIndex->Height);
+  CLOG_F(INFO, "Restore best chain...");
 
   BC::Common::BlockIndex *index = bestIndex;
   while (index->Prev) {
     if (index->Prev->Height != index->Height-1) {
-      LOG_F(ERROR,
-            "Index loader: block %s (%u) have invalid previous block %s with height %u",
-            index->Header.GetHash().getHexLE().c_str(),
-            index->Height,
-            index->Prev->Header.GetHash().getHexLE().c_str(),
-            index->Prev->Height);
+      CLOG_F(ERROR,
+             "Index loader: block {} ({}) have invalid previous block {} with height {}",
+             index->Header.GetHash().getHexLE(),
+             index->Height,
+             index->Prev->Header.GetHash().getHexLE(),
+             index->Prev->Height);
       return false;
     }
 
@@ -781,16 +781,16 @@ bool loadingBlockIndex(BlockInMemoryIndex &blockIndex,
   index->Flags.fetch_or(BFOnChain, std::memory_order_relaxed);
   blockIndex.setIndexByHeight(index->Height, index);
   if (index != blockIndex.genesis()) {
-    LOG_F(ERROR, "Index for [%u]%s is broken (breaks at [%u]%s",
-          bestIndex->Height,
-          bestIndex->Header.GetHash().getHexLE().c_str(),
-          index->Height,
-          index->Header.GetHash().getHexLE().c_str());
+    CLOG_F(ERROR, "Index for [{}]{} is broken (breaks at [{}]{}",
+           bestIndex->Height,
+           bestIndex->Header.GetHash().getHexLE(),
+           index->Height,
+           index->Header.GetHash().getHexLE());
     return false;
   }
 
   blockIndex.setBest(bestIndex);
-  LOG_F(INFO, "Loading index done");
+  CLOG_F(INFO, "Loading index done");
   return true;
 }
 
@@ -851,9 +851,9 @@ static void loadBlockFile(const std::filesystem::path &path, uint32_t magic, CBl
     return;
 
   file.Path = pathToUtf8(path);
-  LOG_F(INFO, "Loading block file %s ...", file.Path.c_str());
+  CLOG_F(INFO, "Loading block file {} ...", file.Path);
   if (!file.File.load(path)) {
-    LOG_F(ERROR, "Can't read block file %s", file.Path.c_str());
+    CLOG_F(ERROR, "Can't read block file {}", file.Path);
     return;
   }
 
@@ -879,7 +879,7 @@ static void loadBlockFile(const std::filesystem::path &path, uint32_t magic, CBl
 
     if (remaining < sizeof(header) || xletoh(header.Magic) != magic || !header.Size ||
         header.Size > remaining - sizeof(header)) {
-      LOG_F(ERROR, "Can't parse block file %s (invalid record at %zu)", file.Path.c_str(), offset);
+      CLOG_F(ERROR, "Can't parse block file {} (invalid record at {})", file.Path, offset);
       return;
     }
 
@@ -982,7 +982,7 @@ bool reindex(BlockInMemoryIndex &blockIndex,
     if (!file.Valid)
       return false;
     if (interrupted.load(std::memory_order_relaxed)) {
-      LOG_F(INFO, "Reindex is interrupted at block file %u", fileNo);
+      CLOG_F(INFO, "Reindex is interrupted at block file {}", fileNo);
       break;
     }
     if (file.Known) {
@@ -991,7 +991,7 @@ bool reindex(BlockInMemoryIndex &blockIndex,
       continue;
     }
     if (knownFiles) {
-      LOG_F(INFO, "%u block files are in the index already", knownFiles);
+      CLOG_F(INFO, "{} block files are in the index already", knownFiles);
       knownFiles = 0;
     }
     std::future<void> nextFile = std::async(std::launch::async, loadFile, fileNo + 1);
@@ -1007,16 +1007,16 @@ bool reindex(BlockInMemoryIndex &blockIndex,
     nextFile.wait();
 
     if (decodeFailed.load(std::memory_order_relaxed)) {
-      LOG_F(ERROR, "Can't parse block file %s (invalid block structure)", file.Path.c_str());
+      CLOG_F(ERROR, "Can't parse block file {} (invalid block structure)", file.Path);
       return false;
     }
-    LOG_F(INFO,
-          "%u blocks decoded from %s; cache: %.3lfM best: [%u]%s",
-          static_cast<unsigned>(file.Positions.size()),
-          file.Path.c_str(),
-          storage.cache().size() / 1048576.0f,
-          blockIndex.best()->Height,
-          blockIndex.best()->Header.GetHash().getHexLE().c_str());
+    CLOG_F(INFO,
+           "{} blocks decoded from {}; cache: {:.3f}M best: [{}]{}",
+           static_cast<unsigned>(file.Positions.size()),
+           file.Path,
+           storage.cache().size() / 1048576.0f,
+           blockIndex.best()->Height,
+           blockIndex.best()->Header.GetHash().getHexLE());
 
     totalBlockCount += file.Positions.size();
     totalBytesRead += file.File.size();
@@ -1028,8 +1028,8 @@ bool reindex(BlockInMemoryIndex &blockIndex,
   storage.drain();
 
   BC::Common::BlockIndex *best = blockIndex.best();
-  LOG_F(INFO, "%zu blocks loaded from disk", totalBlockCount);
-  LOG_F(INFO, "Best block is %s (%u)", best->Header.GetHash().getHexLE().c_str(), best->Height);
+  CLOG_F(INFO, "{} blocks loaded from disk", totalBlockCount);
+  CLOG_F(INFO, "Best block is {} ({})", best->Header.GetHash().getHexLE(), best->Height);
 
   // The indexes and the compaction belong to the end of the chain
   if (interrupted.load(std::memory_order_relaxed))
@@ -1042,12 +1042,12 @@ bool reindex(BlockInMemoryIndex &blockIndex,
   const double elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
     std::chrono::steady_clock::now() - startTime).count() / 1000.0;
   const double megabytes = totalBytesRead / 1048576.0;
-  LOG_F(INFO, "Reindex speed: %.2lf MB/s (%.1lf MB in %.1lf seconds)",
-        elapsed > 0.0 ? megabytes / elapsed : 0.0, megabytes, elapsed);
-  LOG_F(INFO, "Scripts: %llu inputs, %llu signatures verified, %llu inputs taken unchecked",
-        static_cast<unsigned long long>(ScriptCheckStats.Inputs.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(ScriptCheckStats.Signatures.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(ScriptCheckStats.Unchecked.load(std::memory_order_relaxed)));
+  CLOG_F(INFO, "Reindex speed: {:.2f} MB/s ({:.1f} MB in {:.1f} seconds)",
+         elapsed > 0.0 ? megabytes / elapsed : 0.0, megabytes, elapsed);
+  CLOG_F(INFO, "Scripts: {} inputs, {} signatures verified, {} inputs taken unchecked",
+         ScriptCheckStats.Inputs.load(std::memory_order_relaxed),
+         ScriptCheckStats.Signatures.load(std::memory_order_relaxed),
+         ScriptCheckStats.Unchecked.load(std::memory_order_relaxed));
   return true;
 }
 
@@ -1211,7 +1211,7 @@ void BlockSearcher::fetchPending()
   stream.reset();
   uint32_t size = fileOffsetCurrent - fileOffsetBegin;
   if (fileNo != std::numeric_limits<uint32_t>::max() && size && !BlockDb_.blockReader().read(fileNo, fileOffsetBegin, stream.reserve(size), size)) {
-    LOG_F(ERROR, "Can't read data from %s (offset = %u, size = %u)", BlockDb_.blockReader().getFilePath(fileNo).c_str(), fileOffsetBegin, size);
+    CLOG_F(ERROR, "Can't read data from {} (offset = {}, size = {})", pathToUtf8(BlockDb_.blockReader().getFilePath(fileNo)), fileOffsetBegin, size);
     ErrorHandler_();
   }
 
@@ -1227,7 +1227,7 @@ void BlockSearcher::fetchPending()
       char fileName[64];
       snprintf(fileName, sizeof(fileName), "blk%05u.dat", fileNo);
       std::filesystem::path path = blocksDirectory / fileName;
-      LOG_F(ERROR, "Invalid block data in file %s", pathToUtf8(path).c_str());
+      CLOG_F(ERROR, "Invalid block data in file {}", pathToUtf8(path));
       ErrorHandler_();
       return;
     }
@@ -1236,7 +1236,7 @@ void BlockSearcher::fetchPending()
       char fileName[64];
       snprintf(fileName, sizeof(fileName), "blk%05u.dat", fileNo);
       std::filesystem::path path = blocksDirectory / fileName;
-      LOG_F(ERROR, "Invalid block data in file %s: mismatch block size in index(%u) and data file(%u)", pathToUtf8(path).c_str(), ExpectedBlockSizes_[expectedIndex], blockSize);
+      CLOG_F(ERROR, "Invalid block data in file {}: mismatch block size in index({}) and data file({})", pathToUtf8(path), ExpectedBlockSizes_[expectedIndex], blockSize);
       ErrorHandler_();
       return;
     }
@@ -1335,10 +1335,10 @@ std::unique_ptr<CSegment> CReplayReader::next()
   for (; Cursor_; Cursor_ = Cursor_->Next) {
     BC::Common::BlockIndex *index = Cursor_;
     if (!index->blockStored() || !index->indexStored()) {
-      LOG_F(ERROR,
-            "Block %s (%u) is on the chain but not in the block database",
-            index->Header.GetHash().getHexLE().c_str(),
-            index->Height);
+      CLOG_F(ERROR,
+             "Block {} ({}) is on the chain but not in the block database",
+             index->Header.GetHash().getHexLE(),
+             index->Height);
       Failed_ = true;
       return nullptr;
     }
@@ -1368,7 +1368,7 @@ std::unique_ptr<CSegment> CReplayReader::next()
   }, false, 1);
   for (const CStoredFile *file: ToLoad_) {
     if (!file->Loaded) {
-      LOG_F(ERROR, "Can't read data from %s", pathToUtf8(file->Path).c_str());
+      CLOG_F(ERROR, "Can't read data from {}", pathToUtf8(file->Path));
       Failed_ = true;
       return nullptr;
     }
@@ -1408,10 +1408,10 @@ std::unique_ptr<CSegment> CReplayReader::next()
         xletoh(header.Magic) != BlockDb_.magic() ||
         xletoh(header.Size) != index->SerializedBlockSize ||
         xletoh(linkedOutputsSize) != index->LinkedOutputsSerializedSize) {
-      LOG_F(ERROR,
-            "Stored block %s (%u) does not match its index entry",
-            index->Header.GetHash().getHexLE().c_str(),
-            index->Height);
+      CLOG_F(ERROR,
+             "Stored block {} ({}) does not match its index entry",
+             index->Header.GetHash().getHexLE(),
+             index->Height);
       Failed_ = true;
       return nullptr;
     }
@@ -1432,10 +1432,10 @@ std::unique_ptr<CSegment> CReplayReader::next()
                                            view.LinkedOutputsSize,
                                            &AllocationInfo_);
       if (!entry.Object.get()) {
-        LOG_F(ERROR,
-              "Can't rebuild stored block %s (%u), block database is damaged",
-              entry.Index->Header.GetHash().getHexLE().c_str(),
-              entry.Index->Height);
+        CLOG_F(ERROR,
+               "Can't rebuild stored block {} ({}), block database is damaged",
+               entry.Index->Header.GetHash().getHexLE(),
+               entry.Index->Height);
         decodeFailed.store(true, std::memory_order_relaxed);
       }
     }

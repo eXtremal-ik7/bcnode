@@ -38,7 +38,7 @@ static inline void genesis_block_hash_assert_eq(const typename X::Proto::CBlockH
   BaseBlob<256> hash;
   hash.setHexLE(targetHash);
   if (header.GetHash() != hash) {
-    LOG_F(ERROR, "Genesis block hash mismatch, expected: %s, got %s", targetHash, header.GetHash().getHexLE().c_str());
+    CLOG_F(ERROR, "Genesis block hash mismatch, expected: {}, got {}", targetHash, header.GetHash().getHexLE());
     abort();
   }
 } 

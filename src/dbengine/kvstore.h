@@ -108,7 +108,7 @@ public:
     if (strcmp(name, "snappy") == 0) return rocksdb::kSnappyCompression;
     if (strcmp(name, "zstd") == 0) return rocksdb::kZSTD;
     if (strcmp(name, "lz4") == 0) return rocksdb::kLZ4Compression;
-    LOG_F(ERROR, "unknown rocksdb.%s '%s', using the default", key, name);
+    CLOG_F(ERROR, "unknown rocksdb.{} '{}', using the default", key, name);
     return defaultValue;
   }
 
@@ -218,7 +218,7 @@ public:
       std::vector<rocksdb::ColumnFamilyHandle*> handles;
       rocksdb::Status status = rocksdb::DB::Open(options, shardPathUtf8, descriptors, &handles, &db);
       if (!status.ok()) {
-        LOG_F(ERROR, "Can't open or create %s database at %s", Name_.c_str(), shardPathUtf8.c_str());
+        CLOG_F(ERROR, "Can't open or create {} database at {}", Name_, shardPathUtf8);
         return false;
       }
 
@@ -236,14 +236,14 @@ public:
         if (db->Get(rocksdb::ReadOptions(), key, &value).ok() && value.size() >= sizeof(CBaseCfg)) {
           const CBaseCfg *storedCfg = reinterpret_cast<const CBaseCfg*>(value.data());
           if (storedCfg->Version != BaseCfg_.Version) {
-            LOG_F(ERROR, "database '%s' uses version %u, but found %u, restart with --reindex=%s",
-                  Name_.c_str(), BaseCfg_.Version, storedCfg->Version, Name_.c_str());
+            CLOG_F(ERROR, "database '{}' uses version {}, but found {}, restart with --reindex={}",
+                   Name_, BaseCfg_.Version, storedCfg->Version, Name_);
             return false;
           }
 
           if (storedCfg->ShardsNum != BaseCfg_.ShardsNum) {
-            LOG_F(ERROR, "database '%s configured with %u shards, found database with %u shards, restart with --reindex=%s",
-                  Name_.c_str(), BaseCfg_.ShardsNum, storedCfg->ShardsNum, Name_.c_str());
+            CLOG_F(ERROR, "database '{} configured with {} shards, found database with {} shards, restart with --reindex={}",
+                   Name_, BaseCfg_.ShardsNum, storedCfg->ShardsNum, Name_);
             return false;
           }
         } else {
@@ -258,7 +258,7 @@ public:
       std::string stampData;
       if (!isEmpty && db->Get(rocksdb::ReadOptions(), rocksdb::Slice("stamp"), &stampData).ok()) {
         if (stampData.size() != sizeof(BaseBlob<256>)) {
-          LOG_F(ERROR, "%s is corrupted: invalid stamp size (%s)", Name_.c_str(), shardPathUtf8.c_str());
+          CLOG_F(ERROR, "{} is corrupted: invalid stamp size ({})", Name_, shardPathUtf8);
           return false;
         }
 
@@ -273,7 +273,7 @@ public:
           // known right after open, before any unit is written
           Stamp_ = shardStamp;
         } else if (shardStamp != stamp) {
-          LOG_F(ERROR, "%s is corrupted: shard %zu has different stamp", Name_.c_str(), i);
+          CLOG_F(ERROR, "{} is corrupted: shard {} has different stamp", Name_, i);
           return false;
         }
       } else {
@@ -317,7 +317,7 @@ public:
       options.wait_for_purge = true;
       rocksdb::Status status = shard->WaitForCompact(options);
       if (!status.ok())
-        LOG_F(ERROR, "%s: waiting for compaction failed: %s", Name_.c_str(), status.ToString().c_str());
+        CLOG_F(ERROR, "{}: waiting for compaction failed: {}", Name_, status.ToString());
     }
   }
 
@@ -519,7 +519,7 @@ protected:
 
     void check(const rocksdb::Status &status) {
       if (!status.ok())
-        LOG_F(FATAL, "%s: direct SST write failed: %s", Store_.Name_.c_str(), status.ToString().c_str());
+        CLOG_F(FATAL, "{}: direct SST write failed: {}", Store_.Name_, status.ToString());
     }
 
     static constexpr const char *StampKey = "stamp";
@@ -553,7 +553,7 @@ protected:
     rocksdb::Status status =
       OnDiskStorage_[shardIndex]->CreateColumnFamily(columnFamilyOptionsFor(name), name, &handle);
     if (!status.ok()) {
-      LOG_F(ERROR, "%s: can't create column family '%s': %s", Name_.c_str(), name.c_str(), status.ToString().c_str());
+      CLOG_F(ERROR, "{}: can't create column family '{}': {}", Name_, name, status.ToString());
       return nullptr;
     }
     ColumnFamilies_[shardIndex][name] = handle;

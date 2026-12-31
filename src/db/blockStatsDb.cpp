@@ -76,7 +76,7 @@ bool BlockStatsDb::loadHours(BlockInMemoryIndex &blockIndex)
     for (size_t s = 0; s < engineShardsNum(); s++) {
       for (const auto &layer: this->Engine_.shard(guard, s).Layers) {
         if (layer.get() && layer.get()->used()) {
-          LOG_F(ERROR, "%s: records above the disk at the start", name().c_str());
+          CLOG_F(ERROR, "{}: records above the disk at the start", name());
           return false;
         }
       }
@@ -162,11 +162,11 @@ bool BlockStatsDb::loadHours(BlockInMemoryIndex &blockIndex)
 
     for (const CPiece &piece: pieces) {
       if (piece.Foreign) {
-        LOG_F(ERROR, "%s: records of another build; remove the database to rebuild it", name().c_str());
+        CLOG_F(ERROR, "{}: records of another build; remove the database to rebuild it", name());
         return false;
       }
       if (piece.Missing != UINT32_MAX) {
-        LOG_F(ERROR, "%s: block %u is missing; remove the database to rebuild it", name().c_str(), piece.Missing);
+        CLOG_F(ERROR, "{}: block {} is missing; remove the database to rebuild it", name(), piece.Missing);
         return false;
       }
       if (hours.size() < piece.FirstHour + piece.Hours.size())
@@ -175,7 +175,7 @@ bool BlockStatsDb::loadHours(BlockInMemoryIndex &blockIndex)
         hours[piece.FirstHour + k].add(piece.Hours[k]);
     }
     if (pieces.back().LastId != CCoinBlockFacts::id(top->Header)) {
-      LOG_F(ERROR, "%s: the last record is not of block %u the database is at", name().c_str(), top->Height);
+      CLOG_F(ERROR, "{}: the last record is not of block {} the database is at", name(), top->Height);
       return false;
     }
     tip = top;
@@ -184,16 +184,16 @@ bool BlockStatsDb::loadHours(BlockInMemoryIndex &blockIndex)
 
   const size_t hoursNum = hours.size();
   if (!Hours_.load(firstHour, std::move(hours), tip, timeMax)) {
-    LOG_F(ERROR, "%s: more hours than the table holds", name().c_str());
+    CLOG_F(ERROR, "{}: more hours than the table holds", name());
     return false;
   }
   TimeMax_ = timeMax;
   Hours_.publish();
-  LOG_F(INFO, "%s: %zu hours up to block %d in %.3f seconds",
-        name().c_str(),
-        hoursNum,
-        tip ? static_cast<int>(tip->Height) : -1,
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+  CLOG_F(INFO, "{}: {} hours up to block {} in {:.3f} seconds",
+         name(),
+         hoursNum,
+         tip ? static_cast<int>(tip->Height) : -1,
+         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
   return true;
 }
 
@@ -209,7 +209,7 @@ void BlockStatsDb::countHours(CBlockBatch batch)
     return;
   for (size_t i = 0; i < batch.size(); i++) {
     if (batch[i].Index->Prev != Hours_.tip() || !Hours_.add(batch[i].Index, Values_[i].TimeMax, Values_[i].Facts)) {
-      LOG_F(ERROR, "%s: the hours stop before block %u", name().c_str(), batch[i].Index->Height);
+      CLOG_F(ERROR, "{}: the hours stop before block {}", name(), batch[i].Index->Height);
       HoursStopped_ = true;
       break;
     }
@@ -275,7 +275,7 @@ void BlockStatsDb::disconnect(const BC::Common::BlockIndex *index,
   if (HoursStopped_)
     return;
   if (!known || !prevKnown || Hours_.tip() != index) {
-    LOG_F(ERROR, "%s: the hours stop at block %u", name().c_str(), index->Height);
+    CLOG_F(ERROR, "{}: the hours stop at block {}", name(), index->Height);
     HoursStopped_ = true;
     return;
   }

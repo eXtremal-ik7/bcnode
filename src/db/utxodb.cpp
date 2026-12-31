@@ -93,7 +93,7 @@ bool UTXODb::initializeImpl(config4cpp::Configuration *cfg)
     CacheDumpThreads_ = 1;
 
   Cache_.init(dbengine::CSwmrCache<CUtxoCacheValue>::limitForMemory(static_cast<size_t>(cacheSizeMb) << 20));
-  LOG_F(INFO, "utxo cache: limit %zu entries, table %zu MB (faulted lazily)", Cache_.limit(), Cache_.memoryBytes() >> 20);
+  CLOG_F(INFO, "utxo cache: limit {} entries, table {} MB (faulted lazily)", Cache_.limit(), Cache_.memoryBytes() >> 20);
 
   if (Stamp_.isNull())
     return true;
@@ -117,9 +117,9 @@ bool UTXODb::initializeImpl(config4cpp::Configuration *cfg)
       auto startTime = std::chrono::steady_clock::now();
       if (dbengine::swmrDumpLoad(Cache_, dumpPath, stamp, options, &error)) {
         double elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count() / 1000.0;
-        LOG_F(INFO, "utxo cache: %zu entries loaded from dump (%.2lf seconds)", Cache_.size(), elapsed);
+        CLOG_F(INFO, "utxo cache: {} entries loaded from dump ({:.2f} seconds)", Cache_.size(), elapsed);
       } else {
-        LOG_F(WARNING, "utxo cache: dump rejected: %s", error.c_str());
+        CLOG_F(WARNING, "utxo cache: dump rejected: {}", error);
       }
     }
   }
@@ -166,12 +166,12 @@ void UTXODb::warmupFromDb()
 
   Cache_.maintain();
   double elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count() / 1000.0;
-  LOG_F(INFO,
-        "utxo cache: warmup scanned %llu utxos, cached %zu with height floor %u (%.2lf seconds)",
-        static_cast<unsigned long long>(scanned),
-        Cache_.size(),
-        Cache_.floorHeight(),
-        elapsed);
+  CLOG_F(INFO,
+         "utxo cache: warmup scanned {} utxos, cached {} with height floor {} ({:.2f} seconds)",
+         scanned,
+         Cache_.size(),
+         Cache_.floorHeight(),
+         elapsed);
 }
 
 void UTXODb::saveCache()
@@ -195,9 +195,9 @@ void UTXODb::saveCache()
   auto startTime = std::chrono::steady_clock::now();
   if (dbengine::swmrDumpSave(Cache_, CacheDir_ / CacheDumpFileName, stamp, options, &error)) {
     double elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count() / 1000.0;
-    LOG_F(INFO, "utxo cache: %zu entries saved to dump (%.2lf seconds)", Cache_.size(), elapsed);
+    CLOG_F(INFO, "utxo cache: {} entries saved to dump ({:.2f} seconds)", Cache_.size(), elapsed);
   } else {
-    LOG_F(WARNING, "utxo cache: dump not saved: %s", error.c_str());
+    CLOG_F(WARNING, "utxo cache: dump not saved: {}", error);
   }
 }
 

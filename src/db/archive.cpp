@@ -189,9 +189,9 @@ static void blockTxInfo(const CBlockRef &ref, CTxInfo *rows)
   // corrupted, and the rest of the chain is fine
   const bool layoutKnown = txLayoutMatchesStored(block, validationData.TxLayout, ref.Index->SerializedBlockSize);
   if (!layoutKnown) {
-    LOG_F(ERROR,
-          "txinfo: transaction layout of block %s does not add up to its stored size",
-          ref.Index->Header.GetHash().getHexLE().c_str());
+    CLOG_F(ERROR,
+           "txinfo: transaction layout of block {} does not add up to its stored size",
+           ref.Index->Header.GetHash().getHexLE());
   }
 
   // The record starts with the number of transactions (CBlockLinkedOutputs::io)
@@ -270,11 +270,11 @@ bool Archive::checkTxInfo(BaseInterface &db,
   }
 
   if (!valid) {
-    LOG_F(ERROR,
-          "%s does not match txinfo at block %u: delete %s and all of txdb, addrhistorydb and spentdb, they are built again from the blocks",
-          db.name().c_str(),
-          last->Height,
-          pathToUtf8(blockDb.indexDir() / "txinfo").c_str());
+    CLOG_F(ERROR,
+           "{} does not match txinfo at block {}: delete {} and all of txdb, addrhistorydb and spentdb, they are built again from the blocks",
+           db.name(),
+           last->Height,
+           pathToUtf8(blockDb.indexDir() / "txinfo"));
   }
   return valid;
 }
@@ -373,13 +373,13 @@ IInterface* setupHandler(config4cpp::Configuration *cfg,
 
   auto It = dbMap.find(handler);
   if (It == dbMap.end()) {
-    LOG_F(ERROR, "Database %s is handler for %s, but it not present", handler, name);
+    CLOG_F(ERROR, "Database {} is handler for {}, but it not present", handler, name);
     exit(1);
   }
 
   IInterface *result = static_cast<IInterface*>(allDb[It->second]->interface(type));
   if (!result) {
-    LOG_F(ERROR, "Invalid database for query type %s", name);
+    CLOG_F(ERROR, "Invalid database for query type {}", name);
     exit(1);
   }
 
@@ -425,7 +425,7 @@ bool Archive::init(BlockInMemoryIndex &blockIndex,
 
   for (int i = 0; i < enabledDatabases.length(); i++) {
     if (!dbIndexMap.insert(std::make_pair(enabledDatabases[i], i)).second) {
-      LOG_F(ERROR, "Duplicate database type: %s", enabledDatabases[i]);
+      CLOG_F(ERROR, "Duplicate database type: {}", enabledDatabases[i]);
       return false;
     }
 
@@ -443,12 +443,12 @@ bool Archive::init(BlockInMemoryIndex &blockIndex,
       AllDb_.emplace_back(new SpentDenormDb());
     } else if (strcmp(enabledDatabases[i], "blockstatsdb") == 0) {
       if (!CBlockFactsOf<BC::Configuration>::Known) {
-        LOG_F(ERROR, "blockstatsdb: this coin does not count the money of its blocks yet");
+        CLOG_F(ERROR, "blockstatsdb: this coin does not count the money of its blocks yet");
         return false;
       }
       AllDb_.emplace_back(new BlockStatsDb(chainParams));
     } else {
-      LOG_F(ERROR, "Unknown database type: %s", enabledDatabases[i]);
+      CLOG_F(ERROR, "Unknown database type: {}", enabledDatabases[i]);
       return false;
     }
   }
@@ -582,7 +582,7 @@ bool Archive::purge(config4cpp::Configuration *cfg, std::filesystem::path &dataD
     std::error_code ec;
     std::filesystem::remove_all(dbPath, ec);
     if (ec) {
-      LOG_F(ERROR, "Failed to remove database %s", name.c_str());
+      CLOG_F(ERROR, "Failed to remove database {}", name);
       return false;
     }
   }

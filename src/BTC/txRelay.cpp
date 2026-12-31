@@ -324,7 +324,7 @@ void CTxRelay::blockConnected(const BC::Common::BlockIndex *index, const BC::Pro
   }
   if (!list.empty())
     list.push_back(')');
-  LOG_F(INFO, "txrelay: block %u: rejected %zu%s, orphan %zu, orphan conflicts %zu", index->Height, rejected, list.c_str(), orphans, orphanConflicts);
+  CLOG_F(INFO, "txrelay: block {}: rejected {}{}, orphan {}, orphan conflicts {}", index->Height, rejected, list, orphans, orphanConflicts);
 }
 
 // A refusal could depend on the chain state, a missing parent may be in the chain now

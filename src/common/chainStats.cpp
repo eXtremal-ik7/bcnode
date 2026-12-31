@@ -426,10 +426,10 @@ void CChainStats::build(BlockInMemoryIndex &blockIndex, const BC::Common::ChainP
   FactsDb_ = factsDb;
   CSnapshotRef stats = current(blockIndex, chainParams);
   const CSnapshot &table = *stats.get();
-  LOG_F(INFO, "Chain statistics: %u hours up to block %u in %.3f seconds",
-        table.hours(),
-        table.tip() ? table.tip()->Height : 0,
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+  CLOG_F(INFO, "Chain statistics: {} hours up to block {} in {:.3f} seconds",
+         table.hours(),
+         table.tip() ? table.tip()->Height : 0,
+         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
 }
 
 std::string CChainStats::chainRange(const CSnapshot &table,

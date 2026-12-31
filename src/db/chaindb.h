@@ -44,8 +44,8 @@ public:
 
     auto It = blockIndex.blockIndex().find(opened.Stamp);
     if (It == blockIndex.blockIndex().end()) {
-      LOG_F(ERROR, "%s is corrupted: stamp %s not exists in block index",
-            this->name().c_str(), opened.Stamp.getHexLE().c_str());
+      CLOG_F(ERROR, "{} is corrupted: stamp {} not exists in block index",
+             this->name(), opened.Stamp.getHexLE());
       return false;
     }
 

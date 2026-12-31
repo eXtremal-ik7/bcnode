@@ -114,12 +114,12 @@ void BlockSource::processTask(TaskHP *task)
 
     std::reverse(stalledBlocks.begin(), stalledBlocks.end());
     if (!stalledBlocks.empty())
-      LOG_F(INFO, "Retry download %zu blocks in range %s(%u): %s(%u)",
-            stalledBlocks.size(),
-            stalledBlocks.front()->Header.GetHash().getHexLE().c_str(),
-            stalledBlocks.front()->knownHeight(),
-            stalledBlocks.back()->Header.GetHash().getHexLE().c_str(),
-            stalledBlocks.back()->knownHeight());
+      CLOG_F(INFO, "Retry download {} blocks in range {}({}): {}({})",
+             stalledBlocks.size(),
+             stalledBlocks.front()->Header.GetHash().getHexLE(),
+             stalledBlocks.front()->knownHeight(),
+             stalledBlocks.back()->Header.GetHash().getHexLE(),
+             stalledBlocks.back()->knownHeight());
 
     for (auto index: stalledBlocks)
       HighPriorityDownloadQueue_.push(index);

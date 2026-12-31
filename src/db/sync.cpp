@@ -43,11 +43,11 @@ static bool dbConnectGenesis(BC::DB::UTXODb &utxoDb,
   BC::Common::BlockIndex *genesis = blockIndex.genesis();
   auto object = objectByIndex(genesis, chainParams, storage.blockDb());
   if (!object.get()) {
-    LOG_F(ERROR, "Can't load the genesis block");
+    CLOG_F(ERROR, "Can't load the genesis block");
     return false;
   }
 
-  LOG_F(INFO, "Connecting genesis block %s", genesis->Header.GetHash().getHexLE().c_str());
+  CLOG_F(INFO, "Connecting genesis block {}", genesis->Header.GetHash().getHexLE());
   const BC::DB::CBlockRef ref{genesis,
                               object.get()->block(),
                               &object.get()->linkedOutputs(),
@@ -91,8 +91,8 @@ bool dbFinishSync(BC::DB::Storage &storage, bool buildIndexes)
     std::thread utxoWorker([&utxoDb]() { utxoDb.flush(); utxoDb.settle(); });
     archive.settle();
     utxoWorker.join();
-    LOG_F(INFO, "Compaction settled in %.1lf seconds",
-          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - compactStart).count() / 1000.0);
+    CLOG_F(INFO, "Compaction settled in {:.1f} seconds",
+           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - compactStart).count() / 1000.0);
   }
 
   return true;
@@ -136,13 +136,13 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
   }
 
   if (!firstNeeded) {
-    LOG_F(INFO, "%s is up to date", name);
+    CLOG_F(INFO, "{} is up to date", name);
     return true;
   }
 
   BC::Common::BlockIndex *best = blockIndex.best();
   const uint32_t count = best->Height - firstNeeded->Height + 1;
-  LOG_F(INFO, "Update %s: connecting %u blocks", name, count);
+  CLOG_F(INFO, "Update {}: connecting {} blocks", name, count);
   storage.holdCompaction();
 
   // How many batches the databases hold at once: inside this window a fast database is free to
@@ -197,7 +197,7 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
     fedBytes += data->Size;
     while (portionNum < 20 && fed >= (portionNum + 1) * portionSize) {
       portionNum++;
-      LOG_F(INFO, "%u%% done, block %u, %.1lf MB", portionNum*5, entry->Refs.back().Index->Height, fedBytes / 1048576.0);
+      CLOG_F(INFO, "{}% done, block {}, {:.1f} MB", portionNum*5, entry->Refs.back().Index->Height, fedBytes / 1048576.0);
     }
 
     // This thread is done with the blocks; whichever database finishes last frees them
@@ -252,7 +252,7 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
   if (reader.failed() || archiveFailed.load(std::memory_order_relaxed))
     return false;
 
-  LOG_F(INFO, "100%% done");
+  CLOG_F(INFO, "100% done");
 
   // More of the chain is in the block files: its end finishes the sync, and until then the
   // indexes stay put off
@@ -262,12 +262,12 @@ bool dbConnectBlocks(BC::DB::UTXODb &utxoDb,
   // Same measure the reindex prints: block bytes over the wall time, final waits included
   double elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count() / 1000.0;
   double megabytes = totalBytesRead / 1048576.0;
-  LOG_F(INFO,
-        "Update %s speed: %.2lf MB/s (%.1lf MB in %.1lf seconds)",
-        name,
-        elapsed > 0.0 ? megabytes / elapsed : 0.0,
-        megabytes,
-        elapsed);
+  CLOG_F(INFO,
+         "Update {} speed: {:.2f} MB/s ({:.1f} MB in {:.1f} seconds)",
+         name,
+         elapsed > 0.0 ? megabytes / elapsed : 0.0,
+         megabytes,
+         elapsed);
   return true;
 }
 

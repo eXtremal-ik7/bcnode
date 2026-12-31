@@ -334,7 +334,7 @@ public:
       auto metadataReadResult = storage->MultiGet(readOptions, allKeySlices, &readResult);
       for (const rocksdb::Status &status: metadataReadResult) {
         if (!status.ok() && !status.IsNotFound()) {
-          LOG_F(ERROR, "%s: can't read an array: %s", this->Name_.c_str(), status.ToString().c_str());
+          CLOG_F(ERROR, "{}: can't read an array: {}", this->Name_, status.ToString());
           return false;
         }
       }
@@ -361,15 +361,15 @@ public:
     CAggregate baseAggregate = durableAggregate;
 
     if (baseCount < 0) {
-      LOG_F(ERROR, "%s: window trims %llu elements of an array holding %lld", this->Name_.c_str(),
-            static_cast<unsigned long long>(baseTrim), static_cast<long long>(durableCount));
+      CLOG_F(ERROR, "{}: window trims {} elements of an array holding {}", this->Name_,
+             baseTrim, durableCount);
       ok = false;
     } else if (baseTrim) {
       // The durable end moved: the rebase point is the element that survived
       baseAggregate = CAggregate{};
       if (baseCount > 0 && !aggregateAt(storage, readOptions, key, baseCount - 1, baseAggregate)) {
-        LOG_F(ERROR, "%s: can't read back the aggregate of element %lld", this->Name_.c_str(),
-              static_cast<long long>(baseCount - 1));
+        CLOG_F(ERROR, "{}: can't read back the aggregate of element {}", this->Name_,
+               baseCount - 1);
         ok = false;
       }
     }
@@ -500,7 +500,7 @@ private:
     CMetaCache &cache = MetaCaches_[shardIndex];
     const size_t capKeys = MetaCacheCapBytes_ / metaEntryBytes;
     if (useCache && cache.Complete && cache.Map.size() + allKeys.size() > capKeys) {
-      LOG_F(INFO, "%s: metadata map of shard %zu is full at %zu keys", this->Name_.c_str(), shardIndex, cache.Map.size());
+      CLOG_F(INFO, "{}: metadata map of shard {} is full at {} keys", this->Name_, shardIndex, cache.Map.size());
       cache.Complete = false;
       // The map stops being every key of the shard; the filter takes the proof of absence over
       for (const auto &entry: cache.Map)
@@ -623,9 +623,9 @@ private:
       // operations reaching this database no longer describe one chain, and
       // clamping it would silently write an array nobody can rebuild
       if (baseCount < 0) {
-        LOG_F(ERROR, "%s: shard %zu, window trims %llu elements of an array holding %lld",
-              this->Name_.c_str(), shardIndex,
-              static_cast<unsigned long long>(headerBaseTrim), static_cast<long long>(durableCount));
+        CLOG_F(ERROR, "{}: shard {}, window trims {} elements of an array holding {}",
+               this->Name_, shardIndex,
+               headerBaseTrim, durableCount);
         abort();
       }
 
@@ -635,8 +635,8 @@ private:
       if (headerBaseTrim) {
         baseAggregate = CAggregate{};
         if (baseCount > 0 && !aggregateAt(db, readOptions, *allKeys[i], baseCount - 1, baseAggregate)) {
-          LOG_F(ERROR, "%s: shard %zu, can't read back the aggregate of element %lld",
-                this->Name_.c_str(), shardIndex, static_cast<long long>(baseCount - 1));
+          CLOG_F(ERROR, "{}: shard {}, can't read back the aggregate of element {}",
+                 this->Name_, shardIndex, baseCount - 1);
           abort();
         }
       }
@@ -674,8 +674,8 @@ private:
           std::string chunkData;
           if (!db->Get(readOptions, slice(chunkKey), &chunkData).ok() ||
               chunkData.size() < static_cast<size_t>(baseCount) * sizeof(CItem)) {
-            LOG_F(ERROR, "%s: shard %zu, can't read back the surviving %lld elements",
-                  this->Name_.c_str(), shardIndex, static_cast<long long>(baseCount));
+            CLOG_F(ERROR, "{}: shard {}, can't read back the surviving {} elements",
+                   this->Name_, shardIndex, baseCount);
             abort();
           }
           memcpy(scratch.data(), chunkData.data(), static_cast<size_t>(baseCount) * sizeof(CItem));
@@ -747,8 +747,8 @@ private:
       if (capKeys)
         cache.Map.emplace(*allKeys[i], *durable[i]);
     }
-    LOG_F(1, "%s: shard %zu flushed %zu keys (%zu disk reads, %zu resident)",
-          this->Name_.c_str(), shardIndex, allKeys.size(), missSlices.size(), cache.Map.size());
+    CLOG_F(1, "{}: shard {} flushed {} keys ({} disk reads, {} resident)",
+           this->Name_, shardIndex, allKeys.size(), missSlices.size(), cache.Map.size());
   }
 
   // Keys the map does not hold, in key order. Each read is a wait for the disk, so the waits

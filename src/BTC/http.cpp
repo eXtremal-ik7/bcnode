@@ -1689,7 +1689,7 @@ void BC::Network::HttpApiNode::acceptCb(AsyncOpStatus status, aioObject *object,
   if (status == aosSuccess)
     static_cast<HttpApiNode*>(arg)->onAccept(address, newSocketIo(aioGetBase(object), socketFd));
   else
-    LOG_F(ERROR, "HTTP api accept connection failed");
+    CLOG_F(ERROR, "HTTP api accept connection failed");
   aioAccept(object, 0, acceptCb, arg);
 }
 
@@ -1716,20 +1716,20 @@ bool BC::Network::HttpApiNode::init(BlockInMemoryIndex *blockIndex, BC::Common::
   socketTy socketFd = socketCreate(AF_INET, SOCK_STREAM, IPPROTO_TCP, 1);
   socketReuseAddr(socketFd);
   if (socketBind(socketFd, &LocalAddress) != 0) {
-    LOG_F(ERROR, "Can't start HTTP API server at address %s (bind error; address already used)", addressAsString);
+    CLOG_F(ERROR, "Can't start HTTP API server at address {} (bind error; address already used)", addressAsString);
     socketClose(socketFd);
     return false;
   }
 
   if (socketListen(socketFd) != 0) {
-    LOG_F(ERROR, "Can't start HTTP API server at address %s (listen error)", addressAsString);
+    CLOG_F(ERROR, "Can't start HTTP API server at address {} (listen error)", addressAsString);
     socketClose(socketFd);
     return false;
   }
 
   ServerSocket = newSocketIo(mainBase, socketFd);
   aioAccept(ServerSocket, 0, acceptCb, this);
-  LOG_F(INFO, "HTTP Api server started at %s", addressAsString);
+  CLOG_F(INFO, "HTTP Api server started at {}", addressAsString);
   return true;
 }
 

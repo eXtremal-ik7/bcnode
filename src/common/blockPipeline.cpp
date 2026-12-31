@@ -107,15 +107,15 @@ void CBlockPipeline::start(BlockInMemoryIndex &blockIndex,
 
   const unsigned threadsNum = Runner_->threadsNum();
 
-  LOG_F(INFO,
-        "Block pipeline: %u wave threads, segment %.1lfMb (%zu blocks), "
-        "sync minimum %.1lfMb (%zu blocks), prepared %.1lfMb, scripts: %s",
-        threadsNum,
-        Params_.SegmentSizeLimit / 1048576.0, Params_.SegmentBlocksLimit,
-        Params_.SegmentMinSize / 1048576.0, Params_.SegmentMinBlocks,
-        Params_.PreparedSizeLimit / 1048576.0,
-        Params_.ScriptCheck == EScriptCheck::Off ? "off" :
-        Params_.ScriptCheck == EScriptCheck::All ? "all" : "new");
+  CLOG_F(INFO,
+         "Block pipeline: {} wave threads, segment {:.1f}Mb ({} blocks), "
+         "sync minimum {:.1f}Mb ({} blocks), prepared {:.1f}Mb, scripts: {}",
+         threadsNum,
+         Params_.SegmentSizeLimit / 1048576.0, Params_.SegmentBlocksLimit,
+         Params_.SegmentMinSize / 1048576.0, Params_.SegmentMinBlocks,
+         Params_.PreparedSizeLimit / 1048576.0,
+         Params_.ScriptCheck == EScriptCheck::Off ? "off" :
+         Params_.ScriptCheck == EScriptCheck::All ? "all" : "new");
 
   ConnectWorker_.Thread = std::thread([this]() { connectWorker(); });
   PrepareWorker_.Thread = std::thread([this]() { prepareWorker(); });

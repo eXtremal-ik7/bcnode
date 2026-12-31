@@ -338,7 +338,7 @@ void Peer::onMessage(AsyncOpStatus status)
       if (accepted) {
         result = onTx(tx, unpackedSize);
       } else {
-        LOG_F(INFO, "Peer %s: can't unserialize tx message", Name.c_str());
+        CLOG_F(INFO, "Peer {}: can't unserialize tx message", Name);
         operator delete(tx);
       }
       break;
@@ -422,7 +422,7 @@ void Peer::onMessage(AsyncOpStatus status)
       aioBtcRecv(Socket, Command, ReceiveStream, Limit, afNone, 0, onMessageCb, this);
 
       if (!accepted) {
-        LOG_F(ERROR, "Peer %s: can't unserialize headers message", Name.c_str());
+        CLOG_F(ERROR, "Peer {}: can't unserialize headers message", Name);
         operator delete(unpacked);
         result = false;
       } else if (inlineProcessing) {
@@ -480,7 +480,7 @@ void Peer::processMessageQueue()
         break;
 
       default :
-        LOG_F(ERROR, "Unknown internal message type %u", static_cast<unsigned>(internalMsg->Type));
+        CLOG_F(ERROR, "Unknown internal message type {}", static_cast<unsigned>(internalMsg->Type));
         break;
     }
 
@@ -496,7 +496,7 @@ bool Peer::onVersion(BC::Proto::CMessageVersion &version)
     return false;
 
   if (version.Nonce == ParentNode->localHostNonce()) {
-    LOG_F(INFO, "Connect to ourself detected");
+    CLOG_F(INFO, "Connect to ourself detected");
     return false;
   }
 
@@ -507,7 +507,7 @@ bool Peer::onVersion(BC::Proto::CMessageVersion &version)
   UserAgent_ = version.UserAgent;
   IsBCNode_ = UserAgent_.starts_with("/bcnode/");
 
-  LOG_F(INFO, "Received version message from %s; user agent: %s, protocol: %u, start height: %u, relay: %u", Name.c_str(), version.UserAgent.c_str(), version.Version, StartHeight.load(), static_cast<unsigned>(Relay_));
+  CLOG_F(INFO, "Received version message from {}; user agent: {}, protocol: {}, start height: {}, relay: {}", Name, version.UserAgent, version.Version, StartHeight.load(), static_cast<unsigned>(Relay_));
   // Before the handshake can finish: whatever a connected peer is sent goes after the verack
   sendMessage(MessageTy::verack, nullptr, 0);
   VersionReceived.store(true, std::memory_order_release);
@@ -540,7 +540,7 @@ void Peer::onHeaders(BC::Proto::CMessageHeaders &headers, HeadersMessageToken &&
 {
   if (!headerChainHeight.isNull() && !headers.Headers.empty() && headers.Headers[0].Header.HashPrevBlock != headerChainHeight) {
     // Dropped message: the token returns its accounting to the block source
-    LOG_F(INFO, "%s: invalid header sequence received", Name.c_str());
+    CLOG_F(INFO, "{}: invalid header sequence received", Name);
     return;
   } else {
     auto now = std::chrono::steady_clock::now();
@@ -819,7 +819,7 @@ bool Peer::onTx(BC::Proto::CTransaction *tx, size_t size)
 {
   if (ParentNode->txRelay().receiveTx(this, tx, size))
     return true;
-  LOG_F(WARNING, "Peer %s: a transaction fails the mandatory script flags", Name.c_str());
+  CLOG_F(WARNING, "Peer {}: a transaction fails the mandatory script flags", Name);
   return false;
 }
 
@@ -868,7 +868,7 @@ void Peer::onBlockData(void *data, size_t size, size_t memorySize, std::chrono::
     size_t headerSize = 0;
     BC::Proto::CBlockHeader *header = BC::unpack2<BC::Proto::CBlockHeader>(stream, &headerSize);
     if (!header) {
-      LOG_F(ERROR, "Peer %s: can't unserialize block", Name.c_str());
+      CLOG_F(ERROR, "Peer {}: can't unserialize block", Name);
       operator delete(data);
       ParentNode->RemovePeer(this);
       return;
@@ -914,7 +914,7 @@ void Peer::onReject(BC::Proto::CMessageReject &reject)
   }
 
   // The strings are the peer's and can be as long as a message
-  LOG_F(WARNING, "Peer %s: reject message: %.32s; reason: %.128s", Name.c_str(), reject.Message.c_str(), reject.Reason.c_str());
+  CLOG_F(WARNING, "Peer {}: reject message: {:.32}; reason: {:.128}", Name, reject.Message, reject.Reason);
 }
 
 void Peer::downloadHeaders(xvector<BC::Proto::BlockHashTy> &&blockLocator, const BC::Proto::BlockHashTy &hashStop)
@@ -1059,18 +1059,18 @@ bool Peer::isAlive()
       ping();
     } else {
       result = false;
-      LOG_F(WARNING, "peer %s ping response timeout", Name.c_str());
+      CLOG_F(WARNING, "peer {} ping response timeout", Name);
     }
   }
 
   if (headerTime >= HeadersResponseTimeoutInSeconds) {
     result = false;
-    LOG_F(WARNING, "peer %s getheaders response timeout", Name.c_str());
+    CLOG_F(WARNING, "peer {} getheaders response timeout", Name);
   }
 
   if (blockTime >= BlockDownloadingTimeoutInSeconds) {
     result = false;
-    LOG_F(WARNING, "peer %s block downloading timeout", Name.c_str());
+    CLOG_F(WARNING, "peer {} block downloading timeout", Name);
   }
 
   return result;
@@ -1112,11 +1112,11 @@ void Peer::serializeJson(xmstream &stream) const
 void Node::AddPeer(const HostAddress &address, const char *name, aioObject *object)
 {
   if (!object && ++OutgoingConnections_ > OutgoingConnectionsLimit_) {
-    LOG_F(WARNING, "Can't connect to %s: outgoing connections limit exceeded", name);
+    CLOG_F(WARNING, "Can't connect to {}: outgoing connections limit exceeded", name);
     --OutgoingConnections_;
     return;
   } else if (object && ++IncomingConnections_ > IncomingConnectionsLimit_) {
-    LOG_F(WARNING, "Can't connect to %s: incoming connections limit exceeded", name);
+    CLOG_F(WARNING, "Can't connect to {}: incoming connections limit exceeded", name);
     --IncomingConnections_;
     deleteAioObject(object);
     return;
@@ -1132,7 +1132,7 @@ void Node::AddPeer(const HostAddress &address, const char *name, aioObject *obje
   Peer *rawPeer = new Peer(*BlockIndex_, *ChainParams_, *Storage_, this, Base, ThreadsNum_, WorkerThreadsNum_, address, object, name);
   if (!rawPeer->Socket) {
     // No local port or no descriptors; without a socket the peer has nothing to unwind
-    LOG_F(ERROR, "Can't create a socket for %s", name);
+    CLOG_F(ERROR, "Can't create a socket for {}", name);
     if (object)
       --IncomingConnections_;
     else
@@ -1201,7 +1201,7 @@ void Node::RemovePeer(Peer *peer)
   if (peer->Deleted_++ == 0) {
     // Without a finished handshake there was no peer to lose: silent addresses are retried for good
     if (peer->IsConnected.load(std::memory_order_acquire))
-      LOG_F(INFO, "Peer %s disconnected", peer->Name.c_str());
+      CLOG_F(INFO, "Peer {} disconnected", peer->Name);
     // Slot is free again: without this the limit is a ratchet and reconnects die after
     // outgoingConnectionsLimit disconnects
     if (peer->Incoming)
@@ -1264,7 +1264,7 @@ void Node::OnGetAddr(Peer *peer)
   });
 
   if (!addr.AddrList.empty()) {
-    LOG_F(INFO, "Peer %s: send %zu peers in addr message", peer->Name.c_str(), addr.AddrList.size());
+    CLOG_F(INFO, "Peer {}: send {} peers in addr message", peer->Name, addr.AddrList.size());
     xmstream stream(addr.AddrList.size()*30 + 16);
     BC::serialize(stream, addr);
     peer->sendMessage(Peer::MessageTy::addr, stream.data(), stream.sizeOf());
@@ -1288,7 +1288,7 @@ void Node::Start()
   });
 
   if (MempoolEnabled_ && !Mempool_.start(*BlockIndex_, *ChainParams_, *Storage_, Config_, &TxRelay_))
-    LOG_F(ERROR, "Mempool is not started");
+    CLOG_F(ERROR, "Mempool is not started");
 
   Storage_->holdCompaction();
   Sync();
@@ -1329,9 +1329,9 @@ void Node::Sync()
       source->stalled(best->Height, Pipeline_->busy() || Pipeline_->databasesFull(), ReceivedFrontier_.load(std::memory_order_acquire), now) :
       BlockSource::EStall::None;
     if (stall == BlockSource::EStall::RetryBlocks) {
-      LOG_F(WARNING, "Block source made no progress for a minute, asking for the blocks not received again");
+      CLOG_F(WARNING, "Block source made no progress for a minute, asking for the blocks not received again");
     } else if (stall == BlockSource::EStall::Restart) {
-      LOG_F(WARNING, "Block source made no progress for a minute, restarting headers download");
+      CLOG_F(WARNING, "Block source made no progress for a minute, restarting headers download");
       restart = true;
     } else if (source && !source->headersDownloadingFinished()) {
       // A bcnode serves headers from memory, a Core peer may take seconds a batch: one connected
@@ -1351,7 +1351,7 @@ void Node::Sync()
           bcnodeHeight = std::max(bcnodeHeight, height);
       });
       if (coreProducer && bcnodeHeight > best->Height && bcnodeHeight + ProducerMaxBlocksBehind >= highest) {
-        LOG_F(INFO, "A bcnode peer is connected, restarting headers download from it");
+        CLOG_F(INFO, "A bcnode peer is connected, restarting headers download from it");
         restart = true;
       }
     }
@@ -1464,7 +1464,7 @@ void Node::Sync(Peer *currentPeer, const xvector<BC::Proto::CBlockHeaderNet> &he
   if (currentPeer->IsProducerPeer_) {
     std::vector<BC::Common::BlockIndex*> indexes;
     if (headers.empty()) {
-      LOG_F(INFO, "%s: headers downloading finished", currentPeer->Name.c_str());
+      CLOG_F(INFO, "{}: headers downloading finished", currentPeer->Name);
       // The peer has shown its whole chain: the height from its handshake is no evidence anymore,
       // and a chain with no more work than ours is no reason for a sync, whatever its height
       BC::Common::BlockIndex *best = BlockIndex_->best();
@@ -1483,7 +1483,7 @@ void Node::Sync(Peer *currentPeer, const xvector<BC::Proto::CBlockHeaderNet> &he
     BC::Proto::BlockHashTy hashStop;
     hashStop.setNull();
     currentPeer->downloadHeaders({hash}, hashStop);
-    LOG_F(INFO, "Continue headers downloading from %s (start from %s)", currentPeer->Name.c_str(), hash.getHexLE().c_str());
+    CLOG_F(INFO, "Continue headers downloading from {} (start from {})", currentPeer->Name, hash.getHexLE());
 
     // Verify the whole message in one multi-way call. For scrypt chains this is the SIMD path;
     // every accepted index records that its work is already paid for.
@@ -1499,7 +1499,7 @@ void Node::Sync(Peer *currentPeer, const xvector<BC::Proto::CBlockHeaderNet> &he
       const BC::Proto::CBlockHeader &header = headers[i].Header;
       if (i && header.HashPrevBlock != prevHash) {
         // Gone, not only off the source: with its height it would be the producer again at once
-        LOG_F(INFO, "%s: invalid header sequence received", currentPeer->Name.c_str());
+        CLOG_F(INFO, "{}: invalid header sequence received", currentPeer->Name);
         RemovePeer(currentPeer);
         return;
       }
@@ -1530,7 +1530,7 @@ void Node::Sync(Peer *currentPeer, const xvector<BC::Proto::CBlockHeaderNet> &he
     BC::Common::BlockIndex *index = nullptr;
     for (size_t i = 0; i < headers.size(); i++) {
       if (!workValid[i]) {
-        LOG_F(INFO, "%s: invalid header with hash %s received", currentPeer->Name.c_str(), headers[i].Header.GetHash().getHexLE().c_str());
+        CLOG_F(INFO, "{}: invalid header with hash {} received", currentPeer->Name, headers[i].Header.GetHash().getHexLE());
         RemovePeer(currentPeer);
         return;
       }
@@ -1613,8 +1613,8 @@ void Node::Sync(Peer *peer,
   if (result == EBlockDataResult::Invalid) {
     // Nothing of the block survived and its index is as it was: the peer goes, and what it was
     // asked for returns to the download
-    LOG_F(ERROR, "%s: block %s %s", peer->Name.c_str(), hash.getHexLE().c_str(),
-          unpacked ? "does not match its header" : "can't be unserialized");
+    CLOG_F(ERROR, "{}: block {} {}", peer->Name, hash.getHexLE(),
+           unpacked ? "does not match its header" : "can't be unserialized");
     RemovePeer(peer);
     // The batch ended with this block, so the removal has not seen it
     if (downloadFinished)
@@ -1645,10 +1645,10 @@ void Node::Sync(Peer *peer,
     if (result == EBlockDataResult::Accepted) {
       // Best chain lags the received block here: blocks are still in the pipeline
       auto best = BlockIndex_->best();
-      LOG_F(INFO, "Best chain: %s(%u); Last received: %s(%u); cache: %.3lfM",
-            best->Header.GetHash().getHexLE().c_str(), best->Height,
-            hash.getHexLE().c_str(), attachedHeight,
-            Storage_->cache().size() / 1048576.0f);
+      CLOG_F(INFO, "Best chain: {}({}); Last received: {}({}); cache: {:.3f}M",
+             best->Header.GetHash().getHexLE(), best->Height,
+             hash.getHexLE(), attachedHeight,
+             Storage_->cache().size() / 1048576.0f);
     }
 
     // The batch is over whatever the pipeline said about its last block: a duplicate delivered
@@ -1666,7 +1666,7 @@ void Node::Sync(Peer *peer,
   if (result == EBlockDataResult::Accepted) {
     // Nothing of the block is known yet, its predecessor included: ask for the chain it hangs on
     if (!scheduledBlock && attachedHeight == std::numeric_limits<uint32_t>::max()) {
-      LOG_F(INFO, "%s: orphan block %s received, node may not be synchronized", peer->Name.c_str(), hash.getHexLE().c_str());
+      CLOG_F(INFO, "{}: orphan block {} received, node may not be synchronized", peer->Name, hash.getHexLE());
 
       bool newSourceCreated = false;
       auto blockSource = BlockSources_.head(ThreadsNum_, true, newSourceCreated);
@@ -1722,20 +1722,20 @@ bool Node::StartTcpServer(HostAddress address, const char *name, aioObject **soc
   socketTy socketFd = socketCreate(AF_INET, SOCK_STREAM, IPPROTO_TCP, 1);
   socketReuseAddr(socketFd);
   if (socketBind(socketFd, &address) != 0) {
-    LOG_F(ERROR, "Can't start %s server at address %s (bind error; address already used)", name, addressAsString);
+    CLOG_F(ERROR, "Can't start {} server at address {} (bind error; address already used)", name, addressAsString);
     socketClose(socketFd);
     return false;
   }
 
   if (socketListen(socketFd) != 0) {
-    LOG_F(ERROR, "Can't start %s server at address %s (listen error)", name, addressAsString);
+    CLOG_F(ERROR, "Can't start {} server at address {} (listen error)", name, addressAsString);
     socketClose(socketFd);
     return false;
   }
 
   *socket = newSocketIo(Base, socketFd);
   aioAccept(*socket, 0, callback, this);
-  LOG_F(INFO, "%s server started at %s", name, addressAsString);
+  CLOG_F(INFO, "{} server started at {}", name, addressAsString);
   return true;
 }
 
@@ -1773,7 +1773,7 @@ bool Node::connectPeerToBlockSource(Peer *peer, BlockSource *current, BlockSourc
       return false;
     }
 
-    LOG_F(INFO, "Begin downloading %s from %s", isProducer ? "headers & blocks" : "blocks", peer->Name.c_str());
+    CLOG_F(INFO, "Begin downloading {} from {}", isProducer ? "headers & blocks" : "blocks", peer->Name);
     if (isProducer) {
       peer->HeadersTip_ = nullptr;
       xvector<BC::Proto::BlockHashTy> blockLocator;
@@ -1801,7 +1801,7 @@ bool Node::switchBlockSource(Peer *peer, BlockSource *current)
     peer->IsProducerPeer_ = false;
 
     if (next.get() == nullptr)
-      LOG_F(INFO, "stop downloading blocks from %s", peer->Name.c_str());
+      CLOG_F(INFO, "stop downloading blocks from {}", peer->Name);
 
     return next.get();
   } else {
@@ -1811,7 +1811,7 @@ bool Node::switchBlockSource(Peer *peer, BlockSource *current)
 
 void Node::disconnectPeerFromBlockSource(Peer *peer, intrusive_ptr<BlockSource> &current)
 {
-  LOG_F(INFO, "stop downloading blocks from %s", peer->Name.c_str());
+  CLOG_F(INFO, "stop downloading blocks from {}", peer->Name);
   peer->BlockSource_.reset();
   if (peer->IsProducerPeer_)
     BlockSources_.releaseBlockSource(current.get());

@@ -39,7 +39,7 @@ bool CTxInfoStorage::init(const std::filesystem::path &directory, BlockInMemoryI
   std::error_code errorCode;
   std::filesystem::create_directories(Directory_, errorCode);
   if (errorCode) {
-    LOG_F(ERROR, "Can't create directory %s (%s)", pathToUtf8(Directory_).c_str(), errorCode.message().c_str());
+    CLOG_F(ERROR, "Can't create directory {} ({})", pathToUtf8(Directory_), errorCode.message());
     return false;
   }
 
@@ -50,7 +50,7 @@ bool CTxInfoStorage::init(const std::filesystem::path &directory, BlockInMemoryI
     if (!std::filesystem::exists(path))
       break;
     if (!RowsFiles_[fileNo].open(path)) {
-      LOG_F(ERROR, "Can't open %s", pathToUtf8(path).c_str());
+      CLOG_F(ERROR, "Can't open {}", pathToUtf8(path));
       return false;
     }
     const uint64_t rows = std::min<uint64_t>(RowsFiles_[fileNo].size() / sizeof(CTxInfo), FileRows);
@@ -61,7 +61,7 @@ bool CTxInfoStorage::init(const std::filesystem::path &directory, BlockInMemoryI
 
   const std::filesystem::path blocksPath = Directory_ / "blocks.dat";
   if (!BlocksFile_.open(blocksPath)) {
-    LOG_F(ERROR, "Can't open %s", pathToUtf8(blocksPath).c_str());
+    CLOG_F(ERROR, "Can't open {}", pathToUtf8(blocksPath));
     return false;
   }
   return loadBlocks(storedRows, blockIndex, runner);
@@ -78,7 +78,7 @@ bool CTxInfoStorage::loadBlocks(uint64_t storedRows, BlockInMemoryIndex &blockIn
   while (valid && BlocksNum_ < storedBlocks) {
     size_t count = std::min(storedBlocks - BlocksNum_, PortionBlocks);
     if (!readWhole(BlocksFile_, blocks.data(), BlocksNum_ * sizeof(CTxInfoBlock), count * sizeof(CTxInfoBlock))) {
-      LOG_F(ERROR, "Can't read the blocks of txinfo");
+      CLOG_F(ERROR, "Can't read the blocks of txinfo");
       return false;
     }
 
@@ -109,18 +109,18 @@ bool CTxInfoStorage::loadBlocks(uint64_t storedRows, BlockInMemoryIndex &blockIn
   }
 
   if (BlocksNum_ * sizeof(CTxInfoBlock) != fileSize) {
-    LOG_F(WARNING, "txinfo: %llu of %llu block records are valid, the rest is dropped",
-          static_cast<unsigned long long>(BlocksNum_),
-          static_cast<unsigned long long>(storedBlocks));
+    CLOG_F(WARNING, "txinfo: {} of {} block records are valid, the rest is dropped",
+           BlocksNum_,
+           storedBlocks);
     if (!BlocksFile_.truncate(BlocksNum_ * sizeof(CTxInfoBlock)) || !BlocksFile_.sync()) {
-      LOG_F(ERROR, "Can't truncate the blocks of txinfo");
+      CLOG_F(ERROR, "Can't truncate the blocks of txinfo");
       return false;
     }
   }
 
-  LOG_F(INFO, "txinfo: %llu transactions of %llu blocks",
-        static_cast<unsigned long long>(RowsNum_),
-        static_cast<unsigned long long>(BlocksNum_));
+  CLOG_F(INFO, "txinfo: {} transactions of {} blocks",
+         RowsNum_,
+         BlocksNum_);
   return true;
 }
 
@@ -133,12 +133,12 @@ bool CTxInfoStorage::append(const CTxInfo *rows, size_t rowsNum, const CTxInfoBl
     const uint64_t row = txNum & (FileRows - 1);
     const uint64_t count = std::min(end - txNum, FileRows - row);
     if (fileNo >= FilesLimit) {
-      LOG_F(ERROR, "txinfo is full");
+      CLOG_F(ERROR, "txinfo is full");
       return false;
     }
     if ((!RowsFiles_[fileNo].isOpened() && !RowsFiles_[fileNo].open(rowsPath(fileNo))) ||
         !writeWhole(RowsFiles_[fileNo], rows, row * sizeof(CTxInfo), count * sizeof(CTxInfo))) {
-      LOG_F(ERROR, "Can't write data to %s", pathToUtf8(rowsPath(fileNo)).c_str());
+      CLOG_F(ERROR, "Can't write data to {}", pathToUtf8(rowsPath(fileNo)));
       return false;
     }
     rows += count;
@@ -146,7 +146,7 @@ bool CTxInfoStorage::append(const CTxInfo *rows, size_t rowsNum, const CTxInfoBl
   }
 
   if (!writeWhole(BlocksFile_, blocks, BlocksNum_ * sizeof(CTxInfoBlock), blocksNum * sizeof(CTxInfoBlock))) {
-    LOG_F(ERROR, "Can't write the blocks of txinfo");
+    CLOG_F(ERROR, "Can't write the blocks of txinfo");
     return false;
   }
 
@@ -163,7 +163,7 @@ bool CTxInfoStorage::read(uint64_t firstTxNum, CTxInfo *rows, size_t rowsNum)
     const size_t count = std::min<uint64_t>(rowsNum, FileRows - row);
     if (fileNo >= FilesLimit || !RowsFiles_[fileNo].isOpened() ||
         !readWhole(RowsFiles_[fileNo], rows, row * sizeof(CTxInfo), count * sizeof(CTxInfo))) {
-      LOG_F(ERROR, "txinfo: can't read row %llu", static_cast<unsigned long long>(firstTxNum));
+      CLOG_F(ERROR, "txinfo: can't read row {}", firstTxNum);
       return false;
     }
     rows += count;

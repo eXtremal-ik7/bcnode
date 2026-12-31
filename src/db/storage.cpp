@@ -38,7 +38,7 @@ bool Storage::run(std::function<void()> errorHandler)
 
   Base_ = createAsyncBase(amOSDefault, 1);
   if (!Base_) {
-    LOG_F(ERROR, "Can't create asyncio base for storage");
+    CLOG_F(ERROR, "Can't create asyncio base for storage");
     return false;
   }
 
@@ -264,13 +264,13 @@ void Storage::onQueuePush()
 
 void Storage::holdCompaction()
 {
-  LOG_F(INFO, "Sync started: compaction is held in the archive databases");
+  CLOG_F(INFO, "Sync started: compaction is held in the archive databases");
   Archive_->setAutoCompaction(false);
 }
 
 void Storage::releaseCompaction()
 {
-  LOG_F(INFO, "Sync is over: compaction runs again");
+  CLOG_F(INFO, "Sync is over: compaction runs again");
   Archive_->setAutoCompaction(true);
 }
 

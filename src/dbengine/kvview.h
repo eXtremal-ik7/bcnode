@@ -332,7 +332,7 @@ public:
                   const BaseBlob<256> &stamp = BaseBlob<256>()) {
     SegmentWriter_ = segmentWriter;
     if (shards.size() > MaxShards) {
-      LOG_F(ERROR, "%s: %zu shards configured, %zu is the maximum", cfg.Name.c_str(), shards.size(), MaxShards);
+      CLOG_F(ERROR, "{}: {} shards configured, {} is the maximum", cfg.Name, shards.size(), MaxShards);
       return false;
     }
 
@@ -614,7 +614,7 @@ public:
     }
     // An iterator that failed stops as one that reached the end
     if (!It->status().ok()) {
-      LOG_F(ERROR, "can't read a run of records: %s", It->status().ToString().c_str());
+      CLOG_F(ERROR, "can't read a run of records: {}", It->status().ToString());
       return false;
     }
     return true;
